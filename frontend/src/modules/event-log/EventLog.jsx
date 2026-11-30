@@ -24,6 +24,7 @@ import EventDetail from './eventlog/EventDetail';
 import LogFilterChips from './eventlog/LogFilterChips';
 import LogFilters from './eventlog/LogFilters';
 import LogQuickFilters from './eventlog/LogQuickFilters';
+import LogBreachKinds from './eventlog/LogBreachKinds';
 import LogTable from './eventlog/LogTable';
 import SiteScopeNotice from './eventlog/SiteScopeNotice';
 import {
@@ -36,7 +37,8 @@ import {
   violationOf, viewMatches, zoneMatches,
 } from './eventlog/log-query';
 import {
-  NO_ENTRY_TYPE, PDF_ROW_LIMIT, SERVER_PAGE_MAX, SHIFT_OPTIONS, STATUS_OPTIONS,
+  PDF_ROW_LIMIT, SERVER_PAGE_MAX, SHIFT_OPTIONS, STATUS_OPTIONS,
+  breachKind, breachKindForType, breachTypeOf,
   exportName as breachExportName, exportParams, isNoEntry, monitorIdsFor, pdfOverflowNote,
   pdfPagePlan, scopeIsEmpty, zoneBreachParams,
 } from './eventlog/no-entry';
@@ -70,7 +72,6 @@ import { download, exportScorecardPdf, istNow } from '@/modules/employee-product
  */
 
 const REPORT_TITLE = 'Event Log Report';
-const BREACH_REPORT_TITLE = 'No-entry Areas Report';
 const exportName = (from, to) => `event-log-${from}${to !== from ? `_to_${to}` : ''}`;
 
 // Every row matching the filters, not just the page on screen. Metadata first
@@ -209,9 +210,16 @@ export default function EventLog({ mode = null }) {
   const setGlobalSite = useSiteStore((st) => st.setSelectedSiteId);
   const [camera, setCamera] = useState(seed.camera);
   const [zone, setZone] = useState(seed.zone);
-  // In no-entry mode the type is not a filter, it is the page: a restricted-zone
-  // entry. Locked here, re-locked by Clear filters, and never offered in a menu.
-  const [type, setType] = useState(noEntry ? NO_ENTRY_TYPE : seed.type);
+  // In no-entry mode the type is not a filter, it is the PAGE -- and the page
+  // has two halves: the entry breaches a zone reports, and the times it went
+  // over its capacity. `kind` picks which, and the locked type follows it.
+  //
+  // Seeded from the link's own event type, so `?eventType=occupancy.threshold`
+  // opens the over-capacity rows instead of being ignored. Anything else falls
+  // back to entry breaches: this page is not a general event log.
+  const [kind, setKind] = useState(() => breachKindForType(seed.type));
+  // Locked here, re-locked by Clear filters, never offered in a menu.
+  const [type, setType] = useState(noEntry ? breachTypeOf(kind) : seed.type);
   // Hours of the day, IST, applied on every day in the range (no-entry only).
   const [shift, setShift] = useState('all');
   const [severity, setSeverity] = useState(seed.severity);
@@ -339,9 +347,14 @@ export default function EventLog({ mode = null }) {
   // A site with no cameras in it: nothing can match, and sending no camera
   // filter at all would show the whole estate instead.
   const emptyScope = scopeIsEmpty(monitorIds);
+  // Everything this page says about itself in the kind it is showing: the
+  // tagline, the empty states, the noun under the table, and both exports'
+  // titles. Held in no-entry.js beside the types themselves, so a page showing
+  // occupancy rows cannot describe them as restricted-zone entries.
+  const kindMeta = breachKind(kind);
   const breachFilters = useMemo(() => zoneBreachParams({
-    since: sinceIso, until: untilIso, monitorIds, zoneId: zone, severity, status, shift, query,
-  }), [sinceIso, untilIso, monitorIds, zone, severity, status, shift, query]);
+    since: sinceIso, until: untilIso, monitorIds, zoneId: zone, severity, status, shift, query, kind,
+  }), [sinceIso, untilIso, monitorIds, zone, severity, status, shift, query, kind]);
   const breachQuery = useQuery({
     queryKey: ['no-entry', 'breaches', breachFilters, requestedPage, serverPageSize],
     queryFn: () => aiService.listZoneBreaches({
@@ -428,7 +441,7 @@ export default function EventLog({ mode = null }) {
   // Same guard as the site and camera above: a type chosen on Monday may not
   // occur in Tuesday's events, and a filter that can only return nothing is not
   // a state worth preserving through a date change.
-  const typeValue = noEntry ? NO_ENTRY_TYPE
+  const typeValue = noEntry ? kindMeta.type
     : (type === 'all' || !typeOptions.length || typeOptions.some((t) => t.id === type) ? type : 'all');
 
   // Everything except the view and violation kind, so the pill counts and the
@@ -507,10 +520,22 @@ export default function EventLog({ mode = null }) {
     setSiteNoticeOpen(false);
     setSite('all'); setGlobalSite('all'); setCamera('all'); setZone('all'); setSeverity('all');
     setStatus('all'); setCategory('all'); setViolation('all'); setQuery('');
-    setType(noEntry ? NO_ENTRY_TYPE : 'all');
+    setType(noEntry ? kindMeta.type : 'all');
     setShift('all');
     refilter();
-  }, [refilter, setGlobalSite, noEntry]);
+  }, [refilter, setGlobalSite, noEntry, kindMeta.type]);
+
+  // Switching between the two halves of this page. Like the quick views above
+  // it, the kind is a place rather than a filter -- so it is not cleared by
+  // Clear filters -- but it does change which rows exist, so it resets the
+  // page number and the selection exactly as a filter does.
+  const pickKind = useCallback((k) => {
+    setKind(k);
+    setType(breachTypeOf(k));
+    setSelectedId(null);
+    setAckError('');
+    refilter();
+  }, [refilter]);
 
   // A violation kind lives under Staff Violations; leaving that view drops it,
   // and entering it drops an Event Type that would only fight the kind menu.
@@ -706,16 +731,16 @@ export default function EventLog({ mode = null }) {
       <EmptyState
         action={<PageAction onClick={clearFilters} type="button">Clear filters</PageAction>}
         className="py-16"
-        description="Nothing in this date range matches these filters. Widen the range, or clear them to see every breach recorded in this window."
+        description={`Nothing in this date range matches these filters. Widen the range, or clear them to see all ${kindMeta.nouns} recorded in this window.`}
         icon={SearchX}
-        title="No breaches match these filters"
+        title={`No ${kindMeta.nouns} match these filters`}
       />
     ) : (
       <EmptyState
         className="py-16"
-        description={`Nobody entered a restricted zone ${singleDay ? `on ${rangeLabel(from, to)}` : `between ${rangeLabel(from, from)} and ${rangeLabel(to, to)}`}. A breach appears here when someone who is not on a zone's allow-list is detected inside its boundary.`}
+        description={`${kindMeta.emptyBody} ${singleDay ? `on ${rangeLabel(from, to)}` : `between ${rangeLabel(from, from)} and ${rangeLabel(to, to)}`}. ${kindMeta.emptyWhy}`}
         icon={CheckCircle2}
-        title="No breaches recorded in this range"
+        title={kindMeta.emptyTitle}
       />
     );
   } else if (meta && !meta.available) {
@@ -770,6 +795,9 @@ export default function EventLog({ mode = null }) {
       : status === 'new' ? 'Unacknowledged' : 'Acknowledged';
 
   const filterSummary = noEntry ? [
+    // FIRST, and not a filter: the two kinds export to the same columns, so a
+    // file that does not name its kind can be read as the other one.
+    ['Rows', kindMeta.label],
     ['Date Range', rangeLabel(from, to)],
     ['Shift', SHIFT_OPTIONS.find((s) => s.id === shift)?.label || 'All shifts'],
     ['Site', siteLabel],
@@ -806,7 +834,7 @@ export default function EventLog({ mode = null }) {
     try {
       if (format === 'csv') {
         const blob = await aiService.zoneBreachesCsv(exportParams(breachFilters));
-        download(blob, `${breachExportName(from, to)}.csv`);
+        download(blob, `${breachExportName(from, to, kind)}.csv`);
         return;
       }
       const pages = await Promise.all(pdfPagePlan(serverTotal).map((p) => aiService.listZoneBreaches({
@@ -816,17 +844,16 @@ export default function EventLog({ mode = null }) {
         .flatMap((r) => r?.data || [])
         .map((row) => normalizeEvent(row, cameraIndex))
         .filter(Boolean);
-      const overflow = pdfOverflowNote(serverTotal, all.length);
+      const overflow = pdfOverflowNote(serverTotal, all.length, kind);
       await downloadPdf(all, from, to, [
         ...filterSummary,
         ...(overflow ? [['Note', overflow]] : []),
       ], {
-        title: BREACH_REPORT_TITLE,
+        title: kindMeta.reportTitle,
         reportPrefix: 'RPT-ZONE',
-        filename: breachExportName(from, to),
+        filename: breachExportName(from, to, kind),
         tagline: 'AI VIDEO ANALYTICS  -  RESTRICTED ZONES',
-        subtitle: overflow
-          || 'Every restricted-zone entry matching the filters below, newest first.',
+        subtitle: overflow || kindMeta.reportSubtitle,
         footer: 'Exported from Drishyam No-entry areas.',
         rowNoun: 'breaches',
         tableTitle: 'Breaches',
@@ -867,19 +894,24 @@ export default function EventLog({ mode = null }) {
         icon={noEntry ? Ban : ScrollText}
         title={noEntry ? 'No-entry areas' : 'Activity history'}
         description={noEntry
-          ? 'Every recorded entry into a restricted zone, newest first, with the evidence attached. Filter by site, camera, zone, severity, date range and shift; acknowledge or resolve each one, and export the whole range as CSV or PDF.'
+          ? 'What your zones reported: entries into a restricted zone, and the times a zone went over its capacity — two lists, because they take different actions. Newest first, with the evidence attached. Filter by site, camera, zone, severity, date range and shift; acknowledge or resolve each one, and export the whole range as CSV or PDF.'
           : 'Every AI detection, security event and system event, in one searchable record — with the evidence attached.'}
         descriptionAs="tooltip"
         tagline={noEntry
-          ? `Restricted-zone entries, newest first · ${rangeLabel(from, to)} · ${totalRows.toLocaleString()} ${totalRows === 1 ? 'breach' : 'breaches'}`
+          ? `${kindMeta.tagline} · ${rangeLabel(from, to)} · ${totalRows.toLocaleString()} ${totalRows === 1 ? kindMeta.noun : kindMeta.nouns}`
           : `${rangeLabel(from, to)} · ${counts.all.toLocaleString()} events${singleDay ? '' : ' · attendance events need a single-day range'}`}
         context={noEntry ? (
+          // What this list deliberately leaves out, and where it is instead.
           // The old page mixed unrecognised faces and loitering in with real
-          // intrusions. They are still recorded — they are just not breaches,
-          // and this says where they went.
+          // intrusions; the capacity list leaves out the camera- and
+          // room-level totals, which are over a threshold of their own and not
+          // a zone going over its limit. Both are still recorded — they are
+          // just not this — and this says where they went.
           <PageContext icon={Info}>
             <span className="min-w-0">
-              Unrecognised faces are on{' '}
+              {kind === 'capacity'
+                ? 'Camera and room totals over their own thresholds are on '
+                : 'Unrecognised faces are on '}
               <Link className="font-semibold text-brand-ink underline-offset-2 hover:underline" to="/event-logs">
                 Activity history
               </Link>
@@ -943,7 +975,17 @@ export default function EventLog({ mode = null }) {
               in no-entry mode is already answered — and three of the four
               (Staff Violations, Queue Alerts, System Events) could only ever
               show zero. */}
-          {noEntry ? null : (
+          {/* In no-entry mode the quick views are replaced rather than dropped:
+              the question "which KIND of event am I here for" still has two
+              answers here, and this is where this page has always answered it.
+              The other three views (Staff Violations, Queue Alerts, System
+              Events) could only ever show zero. */}
+          {noEntry ? (
+            <>
+              <LogBreachKinds kind={kind} onKind={pickKind} />
+              <div className="border-t border-line-subtle" aria-hidden="true" />
+            </>
+          ) : (
             <>
               <LogQuickFilters
                 view={view}
@@ -981,7 +1023,12 @@ export default function EventLog({ mode = null }) {
             panel says "This page" so the numbers are not read as the month's. */}
         {noEntry && showTrends ? (
           <div className="shrink-0">
-            <BreachTrends data={trendsQuery.data} loading={trendsQuery.isFetching} />
+            <BreachTrends
+              data={trendsQuery.data}
+              loading={trendsQuery.isFetching}
+              noun={{ one: kindMeta.noun, many: kindMeta.nouns }}
+              title={`${kindMeta.label} trends`}
+            />
           </div>
         ) : null}
 
@@ -1046,7 +1093,7 @@ export default function EventLog({ mode = null }) {
               onPage={setRequestedPage}
               onPageSize={(size) => { setPageSize(size); refilter(); }}
               onLoadMore={loadMore}
-              rowNoun={noEntry ? 'breaches' : 'events'}
+              rowNoun={noEntry ? kindMeta.nouns : 'events'}
               checked={checked}
               canAck={canAck}
               onCheck={(id) => setChecked((prev) => {
