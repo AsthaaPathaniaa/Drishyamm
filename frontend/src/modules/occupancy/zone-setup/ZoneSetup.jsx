@@ -79,11 +79,16 @@ import Panel from '@/core/ui/panel';
 import ConfirmDialog from '@/core/ui/confirm-dialog';
 import ZoneCanvas from '@/modules/headcount/ZoneCanvas';
 import { aiService } from '@/core/services/ai';
+import { buildEnablePayload } from '@/core/services/aiCamera';
 import { useOccupancy } from '../useOccupancy';
 import { defaultRoom, removeRoom, saveRoom } from '../room-settings';
 import {
   boundaryOn, colorsOnCamera, hasShape, newZoneId, zoneProblems, zonesOnCamera,
 } from '../zone-model';
+import {
+  applyZoneEntry, enableBodyDetection, zoneDetectorProblem, zoneEntry,
+} from '@/core/services/zoneDetector';
+import { ZoneDetectorDialog } from '@/core/components/ZoneDetectorDialog';
 import ZoneRail from './ZoneRail';
 import CanvasBar from './CanvasBar';
 import { ZoneIdentityFields } from './StepBehaviour';
@@ -93,7 +98,7 @@ import CleanFeed from './CleanFeed';
 import GateEditor from './GateEditor';
 import GateLineEditor from './GateLineEditor';
 import {
-  CanvasFrame, ResultNote, SetupGrid, SetupHeader, StepTitle,
+  CanvasFrame, CanvasLoading, ResultNote, SetupGrid, SetupHeader, StepTitle,
 } from './SetupChrome';
 import { useZoneDetections } from './useZoneDetections';
 import { defaultAccess } from './access-data';
@@ -123,7 +128,8 @@ export default function ZoneSetup() {
   // Live polling off: this page writes rules. The zone list still loads once,
   // so the camera registry and the current counts are real.
   const {
-    regionZones, cameras, camByMonitor, rooms: saved, setRooms, gates, refreshGates, ready, errors,
+    regionZones, cameras, camByMonitor, rooms: saved, setRooms, gates, refreshGates,
+    refreshRegistry, ready, gatesReady, errors,
   } = useOccupancy({ live: false });
   // The footfall camera list could not be read. Every camera then looks
   // unknown to the service, so the gate editors must say the service is down
@@ -281,6 +287,23 @@ export default function ZoneSetup() {
   );
 
   if (gateCamera) {
+    // The gates come from their own call, which the camera list does not wait
+    // for. Mounting the editor before it answers is what hid saved lines: the
+    // editor seeded itself from a gate that was not there yet.
+    if (!gatesReady) {
+      return (
+        <OperationsPage>
+          <SetupHeader onCancel={cancel} />
+          <PageContent className="gap-3" scroll>
+            <Panel bodyClass="p-3" icon={Waypoints} title={<StepTitle n={1} text="Place the line" />}>
+              <CanvasFrame>
+                <CanvasLoading label={`Loading the saved line for ${gateCamera.label}…`} />
+              </CanvasFrame>
+            </Panel>
+          </PageContent>
+        </OperationsPage>
+      );
+    }
     const colors = colorsOnCamera(saved, gateCam);
     return (
       <>
@@ -301,6 +324,7 @@ export default function ZoneSetup() {
             <ZoneRail
               activeGate={gateCam}
               cameras={cameras}
+              camByMonitor={camByMonitor}
               gates={gates}
               mode={group}
               onAddZone={addZone}
@@ -365,10 +389,12 @@ export default function ZoneSetup() {
         dirtyRef={dirtyRef}
         flash={flash}
         footfallDown={footfallDown}
+        gatesReady={gatesReady}
         group={group}
         isNew={pending?.id === zone.id}
         key={zone.id}
         onAddZone={addZone}
+        onRefreshRegistry={refreshRegistry}
         onAskDelete={askDelete}
         onCam={(cam) => go({ cam })}
         onStopGate={askStopGate}
@@ -500,23 +526,38 @@ function seedFrom(zone, saved, camByMonitor) {
 function ZoneEditorPage({
   zone, saved, regionZones, cameras, camByMonitor, camParam, group, onGroup, gates, onRefreshGates, isNew,
   pendingId, onPickZone, onPickGate, onStopGate, onAddZone, onAskDelete, onCam, onSaved, onCancel,
-  ready, dirtyRef, flash, footfallDown,
+  ready, dirtyRef, flash, footfallDown, gatesReady, onRefreshRegistry,
 }) {
   const [draft, setDraft] = useState(() => seedFrom(zone, saved, camByMonitor));
   const [baseline, setBaseline] = useState(() => JSON.stringify(draft));
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState(null);
   const [canvasMode, setCanvasMode] = useState('draw');
+  // The inline "catch people with no visible face" action in the access step.
+  // Its own state rather than the save's, because it is a change to the
+  // CAMERA, not to this zone, and it can succeed or fail on its own.
+  const [enablingBody, setEnablingBody] = useState(false);
+  const [bodyNote, setBodyNote] = useState('');
   // Whether the operator touched a shape. An empty boundary only clears a
   // camera's area when they did: the same empty array also means "the camera's
   // shape had not loaded when this opened", and that must not wipe it.
   const [boundaryEdited, setBoundaryEdited] = useState(false);
+  // The cameras on this zone that nothing is watching yet, held while the
+  // operator answers which detector they should use. The save that raised the
+  // question resumes once they have.
+  const [zoneGate, setZoneGate] = useState(null);
 
   const dirty = JSON.stringify(draft) !== baseline;
   // An entry line moved but not saved is unsaved work too.
   const [lineDirty, setLineDirty] = useState(false);
   useEffect(() => { dirtyRef.current = dirty || lineDirty; }, [dirty, lineDirty, dirtyRef]);
 
+  // `?cam=` SELECTS WITHIN THE OPEN ZONE. It does not choose which zone opens
+  // -- that is `?zone=` (which also accepts a monitorId and opens that camera
+  // on its own view) and `?gate=`. A camera not in this zone is ignored here
+  // rather than switching the page to it, which is correct for a rail
+  // selection and is why a link that meant "open this camera" must not use
+  // this parameter: it fails silently, landing on whatever zone was chosen.
   const activeCam = draft.cameras.includes(camParam) ? camParam : draft.cameras[0];
   const nameOf = (m) => cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name || m;
   const notCounting = cameras.find((c) => c.id === activeCam)?.counting === false;
@@ -619,12 +660,73 @@ function ZoneEditorPage({
   // only changes which view the intrusion rules run on.
   const makePrimary = (m) => setDraft((d) => ({ ...d, cameras: [m, ...d.cameras.filter((c) => c !== m)] }));
 
-  const save = async () => {
+  // The AI camera row for the view whose rules are being edited. `camByMonitor`
+  // is the GET /ai/cameras registry the page already polls, so this is the same
+  // answer the rest of the page is working from.
+  const activeAiCamera = camByMonitor[activeCam] || null;
+
+  /**
+   * Turn body detection on for this camera, from the access step.
+   *
+   * Refreshes the registry afterwards so the panel re-reads the camera and
+   * the warning disappears, rather than leaving the operator looking at a
+   * sentence that is no longer true.
+   */
+  const enableBody = async () => {
+    setEnablingBody(true);
+    setBodyNote('');
+    const res = await enableBodyDetection({
+      row: activeAiCamera,
+      buildPayload: buildEnablePayload,
+      enableCamera: (id, payload) => aiService.updateCameraAiLifecycle(id, payload),
+    });
+    setBodyNote(res.note);
+    setEnablingBody(false);
+    if (res.status === 'turned-on') await onRefreshRegistry?.();
+  };
+
+  const save = async ({ detectorChosen = false, carried = [] } = {}) => {
     const problems = zoneProblems(draft, saved, nameOf);
+    // A zone cannot be ARMED on a camera with nothing detecting people: the
+    // backend refuses it with a 409, and an operator should never have to send
+    // a save to find that out. Checked per view, because a zone can span
+    // cameras and only one of them may be anonymous.
+    for (const m of draft.cameras || []) {
+      const problem = zoneDetectorProblem(camByMonitor[m], nameOf(m));
+      if (problem) problems.push(problem);
+    }
     if (problems.length) {
       setResult({ blocked: problems });
       return;
     }
+
+    // The camera whose master AI switch is off is the one the check above
+    // deliberately passes over -- AI off is the operator's own choice, not a
+    // detector fault. But this save writes counting config to every camera the
+    // zone is drawn on (room-settings' `pushCameras`), and that write is
+    // refused for a camera with AI off. Until now it was refused one camera at
+    // a time, after the zone itself had been stored, and came back as "a camera
+    // still has the old boundary and limit".
+    //
+    // So it is asked here instead, once, for all of them -- and answering it
+    // switches the master on, which is why the counting write afterwards is no
+    // longer refused.
+    //
+    // Only the zone's OWN cameras. A camera being REMOVED from the zone is
+    // written to as well (`touched` in saveRoom), but asking an operator to
+    // switch AI on for a camera they are taking this zone off would be the
+    // wrong question about the right event.
+    if (!detectorChosen) {
+      const gate = zoneEntry(
+        (draft.cameras || []).map((m) => camByMonitor[m]).filter(Boolean),
+        (row) => nameOf(row.monitorId),
+      );
+      if (gate) {
+        setZoneGate(gate);
+        return;
+      }
+    }
+
     setSaving(true);
     setResult(null);
     const res = await saveRoom({
@@ -634,9 +736,19 @@ function ZoneEditorPage({
     }, {
       registry: camByMonitor,
       clearBoundary: boundaryEdited,
+      // So a camera the save could not reach is named in the result, not
+      // counted. `nameOf` is the same resolution the rail and the canvas bar
+      // use, and falls back to the monitor id only when nothing knows it.
+      cameraName: nameOf,
     });
     setSaving(false);
-    setResult(res);
+    // Anything the detector dialog had to report comes out HERE, with the save
+    // it interrupted, rather than in the drawer it was asked from -- a camera
+    // whose flag saved but which the AI service did not start is a fact about
+    // this save, and the drawer may well be shut by now.
+    setResult(carried.length
+      ? { ...res, error: [res.error, ...carried].filter(Boolean).join(' ') }
+      : res);
     setBoundaryEdited(false);
     // The server id comes back on the first save. Without it in the draft the
     // next save would create a second copy of this zone instead of updating it.
@@ -655,6 +767,7 @@ function ZoneEditorPage({
   const remove = () => onAskDelete({ id: draft.id, name: draft.name || zone.label, cameras: draft.cameras });
 
   return (
+    <>
     <OperationsPage>
       <SetupHeader
         onCancel={onCancel}
@@ -665,11 +778,15 @@ function ZoneEditorPage({
                 drawer does not have to be opened to know what it holds. */}
             <RulesDrawer
               access={access}
+              bodyNote={bodyNote}
+              camera={activeAiCamera}
               cameraName={nameOf(activeCam)}
               count={liveCount ?? zone.count ?? 0}
               dirty={dirty}
               draft={draft}
+              enablingBody={enablingBody}
               isNew={isNew}
+              onEnableBodyDetection={enableBody}
               live={liveCount != null}
               locked={awaitingShape}
               lockedOut={lockedOut}
@@ -693,7 +810,7 @@ function ZoneEditorPage({
                 dirty ? 'ring-2 ring-brand/35 ring-offset-1 ring-offset-surface' : ''
               }`}
               disabled={saving}
-              onClick={save}
+              onClick={() => save()}
               title={dirty ? 'This zone has unsaved changes' : 'Everything on this zone is saved'}
               type="button"
             >
@@ -721,6 +838,7 @@ function ZoneEditorPage({
               activeCam={activeCam}
               activeZoneId={draft.id}
               cameras={cameras}
+              camByMonitor={camByMonitor}
               gates={gates}
               mode={group}
               onAddZone={onAddZone}
@@ -806,6 +924,7 @@ function ZoneEditorPage({
                     cameraName={nameOf(activeCam)}
                     footfallDown={footfallDown}
                     gate={gates[activeCam]}
+                    gatesReady={gatesReady}
                     key={`line:${activeCam}`}
                     monitorId={activeCam}
                     onDirty={setLineDirty}
@@ -875,6 +994,38 @@ function ZoneEditorPage({
         />
       </PageContent>
     </OperationsPage>
+
+    {/* Which detector should watch the cameras this zone is drawn on. Asked
+        by the save, and the save finishes itself once it is answered -- the
+        operator pressed Save, so the question is an interruption, not a
+        replacement for what they asked for. */}
+    <ZoneDetectorDialog
+      entry={zoneGate}
+      onChoose={async (option) => {
+        const res = await applyZoneEntry({
+          entry: zoneGate,
+          option,
+          buildPayload: buildEnablePayload,
+          enableCamera: (id, payload) => aiService.updateCameraAiLifecycle(id, payload),
+          nameOf: (row) => nameOf(row.monitorId),
+        });
+        // Thrown, because that is how the dialog stays open and shows why. A
+        // camera that did not change is a camera whose half of the zone still
+        // cannot fire, so saving the zone now would be saving a known lie.
+        if (res.failed.length) throw new Error(res.note);
+        // Re-read, so the editor's own warnings stop describing a camera that
+        // has just changed underneath them.
+        await onRefreshRegistry?.();
+        setZoneGate(null);
+        // The cameras were switched on a moment ago and the registry in this
+        // closure is still the old one, so the gate is not asked again -- it
+        // would ask about cameras it has already fixed.
+        await save({ detectorChosen: true, carried: res.notices });
+      }}
+      onOpenChange={(open) => { if (!open) setZoneGate(null); }}
+      open={Boolean(zoneGate)}
+    />
+    </>
   );
 }
 

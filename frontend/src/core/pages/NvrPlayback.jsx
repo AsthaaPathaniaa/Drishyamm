@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import Hls from 'hls.js';
 import {
   AlertTriangle, ArrowRight, Bookmark, Camera as CameraIcon, CalendarDays, Check, ChevronDown, CirclePlay,
-  Clock, Loader2, Maximize, Pause, Play, RotateCcw, RotateCw, Video, VolumeX,
+  Clock, Loader2, Maximize, Pause, Play, RotateCcw, RotateCw, Video, Volume2, VolumeX, ShieldCheck, Footprints, FolderPlus, FastForward, Clapperboard, AudioLines,
 } from 'lucide-react';
 import { cn } from '@/core/lib/utils';
+import TimeField from '@/core/ui/TimeField';
 import { PageCard } from '@/core/layout/OperationsPage';
 import { cameraHealthService } from '@/core/services/cameraHealth';
 import { aiService } from '@/core/services/ai';
@@ -18,6 +19,17 @@ import CameraPicker from '@/core/pages/playback/CameraPicker';
 import PlaybackTimeline from '@/core/pages/playback/PlaybackTimeline';
 import EventsPanel from '@/core/pages/playback/EventsPanel';
 import ClipExport from '@/core/pages/playback/ClipExport';
+import EvidenceExportDialog from '@/modules/investigation/EvidenceExportDialog';
+import AddToCaseDialog from '@/modules/investigation/AddToCaseDialog';
+import SynopsisDialog from '@/modules/investigation/SynopsisDialog';
+import { speechService } from '@/core/services/investigate';
+import { itemFrom } from '@/modules/investigation/case-model';
+import { journeyService } from '@/core/services/investigate';
+import { clickToGrid } from '@/modules/investigation/journey-model';
+import { shades, skimTarget, skimTotals, toRanges } from '@/modules/investigation/skim-model';
+import api from '@/core/services/api';
+import { useAuthStore } from '@/core/store/authStore';
+import { makeEntitlement } from '@/core/nav/entitlements';
 import {
   DAY, EVENT_CATEGORIES, MINUTE, PRESETS, PREROLL_MS, SESSION_MAX_MS, atTime, binToMarker, cameraState, clamp, clipAround,
   dayEnd, dayKey, dayStart, fmtClock, fmtDate, fmtDuration, iso, linkWindow, loadBookmarks, loadThumbs,
@@ -30,7 +42,39 @@ const EVENTS_PAGE = 100;
 const LAST_CAMERA_KEY = 'playback.lastCamera';
 const END_GRACE_MS = 3000;          // slack between the NVR's end of footage and our clock
 const STALL_MS = 20_000;            // no new video for this long while playing = the replay died
+// Over the relay an open socket means the replay is alive: a busy NVR can go
+// quiet for half a minute and then carry on. Restarting would throw the
+// buffer away and queue a new session behind the stalled one, so the player
+// waits (buffering spinner) until the socket has been silent this long.
+const RELAY_SILENT_MS = 90_000;
 const RESUME_RESTART_MS = 20_000;   // the NVR keeps replaying while paused; past this, resume re-asks from the paused moment
+// When the buffer runs dry the player holds (paused, spinner) until it has a
+// lead again, instead of playing a fraction of a second and stopping again.
+// On a recorder link slower than real time the lead is sized so playback then
+// runs PLAY_RUN_S without a stop: lead = PLAY_RUN_S × (speed − link rate).
+const LEAD_MIN_S = 2;
+const LEAD_MAX_S = 30;
+const PLAY_RUN_S = 20;
+const DRY_S = 0.4;                  // less than this ahead while playing = the buffer ran dry
+// NVRs send replay in bursts with long silences, so a rate measured over a
+// short window swings wildly. Measure over RATE_WINDOW_MS, and back off: a
+// buffer that runs dry within PLAY_RUN_S of resuming doubles the lead needed
+// next time (2 → 4 → 8 … LEAD_MAX_S s); a long smooth run halves it again.
+// Without this, a link just under real time played ~1 s, stopped, refilled
+// 2 s, played ~1 s … (2026-11-21, testing server: "buffering every second").
+const RATE_WINDOW_MS = 60_000;
+// Play, and if the browser refuses sound without a click (autoplay policy, e.g.
+// a session that restarts on its own while unmuted), play muted instead of
+// leaving the picture stopped.
+function playOrMute(video, onForcedMute) {
+  video.play().catch((err) => {
+    if (err?.name !== 'NotAllowedError' || video.muted) return;
+    video.muted = true;
+    onForcedMute?.();
+    video.play().catch(() => {});
+  });
+}
+
 const HLS_CONFIG = {
   startPosition: 0,                 // from the first second the NVR sent, not the live edge
   backBufferLength: 180,            // keep 3 min behind the playhead for instant rewind
@@ -119,7 +163,6 @@ export default function NvrPlayback() {
   const stageRef = useRef(null);
   const speedRef = useRef(null);
   const dateInputRef = useRef(null);
-  const fromInputRef = useRef(null);
   const hlsRef = useRef(null);
   // Fast path: the NVR's own stream over the live relay (see attachRelay).
   const relayRef = useRef(null);
@@ -131,6 +174,7 @@ export default function NvrPlayback() {
   const monitorRef = useRef(monitorId);
   const phaseRef = useRef('idle');
   const rateRef = useRef(1);
+  const mutedRef = useRef(false);      // starts with sound; playOrMute mutes if the browser refuses
   const wallRef = useRef(null);       // playhead wall clock, updated on every timeupdate
   const pausedAtRef = useRef(null);
   const startRef = useRef(null);
@@ -143,16 +187,34 @@ export default function NvrPlayback() {
   const [error, setError] = useState(null);
   const [wallMs, setWallMs] = useState(null);
   const [bufferedMs, setBufferedMs] = useState(null);
+  const [buffering, setBuffering] = useState(null);   // { rate, lead, target } while holding for footage
+  const holdRef = useRef(false);                        // paused by the buffering hold, not by the viewer
+  const waitingRef = useRef(null);                      // the hold's handler for the video 'waiting' event
   const [playing, setPlaying] = useState(false);
   const [rate, setRateState] = useState(1);
   const [uiVisible, setUiVisible] = useState(true);
   const [speedOpen, setSpeedOpen] = useState(false);
+  const [muted, setMuted] = useState(false);
+  // The browser refused to play with sound: show the player as muted.
+  const forcedMute = useCallback(() => { mutedRef.current = true; setMuted(true); }, []);
   const [toast, setToast] = useState(null);
   const [thumbs, setThumbs] = useState(loadThumbs);
   const [bookmarkVersion, setBookmarkVersion] = useState(0);
   const [hidden, setHidden] = useState(() => new Set());
   const [exportRange, setExportRange] = useState(() => clipAround(win.start + 45_000));
   const [exportNotice, setExportNotice] = useState(null);
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const entitlement = makeEntitlement(useAuthStore((st) => st.user));
+  const canEvidence = entitlement.has('evidence_export');
+  const canCase = entitlement.has('investigate_cases');
+  const canAudio = entitlement.has('investigate_audio');
+  const [casing, setCasing] = useState(false);
+  // Click to track (investigation I-3): while on, a click on the picture finds
+  // the person there (from the search index) and opens where they went.
+  const canTrack = entitlement.has('investigate_search');
+  const navigate = useNavigate();
+  const [trackMode, setTrackMode] = useState(false);
+  const [trackNote, setTrackNote] = useState(null);
 
   useEffect(() => { winRef.current = win; }, [win]);
   useEffect(() => { monitorRef.current = monitorId; }, [monitorId]);
@@ -225,6 +287,33 @@ export default function NvrPlayback() {
     refetchInterval: span.end > now ? 60_000 : false,
     retry: (n, err) => err?.response?.status !== 403 && n < 2,
   });
+  // Smart Skim (investigation I-6): people on screen along the timeline, from
+  // the search index, and the busy stretches "Play only activity" plays.
+  const activityQuery = useQuery({
+    queryKey: ['playback', 'activity', monitorId, span.start, span.end],
+    enabled: Boolean(monitorId) && canTrack,
+    queryFn: () => api.get('/investigate/activity', {
+      params: { monitorId, from: iso(span.start), to: iso(Math.min(span.end, now)), binS: Math.max(5, (span.end - span.start) / 1000 / 600) },
+    }).then((r) => r.data),
+    staleTime: 30_000,
+    refetchInterval: span.end > now ? 60_000 : false,
+    retry: false,
+  });
+  const activity = useMemo(() => {
+    const d = activityQuery.data;
+    if (!d?.bins?.length || !d.passes) return null;
+    return { since: Date.parse(d.since), binS: d.bin_s, bins: d.bins, shade: shades(d.bins), ranges: toRanges(d.segments) };
+  }, [activityQuery.data]);
+  const [skim, setSkim] = useState(false);
+  const [synopsisOpen, setSynopsisOpen] = useState(false);
+  const skimInfo = activity ? skimTotals(activity.ranges, span.start, Math.min(span.end, now)) : null;
+  // Read by the video's timeupdate handler; kept current by the effect below.
+  const skimRef = useRef(null);
+  const seekRef = useRef(null);
+  useEffect(() => {
+    skimRef.current = skim && activity ? { ranges: activity.ranges, lastJump: skimRef.current?.lastJump || 0 } : null;
+  }, [skim, activity]);
+
   // AI routes answer 403 on plans without AI; that is a plan fact, not a fault.
   const eventsUnavailable = eventsQuery.error?.response?.status === 403
     ? "AI events aren't part of this account's plan. Playback, the timeline and clip export still work."
@@ -255,10 +344,10 @@ export default function NvrPlayback() {
   }, [events, wallMs]);
 
   // ── Session ───────────────────────────────────────────────────────────────
-  const flash = useCallback((text) => {
+  const flash = useCallback((text, ms = 1800) => {
     setToast(text);
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), 1800);
+    toastTimer.current = setTimeout(() => setToast(null), ms);
   }, []);
 
   const pokeUi = useCallback(() => {
@@ -318,7 +407,7 @@ export default function NvrPlayback() {
           if (gen !== genRef.current) return;
           setPhase('playing');
           video.playbackRate = rateRef.current;
-          video.play().catch(() => {});
+          playOrMute(video, forcedMute);
         });
         hls.on(Hls.Events.ERROR, (_e, d) => {
           if (!d?.fatal || gen !== genRef.current) return;
@@ -340,7 +429,7 @@ export default function NvrPlayback() {
           if (gen !== genRef.current) return;
           setPhase('playing');
           video.playbackRate = rateRef.current;
-          video.play().catch(() => {});
+          playOrMute(video, forcedMute);
         }, { once: true });
         video.addEventListener('error', () => {
           if (gen !== genRef.current) return;
@@ -353,7 +442,7 @@ export default function NvrPlayback() {
       }
     };
     run();
-  }, [setPhase]);
+  }, [setPhase, forcedMute]);
 
   // Fast path: the NVR's own stream (H.265 as recorded, no server transcode)
   // over the backend live relay WebSocket into MediaSource. Every frame is
@@ -368,7 +457,7 @@ export default function NvrPlayback() {
       : `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}${API_BASE}`;
     const ws = new WebSocket(`${wsBase}/api/stream/live?ticket=${encodeURIComponent(ticket)}`);
     ws.binaryType = 'arraybuffer';
-    const r = { ws, ms: null, sb: null, url: null, queue: [], mime: null, expectInit: false, started: false, dead: false, lastTrim: 0 };
+    const r = { ws, ms: null, sb: null, url: null, queue: [], mime: null, expectInit: false, started: false, dead: false, lastTrim: 0, lastDataAt: Date.now() };
     relayRef.current = r;
 
     const trim = (force) => {
@@ -395,13 +484,14 @@ export default function NvrPlayback() {
         video.currentTime = video.buffered.start(0);
         setPhase('playing');
         video.playbackRate = rateRef.current;
-        video.play().catch(() => {});
+        playOrMute(video, forcedMute);
       }
       trim(false);
       pump();
     };
     ws.onmessage = (e) => {
       if (r.dead || gen !== genRef.current) return;
+      r.lastDataAt = Date.now();
       if (typeof e.data === 'string') {
         let msg = null;
         try { msg = JSON.parse(e.data); } catch { return; }
@@ -448,13 +538,14 @@ export default function NvrPlayback() {
       pump();
     };
     ws.onclose = () => {
+      r.closed = true;                             // nothing more is coming: the hold plays out what's left
       if (r.dead || gen !== genRef.current) return;
       // Closed before a single frame: the NVR had nothing, or refused. Let the
       // HLS path try (it reports "no footage" properly). After playing, the
       // stall check sees the end and carries on from there.
       if (!r.started) fallbackRef.current?.(gen);
     };
-  }, [setPhase]);
+  }, [setPhase, forcedMute]);
 
   // Replay from `target` (epoch ms). Inside the range it plays to the range's
   // end; outside it (day view) to the end of that day. Sessions are cut into
@@ -495,6 +586,11 @@ export default function NvrPlayback() {
       const data = await playbackService.start({ monitorId: mon, start: iso(startMs), end: iso(endMs), relay, hevc: canDecodeHevc() });
       if (gen !== genRef.current) { playbackService.stop(data.pathName).catch(() => {}); return; }
       sessionRef.current.pathName = data.pathName;
+      // The recorder is already serving all the streams it serves well
+      // (backend nvrLoad): say so, rather than leave the player to stall.
+      if (data.nvrLoad?.full) {
+        flash(`Recorder busy: ${data.nvrLoad.inUse} of ${data.nvrLoad.limit} streams in use. Playback may pause; closing other live views frees it.`, 8000);
+      }
       if (data.mode === 'relay' && data.ticket) attachRelay(data.ticket, gen);
       else attach(data.hlsUrl, gen);
     } catch (e) {
@@ -502,7 +598,7 @@ export default function NvrPlayback() {
       setPhase('error');
       setError(e?.response?.data?.message || 'Could not start NVR playback.');
     }
-  }, [attach, attachRelay, setPhase, teardown]);
+  }, [attach, attachRelay, flash, setPhase, teardown]);
 
   const onStreamLost = useCallback((gen) => {
     const s = sessionRef.current;
@@ -545,14 +641,83 @@ export default function NvrPlayback() {
     const id = setInterval(() => {
       const v = videoRef.current;
       const s = sessionRef.current;
-      if (!v || !s || v.paused || !s.played) { lastChange = Date.now(); return; }
+      if (!v || !s || (v.paused && !holdRef.current) || !s.played) { lastChange = Date.now(); return; }
       let end = 0;
       try { end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0; } catch { /* ignore */ }
       if (end > lastEnd + 0.1) { lastEnd = end; lastChange = Date.now(); return; }
+      const r = relayRef.current;
+      if (r && !r.closed && Date.now() - r.lastDataAt < RELAY_SILENT_MS) { lastChange = Date.now(); return; }
       if (Date.now() - lastChange > STALL_MS && v.currentTime >= end - 0.5) lostRef.current?.(s.gen);
     }, 2000);
     return () => clearInterval(id);
   }, [phase]);
+
+  // Buffering hold (see LEAD_MIN_S). The link rate is measured from how fast
+  // the buffered end grows, in seconds of footage per second of wall time.
+  useEffect(() => {
+    if (phase !== 'playing') return undefined;
+    const samples = [];
+    let backoff = LEAD_MIN_S;
+    let resumedAt = 0;
+    const enterHold = (v, info) => {
+      const now = performance.now();
+      backoff = resumedAt && now - resumedAt < PLAY_RUN_S * 1000
+        ? Math.min(LEAD_MAX_S, backoff * 2)
+        : Math.max(LEAD_MIN_S, backoff / 2);
+      const target = Math.max(info.rateTarget, backoff);
+      holdRef.current = true;
+      v.pause();
+      setBuffering({ rate: info.rate, lead: info.lead, target: Math.ceil(target) });
+    };
+    const measure = (v) => {
+      let end = 0;
+      try { end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0; } catch { /* ignore */ }
+      const now = performance.now();
+      const [t0, e0] = samples.length ? samples[0] : [now, end];
+      const linkRate = now - t0 >= 4000 ? Math.max(0, (end - e0) / ((now - t0) / 1000)) : null;
+      const speed = v.playbackRate || 1;
+      const rateTarget = linkRate != null && linkRate < speed * 0.95
+        ? Math.min(LEAD_MAX_S, Math.max(LEAD_MIN_S, PLAY_RUN_S * (speed - linkRate)))
+        : LEAD_MIN_S;
+      return { end, now, linkRate, rateTarget, lead: Math.max(0, end - v.currentTime) };
+    };
+    // The browser ran out of frames: hold at once, so the sound stops with the
+    // picture instead of running on over a frozen frame.
+    waitingRef.current = () => {
+      const v = videoRef.current;
+      const s = sessionRef.current;
+      if (!v || !s?.played || v.paused || v.seeking || holdRef.current || relayRef.current?.closed) return;
+      const m = measure(v);
+      if (m.lead < DRY_S) enterHold(v, { rate: m.linkRate, lead: Math.floor(m.lead), rateTarget: m.rateTarget });
+    };
+    const id = setInterval(() => {
+      const v = videoRef.current;
+      const s = sessionRef.current;
+      if (!v || !s) return;
+      const { end, now, linkRate, rateTarget, lead } = measure(v);
+      samples.push([now, end]);
+      while (samples.length > 2 && now - samples[0][0] > RATE_WINDOW_MS) samples.shift();
+      const closed = !!relayRef.current?.closed;
+      if (holdRef.current) {
+        const target = Math.max(rateTarget, backoff);
+        const info = { rate: linkRate, lead: Math.floor(lead), target: Math.ceil(target) };
+        if (lead >= target || closed) {
+          holdRef.current = false;
+          resumedAt = now;
+          setBuffering(null);
+          playOrMute(v, forcedMute);
+        } else {
+          setBuffering((prev) => (prev && prev.lead === info.lead && prev.target === info.target
+            && Math.round((prev.rate ?? -1) * 100) === Math.round((info.rate ?? -1) * 100) ? prev : info));
+        }
+        return;
+      }
+      if (!v.paused && s.played && lead < DRY_S && !closed) {
+        enterHold(v, { rate: linkRate, lead: Math.floor(lead), rateTarget });
+      }
+    }, 250);
+    return () => { clearInterval(id); waitingRef.current = null; holdRef.current = false; setBuffering(null); };
+  }, [phase, forcedMute]);
 
   useEffect(() => () => { genRef.current += 1; teardown(); }, [teardown]);
   useEffect(() => {
@@ -592,6 +757,15 @@ export default function NvrPlayback() {
         setBufferedMs((prev) => (prev != null && Math.abs(prev - end) < 1000 ? prev : end));
       }
     } catch { /* ignore */ }
+    // Play only activity (Smart Skim): outside a busy stretch, jump to the next.
+    const sk = skimRef.current;
+    if (sk && !v.paused) {
+      const target = skimTarget(sk.ranges, wall);
+      if (target !== null && target - wall > 1500 && Date.now() - sk.lastJump > 3000) {
+        sk.lastJump = Date.now();
+        seekRef.current?.(target);
+      }
+    }
   };
   const onPlay = () => { setPlaying(true); pausedAtRef.current = null; pokeUi(); };
   const onPlaying = () => {
@@ -600,7 +774,10 @@ export default function NvrPlayback() {
     s.played = true;
     if (!s.thumbed) { s.thumbed = true; setTimeout(() => grabThumb(s), 1200); }
   };
-  const onPause = () => { setPlaying(false); setUiVisible(true); pausedAtRef.current = Date.now(); };
+  const onPause = () => {
+    if (holdRef.current) return;     // the buffering hold: still "playing" for the viewer
+    setPlaying(false); setUiVisible(true); pausedAtRef.current = Date.now();
+  };
 
   // ── Controls ──────────────────────────────────────────────────────────────
   const togglePlay = useCallback(() => {
@@ -609,12 +786,41 @@ export default function NvrPlayback() {
     if (ph === 'ended') { startRef.current?.(winRef.current.start); return; }
     const v = videoRef.current;
     if (ph !== 'playing' || !v) return;
+    if (holdRef.current) {           // pause pressed while buffering: stay paused once it's ready
+      holdRef.current = false;
+      setBuffering(null);
+      setPlaying(false); setUiVisible(true); pausedAtRef.current = Date.now();
+      return;
+    }
     if (!v.paused) { v.pause(); return; }
     if (pausedAtRef.current && Date.now() - pausedAtRef.current > RESUME_RESTART_MS) {
       startRef.current?.(wallRef.current ?? winRef.current.start);
       return;
     }
-    v.play().catch(() => {});
+    playOrMute(v, forcedMute);
+  }, [forcedMute]);
+
+  const pickPerson = async (e) => {
+    const v = videoRef.current;
+    if (!v || !camera || wallRef.current == null) return;
+    const g = clickToGrid(v.getBoundingClientRect(), v.videoWidth, v.videoHeight, e.clientX, e.clientY);
+    if (!g) return;
+    setTrackNote('Finding that person…');
+    try {
+      const { track_id: id } = await journeyService.trackAt({
+        cameraCode: camera.monitorId, ts: new Date(wallRef.current).toISOString(), x: g.x, y: g.y,
+      });
+      navigate(`/investigate/track/${id}`);
+    } catch (err) {
+      setTrackNote(err?.response?.data?.message || 'No one indexed there. Click on a person while they are on screen.');
+    }
+  };
+
+  const toggleMute = useCallback(() => {
+    const next = !mutedRef.current;
+    mutedRef.current = next;
+    setMuted(next);
+    if (videoRef.current) videoRef.current.muted = next;
   }, []);
 
   const seekTo = useCallback((target, { preroll = false } = {}) => {
@@ -626,13 +832,18 @@ export default function NvrPlayback() {
       for (let i = 0; i < v.buffered.length; i += 1) {
         if (pos >= v.buffered.start(i) && pos <= v.buffered.end(i) - 0.5) {
           v.currentTime = pos;
-          if (v.paused) v.play().catch(() => {});
+          holdRef.current = false;
+          setBuffering(null);
+          if (v.paused) playOrMute(v, forcedMute);
           return;
         }
       }
     }
     startRef.current?.(t);
-  }, []);
+  }, [forcedMute]);
+  useEffect(() => { seekRef.current = seekTo; }, [seekTo]);
+
+
 
   const nudge = useCallback((sec) => {
     seekTo((wallRef.current ?? winRef.current.start) + sec * 1000);
@@ -789,7 +1000,7 @@ export default function NvrPlayback() {
     playbackService.download(url, end - start, (message) => setExportNotice({ tone: 'danger', text: message }));
     setExportNotice({
       tone: 'info',
-      text: `Exporting ${fmtDuration(end - start)} as ${format === 'original' ? 'the original stream' : 'MP4'}. Your browser saves it as it arrives; that takes about as long as the clip, because the NVR replays it in real time.`,
+      text: `Exporting ${fmtDuration(end - start)} as ${format === 'original' ? 'the original stream' : 'MP4'}. The NVR replays it in real time, so the download starts after about ${fmtDuration(end - start)}, once the clip is complete and can be scrubbed.`,
     });
   };
 
@@ -863,7 +1074,7 @@ export default function NvrPlayback() {
   const bufferedPct = bufferedMs != null ? pctOfWin(bufferedMs) : playedPct;
   const overlayOn = uiVisible || !playing;
   const pill = 'flex h-11 items-center gap-2 rounded-lg border border-line bg-surface px-2.5 transition hover:border-line-strong';
-  const timeInput = 'w-22 bg-transparent text-small font-medium tabular-nums text-fg outline-none [&::-webkit-calendar-picker-indicator]:hidden';
+  const timeInput = 'w-12 bg-transparent text-small font-medium tabular-nums text-fg outline-none [&::-webkit-calendar-picker-indicator]:hidden';
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -901,25 +1112,19 @@ export default function NvrPlayback() {
             title="Press Enter to apply"
             className={cn(pill, 'focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/15')}
           >
-            <button type="button" tabIndex={-1} aria-hidden onClick={() => openPicker(fromInputRef.current)} className="text-fg-muted transition hover:text-fg">
-              <Clock className="h-4 w-4" />
-            </button>
-            <input
-              ref={fromInputRef}
-              type="time"
+            <TimeField
               value={draft.from}
-              onChange={(e) => setDraft((d) => ({ ...d, from: e.target.value }))}
+              onChange={(v) => setDraft((d) => ({ ...d, from: v }))}
               onKeyDown={(e) => { if (e.key === 'Enter') applyDraft({ refresh: true }); }}
-              aria-label="From time"
+              ariaLabel="From time"
               className={timeInput}
             />
             <ArrowRight className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-            <input
-              type="time"
+            <TimeField
               value={draft.to}
-              onChange={(e) => setDraft((d) => ({ ...d, to: e.target.value }))}
+              onChange={(v) => setDraft((d) => ({ ...d, to: v }))}
               onKeyDown={(e) => { if (e.key === 'Enter') applyDraft({ refresh: true }); }}
-              aria-label="To time"
+              ariaLabel="To time"
               className={timeInput}
             />
           </div>
@@ -966,15 +1171,32 @@ export default function NvrPlayback() {
                 <video
                   ref={videoRef}
                   playsInline
-                  muted
+                  muted={muted}
                   onTimeUpdate={onTimeUpdate}
                   onProgress={onTimeUpdate}
                   onPlay={onPlay}
                   onPlaying={onPlaying}
+                  onWaiting={() => waitingRef.current?.()}
                   onPause={onPause}
-                  onClick={togglePlay}
-                  className="absolute inset-0 h-full w-full cursor-pointer object-contain"
+                  onClick={trackMode ? (e) => pickPerson(e) : togglePlay}
+                  className={cn('absolute inset-0 h-full w-full object-contain', trackMode ? 'cursor-crosshair' : 'cursor-pointer')}
                 />
+                {skim && !trackMode ? (
+                  <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center">
+                    <span className="rounded-full bg-black/70 px-3 py-1 text-small font-semibold text-white">
+                      {wallMs != null && activity && skimTarget(activity.ranges, wallMs) === null
+                        ? 'No more activity in this range.'
+                        : 'Playing only activity: empty stretches are skipped'}
+                    </span>
+                  </div>
+                ) : null}
+                {trackMode ? (
+                  <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center">
+                    <span className="rounded-full bg-black/70 px-3 py-1 text-small font-semibold text-white">
+                      {trackNote || 'Click a person to see where they went'}
+                    </span>
+                  </div>
+                ) : null}
 
                 <div className={cn('pointer-events-none absolute inset-x-3 top-3 z-20 flex items-start justify-between gap-3 transition-opacity duration-200', overlayOn ? 'opacity-100' : 'opacity-0')}>
                   <div className="min-w-0 rounded-md bg-black/55 px-2.5 py-1.5 backdrop-blur-sm">
@@ -990,7 +1212,7 @@ export default function NvrPlayback() {
                 </div>
 
                 {toast ? (
-                  <div className="pointer-events-none absolute left-1/2 top-16 z-30 -translate-x-1/2 rounded-full bg-black/75 px-3 py-1.5 text-caption font-semibold text-white">
+                  <div className="pointer-events-none absolute left-1/2 top-16 z-30 w-max max-w-[90%] -translate-x-1/2 rounded-2xl bg-black/75 px-3 py-1.5 text-center text-caption font-semibold text-white">
                     {toast}
                   </div>
                 ) : null}
@@ -1025,6 +1247,26 @@ export default function NvrPlayback() {
                       <Loader2 className="h-8 w-8 animate-spin text-brand" />
                       <p className="text-body font-semibold text-white">Fetching footage from the NVR…</p>
                       <p className="text-small text-white/60">On-demand playback takes a few seconds to start.</p>
+                    </div>
+                  </div>
+                ) : null}
+
+                {phase === 'playing' && buffering ? (
+                  <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center bg-slate-950/40">
+                    <div className="flex max-w-sm flex-col items-center gap-2 rounded-2xl bg-black/70 px-4 py-3 text-center">
+                      <Loader2 className="h-7 w-7 animate-spin text-brand" />
+                      <p className="text-small font-semibold text-white">
+                        {buffering.rate != null && buffering.rate < rate * 0.95
+                          ? 'The recorder is sending footage slower than real time'
+                          : 'Buffering footage…'}
+                      </p>
+                      <p className="text-caption tabular-nums text-white/70">
+                        {buffering.lead} of {buffering.target} s buffered
+                        {buffering.rate != null ? ` · link ${buffering.rate.toFixed(2)}× real time` : ''}
+                      </p>
+                      {buffering.rate != null && buffering.rate < rate * 0.95 ? (
+                        <p className="text-caption text-white/60">Playback resumes once enough is buffered. Background streams on this recorder are paused while you watch.</p>
+                      ) : null}
                     </div>
                   </div>
                 ) : null}
@@ -1167,12 +1409,40 @@ export default function NvrPlayback() {
                           </div>
                         ) : null}
                       </div>
-                      <span title="No audio: NVR playback carries video only">
-                        <PlayerButton label="No audio in NVR playback" disabled><VolumeX className="h-4 w-4" /></PlayerButton>
-                      </span>
+                      <PlayerButton label={muted ? 'Unmute' : 'Mute'} onClick={toggleMute}>
+                        {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                      </PlayerButton>
                       <PlayerButton label="Save snapshot" onClick={snapshot} disabled={phase !== 'playing'}>
                         <CameraIcon className="h-4 w-4" />
                       </PlayerButton>
+                      {canAudio ? (
+                        <PlayerButton label="Transcribe speech in this range (at most 6 hours) so it shows up in Audio search"
+                          disabled={!camera}
+                          onClick={() => speechService.transcribe({ monitorId: camera.monitorId, from: new Date(span.start).toISOString(), to: new Date(Math.min(span.end, now)).toISOString() })
+                            .then(() => flash('Transcribing… results appear in Audio search', 3500))
+                            .catch((e) => flash(e?.response?.data?.message || 'Could not transcribe this range', 4000))}>
+                          <AudioLines className="h-4 w-4" />
+                        </PlayerButton>
+                      ) : null}
+                      {activity ? (
+                        <PlayerButton label="Synopsis: only the busy moments of this range, sped up, as one video"
+                          onClick={() => setSynopsisOpen(true)} disabled={!camera}>
+                          <Clapperboard className="h-4 w-4" />
+                        </PlayerButton>
+                      ) : null}
+                      {activity ? (
+                        <PlayerButton
+                          label={skim ? 'Play everything' : `Play only activity (${Math.max(1, Math.round((skimInfo?.busyMs || 0) / 60000))} min of ${Math.round((skimInfo?.spanMs || 0) / 60000)} min)`}
+                          onClick={() => setSkim((v) => !v)} disabled={!camera}>
+                          <FastForward className={cn('h-4 w-4', skim && 'text-amber-400')} />
+                        </PlayerButton>
+                      ) : null}
+                      {canTrack ? (
+                        <PlayerButton label={trackMode ? 'Stop click to track' : 'Click to track: click a person on the video'}
+                          onClick={() => { setTrackMode((m) => !m); setTrackNote(null); }} disabled={!camera}>
+                          <Footprints className={cn('h-4 w-4', trackMode && 'text-brand')} />
+                        </PlayerButton>
+                      ) : null}
                       <PlayerButton label="Bookmark this moment (B)" onClick={addBookmark} disabled={!camera}>
                         <Bookmark className="h-4 w-4" />
                       </PlayerButton>
@@ -1200,6 +1470,7 @@ export default function NvrPlayback() {
               hidden={hidden}
               onToggleLayer={toggleLayer}
               onSeek={seekTo}
+              activity={activity}
             />
           </div>
 
@@ -1242,7 +1513,44 @@ export default function NvrPlayback() {
           onExport={runExport}
           notice={exportNotice}
           onDismissNotice={() => setExportNotice(null)}
+          extraAction={(canEvidence || canCase) ? (<>
+            {canCase ? (
+              <button type="button" disabled={!camera} onClick={() => setCasing(true)}
+                title="Pin this clip to a case (legal hold keeps the footage)"
+                className="inline-flex h-10 items-center gap-2 rounded-lg border border-line bg-surface px-4 text-small font-semibold text-fg-secondary transition hover:bg-surface-sunken disabled:opacity-60">
+                <FolderPlus className="h-4 w-4" /> Add to case
+              </button>
+            ) : null}
+            {canEvidence ? (
+            <button
+              type="button"
+              disabled={!camera}
+              onClick={() => setEvidenceOpen(true)}
+              title="A sealed, signed pack for police or court: footage, report and SHA-256 hashes"
+              className="inline-flex h-10 items-center gap-2 rounded-lg border border-line bg-surface px-4 text-small font-semibold text-fg-secondary transition hover:bg-surface-sunken disabled:opacity-60"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              Export evidence
+            </button>
+            ) : null}
+          </>) : null}
         />
+        {synopsisOpen && camera ? (
+          <SynopsisDialog open onOpenChange={setSynopsisOpen} camera={camera} from={span.start} to={Math.min(span.end, now)} />
+        ) : null}
+        {canCase && casing && camera ? (
+          <AddToCaseDialog open onOpenChange={setCasing} item={itemFrom.clip(camera, exportRange.start, exportRange.end)}
+            what={`The clip from ${camera.name} you marked for export.`} />
+        ) : null}
+        {canEvidence && evidenceOpen && camera ? (
+          <EvidenceExportDialog
+            open
+            onOpenChange={setEvidenceOpen}
+            camera={camera}
+            start={new Date(exportRange.start)}
+            end={new Date(exportRange.end)}
+          />
+        ) : null}
       </div>
     </div>
   );

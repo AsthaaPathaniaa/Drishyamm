@@ -43,11 +43,13 @@ from vms_face.infra.insightface_runtime import FaceObservation, FaceRuntime, Fac
 from vms_face.infra.minio_store import ObjectStore
 from vms_face.infra.recognizers import Recognizer
 from vms_face.infra.redis_bus import RedisBus
+from vms_face.investigate.indexer import CameraIndexer, get_index_writer
 from vms_face.investigate.measure import TrackMeter
 from vms_face.pipeline.ingest import Frame, RTSPIngest, make_ingest
-from vms_face.infra.person_detector import get_person_detector
+from vms_face.infra.person_detector import detect_people_and_vehicles, get_person_detector
 from vms_face.services.detection_zones import bbox_zone, normalize_zones
 from vms_face.services.footfall import FootfallConfig, get_registry as get_footfall_registry
+from vms_face.services.footfall_source import FootfallSourceGate
 from vms_face.services.snapshot_cache import get_snapshot_cache
 from vms_face.infra.verdict_bus import get_verdict_router
 from vms_face.services.face_quality import FaceQualityGate
@@ -189,9 +191,40 @@ class StreamOrchestrator:
         # the badge in the UI doesn't blink.
         self._last_person_count = 0
         self._person_last_run_frame = -1
+        # Decides, once for this camera, whether the body (YOLO) boxes may
+        # feed footfall at all; see services/footfall_source.py. They may
+        # not today -- they carry no track id -- so it refuses them out
+        # loud and footfall keeps counting from the face tracker.
+        self._footfall_source = FootfallSourceGate(ctx.camera_code)
         # I-1 phase 0: count finished tracks per camera (counting only).
         self._meter: TrackMeter | None = (
             TrackMeter(str(ctx.camera_id)) if settings.investigate_measure_enabled else None
+        )
+        # I-1 search index: one record per person pass (off by default; needs
+        # person detection for the boxes). Summaries go to a process-wide
+        # writer queue, never awaited here.
+        self._indexer: CameraIndexer | None = (
+            CameraIndexer(
+                ctx.camera_id, ctx.tenant_id, get_index_writer().submit,
+                max_gap_s=float(settings.investigate_person_track_max_gap_s),
+                min_seconds=float(settings.investigate_min_track_seconds),
+                min_hits=int(settings.investigate_min_track_hits),
+                heartbeat_s=float(settings.investigate_heartbeat_s),
+                crop_max_h=int(settings.investigate_crop_max_h),
+            )
+            if settings.investigate_index_enabled and settings.pipeline_person_detection_enabled else None
+        )
+        # Vehicles (I-10): their own tracker and records, from the same YOLO pass.
+        self._vehicle_indexer: CameraIndexer | None = (
+            CameraIndexer(
+                ctx.camera_id, ctx.tenant_id, get_index_writer().submit, object_class="vehicle",
+                max_gap_s=float(settings.investigate_person_track_max_gap_s),
+                min_seconds=float(settings.investigate_min_track_seconds),
+                min_hits=int(settings.investigate_min_track_hits),
+                heartbeat_s=float(settings.investigate_heartbeat_s),
+                crop_max_h=int(settings.investigate_crop_max_h),
+            )
+            if self._indexer is not None and settings.investigate_vehicles_enabled else None
         )
         self._publisher: StatePublisher = state_publisher or get_state_publisher()
         # Bounded fan-out for concurrent per-face processing within a single
@@ -268,6 +301,17 @@ class StreamOrchestrator:
         self._current_cadence = cadence
         return cadence
 
+    @staticmethod
+    def _index_faces(tracked) -> list[tuple[list[float], str, str | None]]:
+        """Face boxes for the investigation index: (bbox, face track id, latched person)."""
+        out = []
+        for tf in tracked or ():
+            try:
+                out.append((tf.observation.bbox.tolist(), tf.track.track_id, _latched_person(tf.track)))
+            except Exception:
+                continue
+        return out
+
     def stats(self) -> dict:
         """Lightweight snapshot of pipeline state for /debug/pipeline.
         No locks — readers see a slightly stale view, which is fine for a
@@ -336,6 +380,10 @@ class StreamOrchestrator:
                 "snapshot_top_k": self._ctx.snapshot_top_k,
             },
             "investigate_measure": self._meter.snapshot() if self._meter is not None else {"enabled": False},
+            "investigate_index": (
+                {"emitted": self._indexer.emitted, "junk": self._indexer.junk, "writer": get_index_writer().snapshot()}
+                if self._indexer is not None else {"enabled": False}
+            ),
         }
 
     def _identity_stats(self) -> dict:
@@ -450,6 +498,13 @@ class StreamOrchestrator:
                 self._meter.close()
             except Exception:
                 pass
+        if self._indexer is not None:
+            try:
+                self._indexer.flush()
+                if self._vehicle_indexer is not None:
+                    self._vehicle_indexer.flush()
+            except Exception as e:
+                log.warning("investigate index flush failed", camera=self._ctx.camera_code, err=str(e))
         try:
             await self._snapshot_pump.aclose()
         except Exception as e:
@@ -597,9 +652,16 @@ class StreamOrchestrator:
                 detector = get_person_detector()
                 if detector is not None:
                     try:
-                        persons = await loop.run_in_executor(
-                            get_gpu_pool(), detector.detect, frame.bgr
-                        )
+                        vehicles = None
+                        if self._vehicle_indexer is not None:
+                            # One YOLO pass, people and vehicles both.
+                            persons, vehicles = await loop.run_in_executor(
+                                get_gpu_pool(), detect_people_and_vehicles, detector, frame.bgr
+                            )
+                        else:
+                            persons = await loop.run_in_executor(
+                                get_gpu_pool(), detector.detect, frame.bgr
+                            )
                         self._last_person_count = len(persons)
                         person_boxes_this_frame = persons
                         if self._meter is not None:
@@ -607,6 +669,13 @@ class StreamOrchestrator:
                                 self._meter.person_step(persons)
                             except Exception as e:
                                 log.warning("investigate meter failed", camera=self._ctx.camera_code, err=str(e))
+                        if self._indexer is not None:
+                            try:
+                                self._indexer.step(frame.bgr, persons, self._index_faces(tracked))
+                                if self._vehicle_indexer is not None and vehicles is not None:
+                                    self._vehicle_indexer.step(frame.bgr, vehicles)
+                            except Exception as e:
+                                log.warning("investigate index failed", camera=self._ctx.camera_code, err=str(e))
                     except Exception as e:
                         log.warning("person detect failed", camera=self._ctx.camera_code, err=str(e))
                     self._person_last_run_frame = self._frame_count
@@ -619,23 +688,61 @@ class StreamOrchestrator:
             #      where YOLO is skipped (every_n) nothing is fed: mixing
             #      face boxes in would hand the centroid tracker two very
             #      different points for the same person on alternate frames.
-            #   2. SCRFD face tracker bboxes — when YOLO is off or its ONNX
-            #      model isn't installed. Tested at the box centre.
+            #      NOT USABLE TODAY — see the gate below.
+            #   2. SCRFD face tracker bboxes — when YOLO is off, its ONNX
+            #      model isn't installed, or its boxes are refused. Tested
+            #      at the box centre.
             # Counting only kicks in when the operator has enabled footfall
             # for THIS camera. The registry is read every frame, not the
             # config this orchestrator started with, so a gate switched on
             # from the UI starts counting without restarting the camera.
             ff_cfg = get_footfall_registry().get_config(self._ctx.camera_id)
             if ff_cfg is not None and ff_cfg.enabled:
-                src_boxes: list[tuple[float, float, float, float, float]] | None = None
-                body_source = settings.pipeline_person_detection_enabled and get_person_detector() is not None
+                # 5-tuples from YOLO, 6-tuples (with the face track id) from
+                # the face tracker. The registry takes either shape, but only
+                # the second one can actually count: footfall needs the same
+                # person matched across updates, and with no id the registry
+                # guesses from one centroid per update — which under the
+                # every_n cadence opens a new track every time, never reaches
+                # its 3-frame minimum, and counts ZERO while looking healthy.
+                #
+                # So the body source is gated, not merely preferred. The gate
+                # refuses it once per camera, at warning level, naming
+                # PIPELINE_PERSON_DETECTION_ENABLED, and we fall through to
+                # the face tracker — which is the source every counting
+                # camera already uses, so no count anywhere changes.
+                #
+                # PREREQUISITE to ever taking the body branch (deliberately
+                # not implemented here): run the person boxes through a
+                # tracker of their own — the same pattern as
+                # services/face_tracker.py, SORT with ids that survive a
+                # missed detection — so they arrive as
+                # (x1, y1, x2, y2, score, track_id). Then set
+                # YOLOPersonDetector.emits_track_ids = True and this branch
+                # starts being taken with no change here.
+                src_boxes: list[tuple] | None = None
+                body_source = self._footfall_source.allows_body(
+                    enabled=settings.pipeline_person_detection_enabled,
+                    detector=get_person_detector(),
+                    boxes=person_boxes_this_frame,
+                )
                 if body_source:
                     src_boxes = person_boxes_this_frame
                 elif tracked:
-                    # Build (x1,y1,x2,y2,score) tuples from the face tracker.
-                    # Using tracked.observation.bbox keeps the source of
-                    # truth one place; the registry will re-track centroids
-                    # internally (it doesn't trust external track IDs).
+                    # Build (x1,y1,x2,y2,score,track_id) tuples from the face
+                    # tracker. Using tracked.observation.bbox keeps the source
+                    # of truth one place.
+                    #
+                    # The track_id is the point of the tuple. We are fed only
+                    # on frames that produced detections -- about once a second
+                    # under attention scheduling -- and a walking person moves
+                    # hundreds of pixels in that gap, so the registry's own
+                    # centroid matching used to start a new track on every
+                    # update and never reach its 3-frame minimum: a gate that
+                    # counted nothing. This tracker has already solved the
+                    # association properly (Kalman + Hungarian, ids that
+                    # survive a miss), so we hand the answer over instead of
+                    # making it guess again from one point.
                     src_boxes = []
                     for tf in tracked:
                         try:
@@ -643,6 +750,7 @@ class StreamOrchestrator:
                             src_boxes.append((
                                 float(x1), float(y1), float(x2), float(y2),
                                 float(tf.observation.det_score or 0.5),
+                                tf.track.track_id,
                             ))
                         except Exception:
                             continue
@@ -1293,6 +1401,13 @@ class StreamOrchestrator:
             ).inc()
 
 # ── module-level helpers ─────────────────────────────────────────────────
+
+
+def _latched_person(track) -> str | None:
+    latch = getattr(track, "identity", None)
+    if latch is not None and latch.state is LatchState.LATCHED and latch.person_id:
+        return str(latch.person_id)
+    return None
 
 
 def _snapshot_key(tenant_id, camera_id, track_id: str) -> str:

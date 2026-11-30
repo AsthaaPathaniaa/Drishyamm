@@ -33,6 +33,13 @@ const Watchlist      = lazy(() => import('@/modules/face/Watchlist'));
 const CameraHealth   = lazy(() => import('@/core/pages/CameraHealth'));
 const PersonnelSearch = lazy(() => import('@/modules/face/PersonnelSearch'));
 const JourneyMap      = lazy(() => import('@/modules/person-tracking/JourneyMap'));
+const SmartSearch     = lazy(() => import('@/modules/investigation/SmartSearch'));
+const EvidenceExports = lazy(() => import('@/modules/investigation/EvidenceExports'));
+const TrackJourney    = lazy(() => import('@/modules/investigation/TrackJourney'));
+const Cases           = lazy(() => import('@/modules/investigation/Cases'));
+const Imports         = lazy(() => import('@/modules/investigation/Imports'));
+const AskDrishyam     = lazy(() => import('@/modules/investigation/AskDrishyam'));
+const AudioSearch     = lazy(() => import('@/modules/investigation/AudioSearch'));
 const AiFeed          = lazy(() => import('@/modules/ai-feed/AiFeed'));
 const AttendanceReport = lazy(() => import('@/modules/employee-productivity/AttendanceReport'));
 const ActivityDashboard = lazy(() => import('@/modules/employee-productivity/dashboard/ActivityDashboard'));
@@ -107,7 +114,6 @@ const HeadCount       = lazy(() => import('@/modules/headcount/HeadCount'));
 const Occupancy = lazy(() => import('@/modules/occupancy/Occupancy'));
 const UsageTrends = lazy(() => import('@/modules/occupancy/UsageTrends'));
 const ZoneSetup = lazy(() => import('@/modules/occupancy/zone-setup/ZoneSetup'));
-const ZoneBreaches = lazy(() => import('@/modules/occupancy/breaches/ZoneBreaches'));
 const Reports         = lazy(() => import('@/modules/reports/ReportsHub'));
 const ReportView      = lazy(() => import('@/modules/reports/ReportView'));
 const PersonTracker   = lazy(() => import('@/modules/person-tracking/PersonTracker'));
@@ -331,13 +337,30 @@ export default function App() {
       <Route path="/ai-event/personlsearch" element={<ProtectedRoute>{wrap(<PersonnelSearch />)}</ProtectedRoute>} />
       <Route path="/ai-event/cameramapping" element={<Navigate to="/occupancy/zone-setup" replace />} />
       <Route path="/ai-event/journeymap" element={<ProtectedRoute>{wrap(<JourneyMap />)}</ProtectedRoute>} />
+      <Route path="/investigate" element={<ProtectedRoute>{wrap(<SmartSearch />)}</ProtectedRoute>} />
+      <Route path="/investigate/evidence" element={<ProtectedRoute>{wrap(<EvidenceExports />)}</ProtectedRoute>} />
+      <Route path="/investigate/track" element={<ProtectedRoute>{wrap(<TrackJourney />)}</ProtectedRoute>} />
+      <Route path="/investigate/track/:trackId" element={<ProtectedRoute>{wrap(<TrackJourney />)}</ProtectedRoute>} />
+      <Route path="/investigate/cases" element={<ProtectedRoute>{wrap(<Cases />)}</ProtectedRoute>} />
+      <Route path="/investigate/cases/:caseId" element={<ProtectedRoute>{wrap(<Cases />)}</ProtectedRoute>} />
+      <Route path="/investigate/ask" element={<ProtectedRoute>{wrap(<AskDrishyam />)}</ProtectedRoute>} />
+      <Route path="/investigate/audio" element={<ProtectedRoute>{wrap(<AudioSearch />)}</ProtectedRoute>} />
+      <Route path="/investigate/imports" element={<ProtectedRoute>{wrap(<Imports />)}</ProtectedRoute>} />
+      <Route path="/investigate/imports/:importId" element={<ProtectedRoute>{wrap(<Imports />)}</ProtectedRoute>} />
       <Route path="/ai-event/headcount"  element={<ProtectedRoute>{wrap(<HeadCount />)}</ProtectedRoute>} />
       <Route path="/occupancy" element={<ProtectedRoute>{wrap(<Occupancy />)}</ProtectedRoute>} />
       {/* Past head-count records. It was ?tab=usage-trends on the page above;
           Occupancy redirects that slug (and the older ?tab=analytics) here. */}
       <Route path="/occupancy/usage-trends" element={<ProtectedRoute>{wrap(<UsageTrends />)}</ProtectedRoute>} />
       <Route path="/occupancy/zone-setup" element={<ProtectedRoute>{wrap(<ZoneSetup />)}</ProtectedRoute>} />
-      <Route path="/occupancy/breaches"   element={<ProtectedRoute>{wrap(<ZoneBreaches />)}</ProtectedRoute>} />
+      {/* No-entry areas. The Event Log IS this page: one table, in a mode that
+          shows restricted-zone entries only (see EventLog's `mode`). The old
+          ZoneBreaches page read the same 200-row feed and mixed unrecognised
+          faces in with real intrusions. The path and its restricted_zone gate
+          are unchanged -- core/nav/entitlements.js keys off the PREFIX, so an
+          account with restricted_zone but no event_log still opens this and
+          still cannot open /event-logs. */}
+      <Route path="/occupancy/breaches"   element={<ProtectedRoute>{wrap(<EventLog mode="no-entry" />)}</ProtectedRoute>} />
       {/* Zone configuration has moved twice -- its own route, then a tab, now
           its own route again. Both old addresses still land. */}
       <Route path="/occupancy/settings" element={<ProtectedRoute><Navigate to="/occupancy/zone-setup" replace /></ProtectedRoute>} />

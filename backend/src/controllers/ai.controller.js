@@ -30,9 +30,22 @@ const logger         = require('../config/logger');
 const config         = require('../config/env');
 const s3Service      = require('../services/s3.service');
 const { aiAuthHeader } = require('../utils/aiTenant');
-const { assertAiLicence } = require('../services/entitlements.service');
-const { AIEvent, Camera, CameraGroup } = require('../models');
+const { assertAiLicence, getAiEntitledUserIds } = require('../services/entitlements.service');
+const {
+  isAiEnabled, masterOnForFeature,
+  AI_TURNED_ON_FOR_COUNTING, AI_TURNED_ON_FOR_ACTIVITY,
+  AI_CONSENT_REQUIRED, aiConsentQuestion,
+} = require('../services/aiLifecycle.service');
+const { parseWindow } = require('../services/timeWindow');
+const { withinCountWindow } = require('../services/headcountWindow');
+const { AIEvent, Camera, CameraGroup, RestrictedZone } = require('../models');
+const {
+  bodyDetectionRequired, nextZoneBodyFlag, NO_PRODUCER_REASON,
+} = require('../services/zoneProducer.service');
 const { getClient } = require('../config/redis');
+const {
+  IST_OFFSET_MS, SHIFT_LABELS, ZONE_BREACH_EVENT_TYPE, buildZoneBreachWhere, withZoneBreachCursor,
+} = require('../utils/aiEventFilters');
 
 // AI service base URL + service token (used to authenticate proxy calls)
 const AI_BASE  = config.aiServiceUrl;
@@ -605,8 +618,95 @@ function readAiSettings(camera) {
   return current.ai || {};
 }
 
+// The ai-object form of the same question `isAiEnabled` answers for a camera.
+// It delegates rather than restating `enabled === true && mode !== 'off'`,
+// because that pair had drifted into two copies -- here and in the reconcile
+// loop -- and two copies of "is this camera's AI on?" is exactly how a service
+// ends up disobeying the operator's switch.
 function aiEnabled(ai) {
-  return ai.enabled === true && ai.mode !== 'off';
+  return isAiEnabled({ settings: { ai: ai || {} } });
+}
+
+/**
+ * Is FACE RECOGNITION on? The master switch AND the face flag, where absent
+ * means on.
+ *
+ * This is what the face LICENCE is spent on. It used to be spent on
+ * `ai.enabled` alone, which was the same question while face AI was the only
+ * consumer of that flag. Now that the master governs every feature, a camera
+ * can be AI-on with face off -- counting heads, matching nobody -- and such a
+ * camera must not hold a face-recognition licence it is not using.
+ */
+function faceOn(ai) {
+  return aiEnabled(ai) && (ai || {}).faceRecognition !== false;
+}
+
+/** The face flag a patch is asking for, falling back to what is stored. */
+function nextFaceFlag(patch, previousAi) {
+  return patch?.faceRecognition !== undefined
+    ? patch.faceRecognition !== false
+    : (previousAi || {}).faceRecognition !== false;
+}
+
+/**
+ * monitorId -> how many ARMED restricted zones this account has on it.
+ *
+ * Needed because a restricted zone is a row in `/restricted-zones`, NOT a
+ * shape on `settings.ai.detectionZones`. The two are drawn on near-identical
+ * canvases on different pages and are easy to confuse: `detectionZones` is
+ * where the AI pipeline looks for faces, and saves without arming anything.
+ * Anything deciding what a camera's ZONES are has to ask this.
+ */
+async function getArmedZonesByMonitor(userId) {
+  const zones = await RestrictedZone.findAll({
+    where: { userId, enabled: true },
+    attributes: ['monitorId'],
+  });
+  const out = {};
+  for (const z of zones) {
+    if (z.monitorId) out[z.monitorId] = (out[z.monitorId] || 0) + 1;
+  }
+  return out;
+}
+
+/**
+ * The `zoneBodyDetection` to STORE, with the no-producer invariant applied.
+ *
+ * Normally it is simply what the patch asks for, defaulting to what is stored
+ * and to false when neither says (see zoneProducer.service.js: this switch is
+ * opt-in because a second detector per camera costs GPU on every frame).
+ *
+ * The exception is not optional. A camera with face recognition OFF has no
+ * face pipeline, so a restricted zone on it has NO producer at all: it would
+ * sit armed in the UI, hold a licence, and watch nothing. Rather than refuse
+ * the save -- an operator switching face off has asked for anonymity, which is
+ * a legitimate thing to want -- body detection is FORCED ON and the reason is
+ * returned so the UI can say what happened. Refusing is the right answer at
+ * the other end, where a zone is armed on a camera that is already anonymous;
+ * that lives in restrictedZone.controller.js.
+ *
+ * Only cameras that actually carry an armed zone are touched. An anonymous
+ * camera with no zone has nothing to feed and must not be made to run a
+ * detector it has no use for.
+ *
+ * @returns {{ value: boolean, forced: boolean }}
+ */
+async function resolveZoneBodyFlag({ userId, camera, patch, previousAi, enabled }) {
+  if (nextZoneBodyFlag(patch, previousAi)) return { value: true, forced: false };
+
+  // The AI settings this save is about to produce, as the producer rules read
+  // them. `mode` is 'off' exactly when `enabled` is false in both writers.
+  const resulting = {
+    enabled,
+    mode: enabled ? 'continuous' : 'off',
+    faceRecognition: nextFaceFlag(patch, previousAi),
+  };
+  if (!bodyDetectionRequired(resulting)) return { value: false, forced: false };
+
+  const armed = await RestrictedZone.count({
+    where: { userId, monitorId: camera.monitorId, enabled: true },
+  });
+  return armed > 0 ? { value: true, forced: true } : { value: false, forced: false };
 }
 
 function aiLifecycleStatus(ai, runtime) {
@@ -701,7 +801,7 @@ async function reconcileAiRuntime(camera, ai, user) {
   }
 }
 
-function serializeAiCamera(camera, runtimeByMonitor = {}) {
+function serializeAiCamera(camera, runtimeByMonitor = {}, armedZonesByMonitor = {}) {
   const ai = readAiSettings(camera);
   const runtime = runtimeByMonitor[camera.monitorId] || {};
   return {
@@ -721,12 +821,32 @@ function serializeAiCamera(camera, runtimeByMonitor = {}) {
       unknownAlerts: ai.unknownAlerts !== false,
       watchlistAlerts: ai.watchlistAlerts !== false,
       journeyMapping: ai.journeyMapping !== false,
+      // Both feature flags the ZONE producers hang off, sent explicitly.
+      //
+      // `faceRecognition` was missing from this payload, which made the flag
+      // invisible to the client: every reader (aiCamera.js faceRecognitionOn,
+      // the feature list, AI Feed's overlay gate) tests `!== false`, so a
+      // camera with face switched OFF read back as ON and the UI said faces
+      // were being matched on a camera matching none. Nothing downstream can
+      // decide anything about an anonymous camera until it is sent.
+      //
+      // `zoneBodyDetection` is the new per-camera zone-guard switch. ABSENT
+      // MEANS FALSE here, unlike the flags above it, because it is opted into
+      // rather than inherited -- see zoneProducer.service.js.
+      faceRecognition: ai.faceRecognition !== false,
+      zoneBodyDetection: ai.zoneBodyDetection === true,
       detectionZones: normalizeDetectionZones(ai.detectionZones),
       createdAt: ai.createdAt || null,
       updatedAt: ai.updatedAt || null,
       disabledAt: ai.disabledAt || null,
       lastError: ai.lastError || null,
     },
+    // ARMED restricted zones on this camera, counted from /restricted-zones.
+    // The client cannot derive this: `ai.detectionZones` above is where the
+    // pipeline looks for faces, not what an operator drew as a zone, and the
+    // UI needs the real answer to decide whether a zone-only control (body
+    // detection) has any effect on this camera at all.
+    restrictedZones: { armed: Number(armedZonesByMonitor[camera.monitorId] || 0) },
     headcount: {
       enabled: camera.settings?.headcount?.enabled === true,
       threshold: Number(camera.settings?.headcount?.threshold) || 0,
@@ -736,6 +856,20 @@ function serializeAiCamera(camera, runtimeByMonitor = {}) {
       zones: Array.isArray(camera.settings?.headcount?.zones)
         ? camera.settings.headcount.zones : [],
       imgsz: Number(camera.settings?.headcount?.imgsz) || null,
+      // COUNTING HOURS. The window itself goes back so the page can render the
+      // control and name the hours in a sentence; `countingNow` is the ANSWER,
+      // computed by the same function the camera selector filters on
+      // (headcountWindow.withinCountWindow).
+      //
+      // The browser is told the answer rather than left to work it out. Doing
+      // it client-side would need a second copy of the midnight-wrap maths and
+      // the server's ALERT_TIMEZONE, and a page that disagreed with the
+      // selector about whether a camera is on duty would be a page that cannot
+      // explain its own missing tile -- which is the defect this whole module
+      // was written to remove.
+      schedule: camera.settings?.headcount?.schedule || null,
+      countWindow: camera.settings?.headcount?.countWindow || null,
+      countingNow: withinCountWindow(camera.settings?.headcount),
     },
     runtime: {
       running: runtime.running === true,
@@ -942,6 +1076,10 @@ const footfallCameras = asyncHandler(async (req, res) => {
   try {
     const { data } = await axios.get(`${AI_BASE}/footfall/cameras`, {
       headers: aiOperatorHeaders(req),
+      // `tz` is the caller's IANA zone, and it decides where "today" starts
+      // upstream. Dropping it here would leave every account on the UTC day
+      // (05:30 IST), which is the whole point of the parameter.
+      params: req.query?.tz ? { tz: String(req.query.tz) } : undefined,
       timeout: 5000,
     });
     res.json({ success: true, data });
@@ -1153,8 +1291,11 @@ const listCameraAiSettings = asyncHandler(async (req, res) => {
     order: [[{ model: CameraGroup, as: 'group' }, 'name', 'ASC'], ['channel', 'ASC'], ['name', 'ASC']],
   });
 
-  const runtimeByMonitor = await getAiRuntimeByMonitor();
-  const data = cameras.map((camera) => serializeAiCamera(camera, runtimeByMonitor));
+  const [runtimeByMonitor, armedZones] = await Promise.all([
+    getAiRuntimeByMonitor(),
+    getArmedZonesByMonitor(req.user.id),
+  ]);
+  const data = cameras.map((camera) => serializeAiCamera(camera, runtimeByMonitor, armedZones));
   res.json({
     success: true,
     data,
@@ -1177,12 +1318,23 @@ const updateCameraSettings = asyncHandler(async (req, res) => {
   const current = camera.settings || {};
   const aiPatch = req.body?.ai || req.body || {};
   const previousAi = current.ai || {};
+  const aiPatchOrBody = aiPatch;
   const enabled = aiPatch.enabled !== undefined ? aiPatch.enabled === true : previousAi.enabled === true;
   // Switching AI ON spends one face-recognition camera licence. Only the
   // off→on edge is checked: editing an already-on camera, or switching it
   // off, must keep working even on an over-licence account.
-  if (enabled && !aiEnabled(previousAi)) await assertAiLicence(req.user.id, 'face', 1);
+  // The face licence is spent on FACE RECOGNITION, not on the master switch:
+  // a camera that is AI-on with face off is counting, not recognising.
+  if (enabled && nextFaceFlag(aiPatchOrBody, previousAi) && !faceOn(previousAi)) {
+    await assertAiLicence(req.user.id, 'face', 1);
+  }
   const now = new Date().toISOString();
+  // Resolved before nextAi is built: it may FORCE the flag on, and the reason
+  // has to reach the operator rather than being applied silently to a
+  // security control. See resolveZoneBodyFlag.
+  const zoneBody = await resolveZoneBodyFlag({
+    userId: req.user.id, camera, patch: aiPatch, previousAi, enabled,
+  });
   const nextAi = {
     ...previousAi,
     ...aiPatch,
@@ -1194,6 +1346,14 @@ const updateCameraSettings = asyncHandler(async (req, res) => {
     unknownAlerts: aiPatch.unknownAlerts !== undefined ? aiPatch.unknownAlerts === true : previousAi.unknownAlerts !== false,
     watchlistAlerts: aiPatch.watchlistAlerts !== undefined ? aiPatch.watchlistAlerts === true : previousAi.watchlistAlerts !== false,
     journeyMapping: aiPatch.journeyMapping !== undefined ? aiPatch.journeyMapping === true : previousAi.journeyMapping !== false,
+    // Face recognition as a feature under the master. Written explicitly so
+    // the stored value says what it means; absent still reads as ON, so
+    // cameras saved before this split need no migration.
+    faceRecognition: nextFaceFlag(aiPatch, previousAi),
+    // Zone-guard, per camera. Written explicitly (`...aiPatch` above would
+    // otherwise pass a non-boolean straight through) and never left absent, so
+    // the stored value says what it means.
+    zoneBodyDetection: zoneBody.value,
     updatedAt: now,
     createdAt: previousAi.createdAt || now,
     disabledAt: enabled ? null : now,
@@ -1220,9 +1380,12 @@ const updateCameraSettings = asyncHandler(async (req, res) => {
     data: {
       id: camera.id,
       settings: camera.settings,
-      camera: serializeAiCamera(camera, runtimeByMonitor),
+      camera: serializeAiCamera(camera, runtimeByMonitor, await getArmedZonesByMonitor(req.user.id)),
     },
     reconcile,
+    // What was changed BEYOND what was asked for. Empty when the save did
+    // exactly what the patch said, which is the usual case.
+    notices: zoneBody.forced ? [NO_PRODUCER_REASON] : [],
   });
 
   // Best-effort: tell smart-cam-ai to reconcile so the change is picked up
@@ -1269,17 +1432,93 @@ const setCameraHeadcount = asyncHandler(async (req, res) => {
     ? (ALLOWED_DETAIL.includes(Number(req.body.imgsz)) ? Number(req.body.imgsz) : null)
     : (prev.imgsz ?? null);
 
+  // COUNTING HOURS -- the operator's control over what this camera costs.
+  //
+  // A door nobody walks through between 22:00 and 07:00 was holding a decode
+  // and a YOLO worker open for nine hours a night, and one of the detector's
+  // eight stream slots with it. The hours are applied in the camera SELECTOR,
+  // so a camera outside them drops out of the registry list and the detector
+  // stops its worker within one poll. See aiFeatureCameras.headcountCameras.
+  //
+  // THE TICK AND THE HOURS ARE DIFFERENT SENTENCES. Un-ticking a camera says
+  // "do not count this"; a window says "count this, during these hours". So
+  // the hours never clear the tick and the tick never clears the hours -- an
+  // operator who sets 09:00-17:00, un-ticks for a week and ticks again gets
+  // their hours back, because losing a typed-in schedule to an unrelated
+  // click is the kind of silent loss this page has been fixing all week.
+  //
+  // A BAD WINDOW IS NO WINDOW, NOT A REFUSAL. parseWindow returns null for
+  // anything that is not two real times, and null means "count always". The
+  // field is optional and arrives alongside the tick, the threshold and the
+  // zones: failing the whole save over a mistyped time would throw away work
+  // the operator can see, to protect a field they may not have touched.
+  // Counting always is also the recoverable direction -- it spends GPU, where
+  // the other way round loses hours of numbers that cannot be got back.
+  const windowSent = req.body?.countWindow !== undefined;
+  const countWindow = windowSent
+    ? parseWindow(req.body.countWindow)
+    : parseWindow(prev.countWindow);
+  // `schedule` only means anything with a window to obey or ignore, so it is
+  // dropped with the window rather than left behind pointing at nothing.
+  let schedule;
+  if (countWindow) {
+    const sent = req.body?.schedule;
+    if (sent !== undefined) schedule = sent === 'always' ? 'always' : 'window';
+    else schedule = prev.schedule === 'always' ? 'always' : 'window';
+  }
+
+  // THE TICK IS THE WHOLE SWITCH -- ONCE SOMEBODY HAS AGREED TO IT.
+  //
+  // Counting is gated on the camera's master AI switch like every other
+  // feature, and this endpoint is the only switch an operator is given for
+  // counting (the Head Count page's tick, and Zone Setup's save, both land
+  // here). So counting cannot start while the master is off, and a camera used
+  // to sit ticked here and excluded by aiFeatureCameras `eligible`, counting
+  // nothing, with no page able to say why.
+  //
+  // But switching the master on is not this endpoint's decision to take on its
+  // own: using a camera for AI at all is a privacy and a cost choice, and "I
+  // ticked counting" is not the same sentence as "yes, run AI on this camera".
+  // So it is REFUSED and named, and `enableAi: true` on the retry is the
+  // consent -- see AI_CONSENT_REQUIRED. The counting flag is not written
+  // either: a save that half-lands here would leave the camera ticked and
+  // still not counting, which is the exact state this whole path exists to
+  // make impossible.
+  //
+  // Turning counting OFF never comes here. Other features hang off the master,
+  // and un-ticking a camera is not a request to stop them.
+  const now = new Date().toISOString();
+  const startAi = enabled && !isAiEnabled(camera);
+  if (startAi && req.body?.enableAi !== true) {
+    throw new AppError(
+      aiConsentQuestion('counted', camera.name || 'This camera'),
+      409,
+      AI_CONSENT_REQUIRED,
+    );
+  }
+
   const next = {
     ...current,
+    ...(startAi ? { ai: masterOnForFeature(current.ai, now) } : {}),
     headcount: {
       ...prev, enabled, threshold, zones,
       ...(detail ? { imgsz: detail } : { imgsz: undefined }),
-      updatedAt: new Date().toISOString(),
+      // Both written every time, so clearing the window really clears it: left
+      // to `...prev` a removed window would survive its own deletion.
+      countWindow: countWindow || undefined,
+      schedule,
+      updatedAt: now,
     },
   };
   await camera.update({ settings: next });
 
-  return res.json({ success: true, data: { id: camera.id, headcount: next.headcount } });
+  return res.json({
+    success: true,
+    data: { id: camera.id, headcount: next.headcount, ai: next.ai || current.ai || {} },
+    // Said where the tick was, because the tick did more than it said. One
+    // notice, only on the save that actually changed the master switch.
+    notices: startAi ? [AI_TURNED_ON_FOR_COUNTING] : [],
+  });
 });
 
 /**
@@ -1324,7 +1563,13 @@ const setPersonTrackerCameras = asyncHandler(async (req, res) => {
   // batch is refused whole rather than half-applied.
   if (enabled) {
     const owned = await Camera.findAll({ where: { id: ids, userId: req.user.id }, attributes: ['id', 'settings'] });
-    const turningOn = owned.filter((c) => !aiEnabled(c.settings?.ai || {})).length;
+    // Counts only cameras where face recognition will actually START: it
+    // sets the master and leaves the face flag alone, so a camera with face
+    // explicitly off spends no face licence.
+    const turningOn = owned.filter((c) => {
+      const ai = c.settings?.ai || {};
+      return ai.faceRecognition !== false && !faceOn(ai);
+    }).length;
     await assertAiLicence(req.user.id, 'face', turningOn);
   }
 
@@ -1369,9 +1614,17 @@ const updateCameraAiLifecycle = asyncHandler(async (req, res) => {
   const current = camera.settings || {};
   const previousAi = current.ai || {};
   const patch = req.body || {};
+  const aiPatchOrBody = patch;
   const enabled = patch.enabled === true;
-  if (enabled && !aiEnabled(previousAi)) await assertAiLicence(req.user.id, 'face', 1);
+  // The face licence is spent on FACE RECOGNITION, not on the master switch:
+  // a camera that is AI-on with face off is counting, not recognising.
+  if (enabled && nextFaceFlag(aiPatchOrBody, previousAi) && !faceOn(previousAi)) {
+    await assertAiLicence(req.user.id, 'face', 1);
+  }
   const now = new Date().toISOString();
+  const zoneBody = await resolveZoneBodyFlag({
+    userId: req.user.id, camera, patch, previousAi, enabled,
+  });
 
   const nextAi = {
     ...previousAi,
@@ -1385,6 +1638,8 @@ const updateCameraAiLifecycle = asyncHandler(async (req, res) => {
     unknownAlerts: patch.unknownAlerts !== undefined ? patch.unknownAlerts === true : previousAi.unknownAlerts !== false,
     watchlistAlerts: patch.watchlistAlerts !== undefined ? patch.watchlistAlerts === true : previousAi.watchlistAlerts !== false,
     journeyMapping: patch.journeyMapping !== undefined ? patch.journeyMapping === true : previousAi.journeyMapping !== false,
+    faceRecognition: nextFaceFlag(patch, previousAi),
+    zoneBodyDetection: zoneBody.value,
     updatedAt: now,
     createdAt: previousAi.createdAt || now,
     disabledAt: enabled ? null : now,
@@ -1408,8 +1663,9 @@ const updateCameraAiLifecycle = asyncHandler(async (req, res) => {
 
   res.json({
     success: true,
-    data: serializeAiCamera(camera, runtimeByMonitor),
+    data: serializeAiCamera(camera, runtimeByMonitor, await getArmedZonesByMonitor(req.user.id)),
     reconcile,
+    notices: zoneBody.forced ? [NO_PRODUCER_REASON] : [],
   });
 });
 
@@ -1958,33 +2214,11 @@ const activityMetrics = asyncHandler(async (req, res) => {
 
 // Build the full activity-enabled camera set and push it to the activity-monitor.
 // Best-effort: returns a status object, never throws to the request handler.
+// Delegated to services/activityPush.service.js, which re-states this set on
+// the reconcile loop as well. `force` because an operator is waiting on the
+// answer to their own toggle: the loop's unchanged-set skip must not apply.
 async function pushActivityCameras() {
-  if (!ACTIVITY_BASE) return { ok: false, error: 'activity service not configured' };
-  // The activity-monitor is one global service, so the desired set spans every
-  // camera with the flag on (not just one user's). Filtered in JS — fine at this
-  // scale; swap to a JSON_EXTRACT where-clause if the fleet grows large.
-  const cams = await Camera.findAll({ attributes: ['id', 'name', 'monitorId', 'settings'] });
-  const host = config.streamService.rtspHost;
-  const port = config.streamService.rtspPort || 8554;
-  const desired = [];
-  for (const c of cams) {
-    if (c.settings?.ai?.activityMonitoring === true && c.monitorId) {
-      desired.push({
-        id: c.monitorId,
-        name: c.name || c.monitorId,
-        source: `rtsp://${host}:${port}/cam_${c.monitorId}`,
-        vms_camera: c.monitorId,
-      });
-    }
-  }
-  try {
-    const { data } = await axios.post(`${ACTIVITY_BASE}/activity/cameras`, { cameras: desired }, { timeout: 8000 });
-    logger.info('activity cameras pushed', { count: desired.length });
-    return { ok: true, pushed: desired.length, data };
-  } catch (err) {
-    logger.warn('activity cameras push failed', { error: err.message });
-    return { ok: false, error: err.message, pushed: desired.length };
-  }
+  return require('../services/activityPush.service').pushActivityCameras({ force: true });
 }
 
 // POST /api/ai/activity-cameras  { cameraIds:[..], enabled?:bool }
@@ -2002,21 +2236,56 @@ const setActivityCameras = asyncHandler(async (req, res) => {
   }
 
   const results = [];
+  let turnedAiOn = 0;
   for (const id of ids) {
     const camera = await Camera.findOne({ where: { id, userId: req.user.id } });
     if (!camera) { results.push({ id, ok: false, error: 'not found' }); continue; }
     const current = camera.settings || {};
+    const now = new Date().toISOString();
+    // ON MEANS ON, once somebody has agreed to it. Activity monitoring is
+    // gated on the camera's master AI switch (aiFeatureCameras `eligible`), and
+    // this toggle is the only switch an operator is given for it -- so a camera
+    // used to sit ticked for activity and excluded by the master, analysing
+    // nothing, with no page able to say why: the same fault head count had.
+    //
+    // Switching the master on needs consent, like head count. This is a BULK
+    // route, so a refusal is per camera and does not fail the batch: the ones
+    // that can start do, and the ones that need AI come back flagged for the
+    // UI to ask about. Failing all twenty because one needs a question would
+    // make the common case hostage to the rare one.
+    //
+    // Turning activity OFF leaves the master alone: other features hang off it.
+    const needsAi = enabled && !isAiEnabled(camera);
+    const startAi = needsAi && req.body?.enableAi === true;
+    if (needsAi && !startAi) {
+      results.push({
+        id,
+        monitorId: camera.monitorId,
+        ok: false,
+        needsAi: true,
+        name: camera.name,
+        error: aiConsentQuestion('monitored for activity', camera.name || 'This camera'),
+      });
+      continue;
+    }
+    if (startAi) turnedAiOn += 1;
     const nextAi = {
-      ...(current.ai || {}),
+      ...(startAi ? masterOnForFeature(current.ai, now) : (current.ai || {})),
       activityMonitoring: enabled,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     };
     await camera.update({ settings: { ...current, ai: nextAi } });
-    results.push({ id, monitorId: camera.monitorId, ok: true, activityMonitoring: enabled });
+    results.push({
+      id, monitorId: camera.monitorId, ok: true, activityMonitoring: enabled, aiTurnedOn: startAi,
+    });
   }
 
   const push = await pushActivityCameras();
-  res.json({ success: true, count: results.length, enabled, data: results, push });
+  res.json({
+    success: true, count: results.length, enabled, data: results, push,
+    // Said where the toggle was, because the toggle did more than it said.
+    notices: turnedAiOn ? [AI_TURNED_ON_FOR_ACTIVITY] : [],
+  });
 });
 
 // GET /api/ai/activity-cameras → which cameras are enabled (DB truth) + live
@@ -2123,8 +2392,421 @@ const activitySnapshot = asyncHandler(async (req, res) => {
   }
 });
 
+/* ─────────────────────── RESTRICTED-ZONE BREACHES ─────────────────────── */
+/**
+ * The No-entry page and the Activity history table both read
+ * `GET /api/ai/events`, which returns at most 200 rows of EVERY type and
+ * leaves the filtering to the browser. That route is shared, so it stays as
+ * it is — but it cannot answer "every breach this week": on a busy account
+ * the 200 newest events are face detections and not one intrusion survives.
+ *
+ * These two endpoints ask the narrow question in SQL instead: `ai_events`
+ * rows of type zone.intrusion only, for the calling account only, with every
+ * filter and the shift pushed into the query, a true total from the database,
+ * and an export that streams the whole range with no row cap.
+ */
+
+/** "YYYY-MM-DD HH:mm:ss" in IST — the clock the site runs on. */
+function istStamp(v) {
+  const ms = v instanceof Date ? v.getTime() : new Date(v).getTime();
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms + IST_OFFSET_MS).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+// "3 persons" is what the engine writes when it has no identity to report. It
+// is a head count, already its own column, so it does not belong under Names.
+const GENERATED_NAME = /^\s*\d+\s+persons?\s*$/i;
+
+/**
+ * The identities on a breach, if the engine recognised any.
+ *
+ * `payload.names` is the zone engine's own list — the people it matched in the
+ * frame that fired the alert, and nobody else (zoneIntrusion.service). The
+ * other fields are read for rows written before that list existed.
+ */
+function namesOf(payload = {}) {
+  const raw = payload.names ?? payload.matchedNames ?? payload.matchedName
+    ?? payload.personName ?? payload.person_name;
+  const list = (Array.isArray(raw) ? raw : [raw])
+    .map((n) => (n === null || n === undefined ? '' : String(n).trim()))
+    .filter((n) => n && !GENERATED_NAME.test(n) && !/^unknown$/i.test(n));
+  return [...new Set(list)];
+}
+
+/** Intruders in the frame the detector could not put a name to. */
+function unidentifiedOf(payload = {}) {
+  const n = Number(payload.unidentified);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * The Names cell, in words: who was recognised, then how many were not.
+ *
+ * A row from before the engine recorded names has neither list nor tally, so
+ * the head count is the whole of what is known — printing an empty cell there
+ * would read as "nobody", which is the opposite of the truth. Mirrors
+ * intruderText in frontend/src/modules/event-log/eventlog/intruders.js.
+ */
+function peopleText(payload = {}) {
+  const names = namesOf(payload);
+  const unknown = unidentifiedOf(payload);
+  if (names.length && unknown) return `${names.join(', ')} + ${unknown} unidentified`;
+  if (names.length) return names.join(', ');
+  if (unknown) return `${unknown} unidentified`;
+  const count = Number(payload.count);
+  if (Number.isFinite(count) && count > 0) return `${count} ${count === 1 ? 'person' : 'people'}`;
+  return '';
+}
+
+/** One breach as the table and the CSV need it, from the stored row. */
+function breachRow(e, cameraNames) {
+  const payload = e.payload || {};
+  // The AI forwarder ships its MinIO crop inside the payload; the UI reads the
+  // top-level snapshot_uri. Lift it, exactly as listEvents does.
+  if (!e.snapshotKey && !e.snapshot_uri) {
+    e.snapshot_uri = payload.snapshotUri || payload.snapshot_uri || null;
+  }
+  const count = Number(payload.count);
+  return {
+    ...e,
+    zoneId: payload.zoneId ?? null,
+    zoneName: payload.zoneName ?? null,
+    cameraName: cameraNames[e.monitorId] || e.monitorId || 'Unknown camera',
+    peopleCount: Number.isFinite(count) ? count : null,
+    names: namesOf(payload),
+    unidentified: unidentifiedOf(payload),
+    // The one phrasing of "who was in there", so the table, the CSV and the
+    // PDF cannot word the same breach three ways.
+    peopleText: peopleText(payload),
+    // open → acknowledged → resolved, from the server. It used to be read
+    // out of the operator's own localStorage, so two people looking at the
+    // same breach saw two different states.
+    status: breachStatus(e),
+  };
+}
+
+/** The state of a breach: seen, dealt with, or neither. */
+const breachStatus = (e) => (e.resolvedAt ? 'resolved' : e.acknowledgedAt ? 'acknowledged' : 'open');
+
+/**
+ * monitorId → camera name, for this account only. With no `monitorIds` it
+ * loads every camera the account owns: an export names a camera on every row
+ * and must not turn into one lookup per row.
+ */
+async function cameraNameMap(userId, monitorIds) {
+  const where = { userId };
+  if (monitorIds) {
+    const ids = [...new Set(monitorIds.filter(Boolean))];
+    if (!ids.length) return {};
+    where.monitorId = ids;
+  }
+  const cams = await Camera.findAll({ where, attributes: ['monitorId', 'name'], raw: true });
+  const out = {};
+  for (const c of cams) if (c.monitorId) out[c.monitorId] = c.name;
+  return out;
+}
+
+/** The zone's name for the CSV header, when the export is filtered to one. */
+async function zoneLabel(userId, zoneId) {
+  try {
+    const { RestrictedZone } = require('../models');
+    const z = await RestrictedZone.findOne({
+      where: { id: zoneId, userId }, attributes: ['name'], raw: true,
+    });
+    return z?.name || null;
+  } catch (err) {
+    logger.warn('zone name lookup failed for export header', { error: err.message });
+    return null;
+  }
+}
+
+const listZoneBreaches = asyncHandler(async (req, res) => {
+  const userId = req.user.id;
+  const { sequelize } = AIEvent;
+  const { where, filters } = buildZoneBreachWhere({
+    userId, query: req.query, escape: (v) => sequelize.escape(v),
+  });
+
+  const { rows, count } = await AIEvent.findAndCountAll({
+    where,
+    // id breaks ties so a page boundary inside one second is stable.
+    order: [['ts', 'DESC'], ['id', 'DESC']],
+    limit: filters.pageSize,
+    offset: (filters.page - 1) * filters.pageSize,
+  });
+
+  const cameraNames = await cameraNameMap(userId, rows.map((r) => r.monitorId));
+  const total = Number(count) || 0;
+
+  res.json({
+    success: true,
+    data: rows.map((row) => breachRow(row.toJSON(), cameraNames)),
+    pagination: {
+      page: filters.page,
+      pageSize: filters.pageSize,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / filters.pageSize)),
+      hasMore: filters.page * filters.pageSize < total,
+    },
+    filters,
+  });
+});
+
+/**
+ * POST /api/ai/zone-breaches/:id/resolve
+ *
+ * Close a breach out. Scoped to the caller's own rows and to this one event
+ * type, so a breach id from another organisation is a 404 and not a 403 —
+ * there is nothing to tell them about.
+ *
+ * Acknowledging comes first when it has not happened: "resolved but nobody
+ * ever looked at it" is not a state the log should be able to show, and the
+ * page used to have to make two calls to avoid it.
+ */
+const resolveZoneBreach = asyncHandler(async (req, res) => {
+  const row = await AIEvent.findOne({
+    where: {
+      id: req.params.id,
+      userId: req.user.id,
+      eventType: ZONE_BREACH_EVENT_TYPE,
+    },
+  });
+  if (!row) throw new AppError('Breach not found.', 404);
+
+  const now = new Date();
+  // Already resolved: say who did it and when, rather than overwriting their
+  // name with the name of whoever clicked second.
+  if (!row.resolvedAt) {
+    await row.update({
+      acknowledgedAt: row.acknowledgedAt || now,
+      acknowledgedBy: row.acknowledgedBy || req.user.id,
+      resolvedAt: now,
+      resolvedBy: req.user.id,
+    });
+  }
+
+  const cameraNames = await cameraNameMap(req.user.id, [row.monitorId]);
+  res.json({ success: true, data: breachRow(row.toJSON(), cameraNames) });
+});
+
+/**
+ * GET /api/ai/zone-breaches/trends
+ *
+ * Peak hours and the most-affected cameras over the SAME filters as the list.
+ *
+ * Computed in SQL over every matching row, not in the browser over the page
+ * it happens to be holding: the table pages on the server, so a panel built
+ * from the rows in hand described 25 breaches while the heading said 500.
+ * Hours are the IST hour of the day, the same shift to local time the shift
+ * filter applies.
+ */
+const TOP_CAMERAS = 6;
+
+const zoneBreachTrends = asyncHandler(async (req, res) => {
+  const userId = req.user.id;
+  const { sequelize } = AIEvent;
+  const { where, filters } = buildZoneBreachWhere({
+    userId, query: req.query, escape: (v) => sequelize.escape(v),
+  });
+
+  const hourExpr = literal('HOUR(`ts` + INTERVAL 330 MINUTE)');
+  const [hourRows, cameraRows, total] = await Promise.all([
+    AIEvent.findAll({
+      where,
+      attributes: [[hourExpr, 'hour'], [fn('COUNT', col('id')), 'count']],
+      group: [hourExpr],
+      raw: true,
+    }),
+    AIEvent.findAll({
+      where,
+      attributes: ['monitorId', [fn('COUNT', col('id')), 'count']],
+      group: ['monitorId'],
+      order: [[literal('count'), 'DESC']],
+      limit: TOP_CAMERAS,
+      raw: true,
+    }),
+    AIEvent.count({ where }),
+  ]);
+
+  // Every hour of the day, including the quiet ones — the chart draws 24 bars
+  // and a missing hour must read as zero, not as a gap.
+  const hours = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    label: `${String(hour).padStart(2, '0')}:00`,
+    count: 0,
+  }));
+  for (const r of hourRows) {
+    const h = Number(r.hour);
+    if (Number.isInteger(h) && h >= 0 && h < 24) hours[h].count = Number(r.count) || 0;
+  }
+  const peak = hours.reduce((best, h) => (h.count > best.count ? h : best), hours[0]);
+
+  const cameraNames = await cameraNameMap(userId, cameraRows.map((r) => r.monitorId));
+
+  res.json({
+    success: true,
+    data: {
+      total,
+      hours,
+      peak: peak.count ? peak : null,
+      topCameras: cameraRows.map((r) => ({
+        id: r.monitorId,
+        monitorId: r.monitorId,
+        name: cameraNames[r.monitorId] || r.monitorId || 'Unknown camera',
+        count: Number(r.count) || 0,
+      })),
+    },
+    filters,
+  });
+});
+
+/* ── CSV ── */
+
+const BREACH_CSV_COLUMNS = [
+  'Time (IST)', 'Zone', 'Camera', 'People count', 'Names', 'Severity', 'Status',
+];
+
+// A cell opening with one of these is a formula to Excel, Sheets and Numbers:
+// `=HYPERLINK(...)` or `@SUM(...)` in a camera name becomes executable the
+// moment an operator opens the export. Prefixing an apostrophe makes it text.
+const CSV_FORMULA_LEAD = /^[=+\-@\t\r]/;
+
+function csvCell(v) {
+  const s = v === null || v === undefined ? '' : String(v);
+  const safe = CSV_FORMULA_LEAD.test(s) ? `'${s}` : s;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+const csvLine = (cells) => `${cells.map(csvCell).join(',')}\r\n`;
+
+/** What this file covers, so a saved export can still be read months later. */
+function breachCsvHeader(filters, cameraNames, zoneName) {
+  const from = filters.since === null ? 'earliest recorded' : istStamp(filters.since);
+  const to = filters.until === null ? 'now' : istStamp(filters.until);
+  const cameras = filters.monitorIds.length
+    ? filters.monitorIds.map((id) => cameraNames[id] || id).join(', ')
+    : 'All cameras';
+  return [
+    ['Drishyam - restricted-zone breaches'],
+    ['Date range (IST)', `${from} to ${to}`],
+    ['Shift', SHIFT_LABELS[filters.shift] || 'All shifts'],
+    ['Zone', zoneName || filters.zoneId || 'All zones'],
+    ['Cameras', cameras],
+    ['Severity', filters.severity || 'All severities'],
+    ['Status', filters.status || 'All statuses'],
+    ['Search', filters.q || '-'],
+    ['Exported (IST)', istStamp(Date.now())],
+    [],
+  ].map(csvLine).join('');
+}
+
+function csvFilename(filters) {
+  const day = (ms) => (ms === null ? 'start' : istStamp(ms).slice(0, 10));
+  return `zone-breaches_${day(filters.since)}_${filters.until === null ? 'now' : day(filters.until)}.csv`;
+}
+
+/**
+ * Write one chunk, waiting for the socket to drain when it is full. Without
+ * this the whole range would queue in the process's memory, which is the one
+ * thing an uncapped export must not do.
+ */
+function writeChunk(res, chunk) {
+  if (res.write(chunk)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      res.removeListener('drain', done);
+      res.removeListener('close', done);
+      resolve();
+    };
+    res.once('drain', done);
+    res.once('close', done);   // client gave up: stop waiting, never hang
+  });
+}
+
+// Rows per query. Big enough that a 500-breach range is one or two round
+// trips, small enough that only this many rows are ever held at once.
+const BREACH_EXPORT_BATCH = 500;
+
+const exportZoneBreaches = asyncHandler(async (req, res) => {
+  const format = String(req.query.format || 'csv').trim().toLowerCase();
+  if (format !== 'csv') throw new AppError('Only format=csv is supported.', 400);
+
+  const userId = req.user.id;
+  const { sequelize } = AIEvent;
+  const { where, filters } = buildZoneBreachWhere({
+    userId, query: req.query, escape: (v) => sequelize.escape(v),
+  });
+
+  const cameraNames = await cameraNameMap(userId);
+  const zoneName = filters.zoneId ? await zoneLabel(userId, filters.zoneId) : null;
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${csvFilename(filters)}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+
+  // Excel reads a CSV in the machine's ANSI codepage unless it sees the BOM,
+  // which turns every non-ASCII zone or person name into mojibake.
+  await writeChunk(res, '﻿');
+  await writeChunk(res, breachCsvHeader(filters, cameraNames, zoneName));
+  await writeChunk(res, csvLine(BREACH_CSV_COLUMNS));
+
+  let cursor = null;
+  let written = 0;
+  try {
+    for (;;) {
+      if (res.destroyed || res.writableEnded) break;
+      // Keyset, not OFFSET: batch 20 of a long range costs the same as batch 1.
+      const rows = await AIEvent.findAll({
+        where: withZoneBreachCursor(where, cursor),
+        order: [['ts', 'DESC'], ['id', 'DESC']],
+        limit: BREACH_EXPORT_BATCH,
+      });
+      if (!rows.length) break;
+
+      let chunk = '';
+      for (const row of rows) {
+        const r = breachRow(row.toJSON(), cameraNames);
+        chunk += csvLine([
+          istStamp(r.ts),
+          r.zoneName || '',
+          r.cameraName,
+          r.peopleCount === null ? '' : r.peopleCount,
+          r.peopleText,
+          r.severity || '',
+          r.status,
+        ]);
+      }
+      await writeChunk(res, chunk);
+      written += rows.length;
+
+      const last = rows[rows.length - 1];
+      cursor = { ts: last.ts, id: last.id };
+      if (rows.length < BREACH_EXPORT_BATCH) break;
+    }
+    logger.info('zone-breach CSV exported', { userId, rows: written });
+  } catch (err) {
+    // The status line left with the first byte, so there is no error code to
+    // return. Say so inside the file rather than truncate it silently.
+    logger.error('zone-breach CSV export failed mid-stream', { error: err.message, written });
+    await writeChunk(res, csvLine([
+      `Export failed after ${written} rows - this file is incomplete. Please retry.`,
+    ]));
+  }
+  res.end();
+});
+
 module.exports = {
+  // Not a route. Exported so the contract between the zone editor and the
+  // head-count detector can be tested across the boundary: the editor builds
+  // the polygons, this validates them, the detector parses what survives.
+  // Every bug in this feature has lived in a boundary like that one, invisible
+  // to a green suite on either side -- see contracts/headcount-camera-row.json.
+  sanitiseZones,
   listEvents,
+  listZoneBreaches,
+  exportZoneBreaches,
+  resolveZoneBreach,
+  zoneBreachTrends,
   eventHistogram,
   getReport,
   getSnapshotUrl,

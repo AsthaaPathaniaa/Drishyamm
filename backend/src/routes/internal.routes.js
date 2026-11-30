@@ -14,6 +14,7 @@ const asyncHandler = require('../middleware/asyncHandler');
 const logger = require('../config/logger');
 const { emit, EVENTS } = require('../events/bus');
 const { AIEvent, Camera } = require('../models');
+const { zoneGuardCameras, headcountCameras } = require('../services/aiFeatureCameras.service');
 const s3Service = require('../services/s3.service');
 const streamingService = require('../services/drishyamStreaming.service');
 const alertEngine = require('../services/alertEngine');
@@ -290,24 +291,45 @@ router.post('/ai/occupancy', asyncHandler(async (req, res) => {
 
 // ── AI live overlay (ephemeral — bounding boxes only) ─────────────────────────
 //
-// High-frequency, display-only frames that drive the on-video AIOverlay. Unlike
-// /ai/events these are NEVER persisted and NEVER become alerts — they're fanned
-// straight out to the viewing user's socket and dropped. This is what stops the
-// "continuous alerts" flood: routine face boxes ride this channel, not ai_events.
+// High-frequency frames that drive the on-video AIOverlay. Unlike /ai/events
+// these are never PERSISTED — they're fanned out to the viewing user's socket
+// and dropped. This is what stops the "continuous alerts" flood: routine face
+// boxes ride this channel, not ai_events.
+//
+// This comment used to say they "NEVER become alerts". That stopped being true
+// when zoneIntrusion.service.js subscribed to AI_LIVE_OVERLAY: a box inside a
+// restricted zone becomes a zone.intrusion event. The channel is still
+// ephemeral in the sense that matters here (nothing is written for its own
+// sake), but it is no longer display-only, and anything that decides to stop
+// sending on it is deciding to stop a security control. See /ai/viewers below.
 //
 // Body (smart-cam-ai backend_forwarder, one message per camera frame):
 //   { userId, monitorId, ts?, frameW, frameH,
 //     boxes: [ { bbox:[x1,y1,x2,y2], trackId?, name?, gender?, age?, conf? } ] }
-// ── Live-overlay viewers ─────────────────────────────────────────────────────
-// Which cameras have at least one browser drawing the AI overlay right now.
-// The AI's forwarder polls this every couple of seconds: cameras nobody is
-// watching get their boxes published at a 1 Hz keep-alive instead of 5 Hz and
-// no overlay POST at all — measured at ~1.2 cores on the AI primary at 37
-// cameras, all of it for pictures nobody was looking at.
-router.get('/ai/viewers', (_req, res) => {
+// ── Which cameras' overlay boxes somebody needs ──────────────────────────────
+//
+// NOT just "who has a browser open". The AI's forwarder polls this every couple
+// of seconds and drops the overlay POST entirely for any camera missing from
+// the answer, so a camera left out of this list stops producing boxes — and a
+// restricted zone on that camera stops firing, because AI_LIVE_OVERLAY is the
+// zone engine's only input.
+//
+// Two reasons a camera belongs here:
+//   1. a browser is drawing its overlay           (ws.service)
+//   2. it carries an armed restricted zone        (zoneIntrusion.service)
+//
+// The second was missing. The saving the gating buys is real and was measured
+// — about 1.2 cores on the AI primary at 37 cameras, all of it for pictures
+// nobody was looking at — but it was reasoned about when a browser was the only
+// consumer, and the comment that justified it ("the POST would be thrown away
+// by the browser side") has not been true since the zone engine subscribed.
+// Whatever is added here next: dropping a camera from this list is not a
+// display optimisation, it is a decision to stop watching that camera.
+router.get('/ai/viewers', asyncHandler(async (_req, res) => {
   const { getWatchedMonitors } = require('../services/ws.service');
-  res.json({ ok: true, monitorIds: getWatchedMonitors() });
-});
+  const { overlayNeededMonitorIds } = require('../services/zoneIntrusion.service');
+  res.json({ ok: true, monitorIds: await overlayNeededMonitorIds(getWatchedMonitors()) });
+}));
 
 router.post('/ai/overlay', (req, res) => {
   const f = req.body || {};
@@ -350,6 +372,45 @@ router.get('/cameras', asyncHandler(async (_req, res) => {
   }));
 
   res.json({ ok: true, cameras: data });
+}));
+
+// ── Zone-guard's camera list (read-only for the zone-guard service) ──────────
+// zone-guard produces the PERSON boxes the restricted-zone engine needs, and it
+// used to choose its cameras from ZONE_SIM_MONITORS -- an environment variable,
+// read once at import. Set to `all` it opened every camera in the deployment on
+// the MAIN stream and held each session permanently, whether or not the camera
+// had a zone drawn on it, whether or not the operator had switched that
+// camera's AI off, and whether or not the owner's plan included AI.
+//
+// This endpoint answers the question the service actually has, so the product
+// decides and the service obeys. A camera qualifies when ALL THREE hold:
+//
+//   1. its own AI switch is on          -- isAiEnabled, the SAME function the
+//                                         face-AI reconcile loop uses, so the
+//                                         two can never disagree;
+//   2. it has a reason to be watched    -- at least one enabled restricted zone;
+//   3. the owner's plan includes AI     -- getAiEntitledUserIds().
+//
+// Condition 1 is the point: a camera whose AI a human switched off must not be
+// watched by anything downstream. The rule itself lives in
+// services/aiFeatureCameras.service.js so it can be tested on its own -- one
+// place that answers "which cameras may this feature watch?" for zone-guard,
+// head count and activity alike, rather than a selector per service.
+router.get('/zone-guard/cameras', asyncHandler(async (_req, res) => {
+  res.json({ ok: true, cameras: await zoneGuardCameras() });
+}));
+
+// ── Head count's camera list (read-only for the head-count service) ─────────
+// Same story, same rule. The service used to poll /cameras above and filter on
+// settings.headcount.enabled alone, so a camera whose AI an operator had
+// switched off kept counting, and a lapsed plan kept counting for ever (the
+// licence is only checked on the off→on edge, when the feature is switched on).
+//
+// Rows come back in the shape the service already reads, so its own decisions
+// stay its own: it still drops cameras the VMS reports offline, and it still
+// applies its stream caps. Eligibility is ours; capacity is theirs.
+router.get('/headcount/cameras', asyncHandler(async (_req, res) => {
+  res.json({ ok: true, cameras: await headcountCameras() });
 }));
 
 module.exports = router;

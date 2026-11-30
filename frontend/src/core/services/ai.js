@@ -14,6 +14,19 @@
 import api from '@/core/services/api';
 import { API_BASE } from '@/core/config/endpoints';
 
+/**
+ * The browser's IANA zone, e.g. "Asia/Kolkata". `undefined` when the runtime
+ * will not say -- axios then omits the param and the server falls back to the
+ * UTC day, which is what every client got before this.
+ */
+function browserTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // ── REST surface ─────────────────────────────────────────────────────────────
 
 export const aiService = {
@@ -24,6 +37,57 @@ export const aiService = {
   // timeline's markers, which must cover a whole day the list can't page through.
   eventHistogram(params = {}) {
     return api.get('/ai/events/histogram', { params }).then((r) => r.data);
+  },
+
+  /**
+   * Restricted-zone breaches — the No-entry areas page.
+   *
+   * Not `listEvents`: that route returns at most 200 rows of EVERY type and
+   * leaves the filtering to the browser, so on an account with a thousand
+   * newer face detections not one breach survives to the page. This one asks
+   * the database the narrow question — zone.intrusion only — and filters,
+   * sorts and PAGES on the server, so the count is the real count and a
+   * 500-breach range can be walked to its end.
+   *
+   * Params: since, until, monitorIds (comma-separated), zoneId, severity,
+   * status, shift, q, page, pageSize. Returns { data, pagination, filters }.
+   */
+  listZoneBreaches(params = {}) {
+    return api.get('/ai/zone-breaches', { params }).then((r) => r.data);
+  },
+
+  /**
+   * Peak hours and the most-affected cameras over the SAME filters, rolled up
+   * in SQL. Not derived from the rows the table is holding: that table pages
+   * on the server, so the browser has 25 of a range that may be 500.
+   */
+  zoneBreachTrends(params = {}) {
+    return api.get('/ai/zone-breaches/trends', { params }).then((r) => r.data?.data ?? null);
+  },
+
+  /**
+   * Close a breach out. Acknowledges it first if nobody had, and records who
+   * resolved it — on the server, so the next shift and the next browser see
+   * the same thing. Another organisation's id answers 404.
+   */
+  resolveZoneBreach(eventId) {
+    return api.post(`/ai/zone-breaches/${encodeURIComponent(eventId)}/resolve`).then((r) => r.data);
+  },
+
+  /**
+   * The same rows as a CSV, streamed by the server with no row cap.
+   *
+   * Through the authenticated client, not an `<a href>`: the API takes a
+   * bearer token from localStorage, which a plain browser navigation cannot
+   * send. The blob comes back here and goes to the save dialog instead.
+   */
+  zoneBreachesCsv(params = {}) {
+    return api
+      .get('/ai/zone-breaches/export', {
+        params: { ...params, format: 'csv' },
+        responseType: 'blob',
+      })
+      .then((r) => r.data);
   },
 
   // Activity / productivity monitor (per-person phone-usage + time-in-state).
@@ -146,8 +210,14 @@ export const aiService = {
   // The AI service exposes the live + persisted counts; the Node backend
   // proxies under /ai/footfall/*. Shapes match the AI side verbatim, so any
   // future Postgres schema change there only needs a one-line update here.
+  // `tz` decides where "today" starts in the AI service's totals. Without it
+  // the day flips at UTC midnight -- 05:30 in IST, so the night shift lands in
+  // yesterday and the operator's "today" is missing it. The browser's own zone
+  // is the right answer: it is the day the person reading the page is having.
   footfallCameras() {
-    return api.get('/ai/footfall/cameras').then((r) => r.data?.data ?? null);
+    return api
+      .get('/ai/footfall/cameras', { params: { tz: browserTimeZone() } })
+      .then((r) => r.data?.data ?? null);
   },
   // Aggregated security report for a date range (SQL-side; covers all events).
   report(params = {}) {
@@ -235,13 +305,28 @@ export const aiService = {
    * head-count model on for this camera; threshold (>0) arms an occupancy alert
    * when that many people are counted (with hysteresis, so it doesn't flap).
    */
-  setHeadcount(cameraId, { enabled, threshold, zones, imgsz } = {}) {
+  setHeadcount(cameraId, {
+    enabled, threshold, zones, imgsz, enableAi, countWindow, schedule,
+  } = {}) {
     // `zones` is only sent when supplied — the backend preserves the existing
     // ones otherwise, so toggling a camera on/off never wipes the counting area
     // an operator drew.
     const body = { enabled, threshold };
     if (zones !== undefined) body.zones = zones;
     if (imgsz !== undefined) body.imgsz = imgsz;
+    // COUNTING HOURS. Sent only when supplied, like `zones` and for the same
+    // reason: the backend keeps the stored window otherwise, so flipping the
+    // tick or nudging the detail level never silently drops a schedule
+    // somebody typed in. `null` is how the hours are CLEARED -- distinct from
+    // absent, which means "leave them alone" -- so the check is for
+    // `undefined` and not for falsiness.
+    if (countWindow !== undefined) body.countWindow = countWindow;
+    if (schedule !== undefined) body.schedule = schedule;
+    // `enableAi` is CONSENT, and is only ever sent after somebody has been
+    // asked. Counting needs the camera's master AI switch on; without this the
+    // backend refuses with 409 AI_CONSENT_REQUIRED rather than switching it on
+    // by itself, so no caller can turn a camera's AI on unasked.
+    if (enableAi !== undefined) body.enableAi = enableAi;
     return api.put(`/ai/cameras/${cameraId}/headcount`, body).then((r) => r.data);
   },
 };

@@ -10,7 +10,9 @@
  *               so a site with twenty cameras is twenty rows, not a page of
  *               scrolling.
  *   By zone     a flat list of zones, then a list of gates. What each is
- *               called and whether it is done, regardless of camera.
+ *               called and whether it is done, regardless of camera -- and
+ *               regardless of whether anything is counting it: the list is
+ *               every zone that exists, built in zone-rows.js.
  *
  * A camera can carry zones and a gate at once: a zone counts who is standing
  * in a space, a gate counts who walked through a line. They are different
@@ -79,8 +81,8 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Camera, CameraOff, CheckCircle2, ChevronRight, Circle, DoorOpen, Ellipsis, Layers, Lock, MapPin, Plus, Search,
-  Trash2, Video, Wrench,
+  Camera, CameraOff, CheckCircle2, ChevronRight, Circle, DoorOpen, Ellipsis, Layers, Lock, MapPin,
+  Plus, Search, TriangleAlert, Trash2, Video, Wrench,
 } from 'lucide-react';
 import { Button } from '@/core/ui/button';
 import { EmptyState, LoadingState } from '@/core/ui/states';
@@ -88,9 +90,12 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/core/ui/dropdown-menu';
 import Panel from '@/core/ui/panel';
-import { PROFILE_BY_ID, nfmt } from '../occupancy-data';
+import { makeEntitlement } from '@/core/nav/entitlements';
+import { aiSetupPath } from '@/core/services/aiCamera';
+import { useAuthStore } from '@/core/store/authStore';
+import { nfmt } from '../occupancy-data';
 import { colorsOnCamera, zonesOnCamera } from '../zone-model';
-import { ACCESS_MODE_BY_ID } from './access-data';
+import { zoneRows } from './zone-rows';
 
 const MODES = [
   { id: 'camera', label: 'By camera', Icon: Video },
@@ -109,6 +114,10 @@ const MENU_BTN = 'absolute rounded-md p-1 text-fg-muted transition hover:bg-surf
 export default function ZoneRail({
   mode, onMode, cameras, zones, saved, regionZones, gates = {}, pendingId = null,
   activeZoneId, activeCam, activeGate, onPick, onAddZone, onDeleteZone, onPickGate, onStopGate, ready,
+  // monitorId -> `GET /ai/cameras` row. Optional, and null means "diagnose
+  // nothing": a rail rendered before the registry loads must not claim a zone
+  // is broken, so every row's `blocked` stays null until this arrives.
+  camByMonitor = null,
 }) {
   const [query, setQuery] = useState('');
   const q = query.trim().toLowerCase();
@@ -205,6 +214,7 @@ export default function ZoneRail({
           <>
             <ZoneList
               activeZoneId={activeZoneId}
+              camByMonitor={camByMonitor}
               onDeleteZone={onDeleteZone}
               onMode={onMode}
               onPick={onPick}
@@ -534,31 +544,23 @@ function CreateAction({ icon: Icon, onClick, children }) {
 
 function ZoneList({
   regionZones, zones, saved, activeZoneId, pendingId, onPick, onDeleteZone, onMode, query,
+  camByMonitor,
 }) {
-  // The live list, plus the zone being drafted if it has not been saved yet:
-  // a zone that vanished from the rail the moment it was created would read
-  // as a failed click.
-  const rows = regionZones.map((z) => ({ id: z.id, label: z.label, locked: z.locked, capacity: z.capacity, cameras: z.cameraIds }));
-  const draft = zones[activeZoneId];
-  if (draft && !rows.some((r) => r.id === draft.id)) {
-    rows.push({ id: draft.id, label: draft.name || 'New zone', capacity: Number(draft.maxCapacity) || 0, cameras: draft.cameras });
-  }
-
-  const ordered = rows.map((z) => {
-    const room = saved[z.id];
-    // A zone synced from the server carries no profile -- that field has no
-    // column there -- so the subtitle degrades to the next most useful fact
-    // rather than printing "Not configured" beside a green tick.
-    const profile = PROFILE_BY_ID[room?.profile];
-    const mode = ACCESS_MODE_BY_ID[room?.access?.mode];
-    return {
-      ...z,
-      configured: Boolean(room),
-      subtitle: profile?.label || (room ? (mode?.label || 'Configured') : 'Not configured'),
-      capacity: Number(room?.maxCapacity) || z.capacity || 0,
-    };
-  }).filter((z) => !query || z.label.toLowerCase().includes(query))
-    .sort((a, b) => Number(a.configured) - Number(b.configured) || a.label.localeCompare(b.label));
+  // The plan is read HERE rather than threaded down from the page, because
+  // this list is the only thing in the rail that asks about it -- and `has`
+  // already answers "unknown" the safe way: until the user loads, features
+  // are null and every key reads as on, so a row says "Not in your plan" only
+  // once the account really has been seen not to include it.
+  const { has } = makeEntitlement(useAuthStore((state) => state.user));
+  const plan = { headcount: has('headcount'), restricted_zone: has('restricted_zone') };
+  // Every zone that EXISTS -- stored, live, or drafted and not yet saved --
+  // searched and ordered. Built in zone-rows.js, which is also where the
+  // reason this cannot be `regionZones` is written down: that array is the
+  // dashboard's live-only one, and a saved zone on a camera nobody counts is
+  // absent from it by design.
+  const ordered = zoneRows({
+    saved, regionZones, draft: zones[activeZoneId], query, camByMonitor, plan,
+  });
 
   if (!ordered.length) {
     // A zone is always drawn on a camera, so there is nothing to offer here
@@ -592,30 +594,89 @@ function ZoneList({
         // here stores has no record to remove, and a delete that quietly does
         // nothing is worse than no delete at all.
         const removable = Boolean(saved[z.id]) || z.id === pendingId;
+        // A block the OPERATOR can clear, as against one only a sales
+        // conversation can: it decides both the icon and whether a fix link
+        // is offered at all.
+        const fixable = Boolean(z.blocked && z.blocked.code !== 'plan');
         return (
           <li key={z.id}>
-            <div className="relative flex items-start">
+            {/* The border, background and hover live on the WRAPPER, not on
+                the button: a blocked row carries a fix LINK, and an anchor
+                inside a button is invalid markup and a split hit area. Both
+                sit in one bordered box, so the row still reads as one thing
+                and still highlights as one. */}
+            <div className={`relative rounded-lg border transition ${on ? ROW_ON : ROW_OFF}`}>
               <button
                 aria-current={on ? 'true' : undefined}
-                className={`flex w-full items-start gap-2 rounded-lg border py-2 pl-2.5 text-left transition ${removable ? 'pr-8' : 'pr-2.5'} ${on ? ROW_ON : ROW_OFF}`}
+                className={`flex w-full items-start gap-2 rounded-lg py-2 pl-2.5 text-left ${removable ? 'pr-8' : 'pr-2.5'}`}
                 onClick={() => onPick(z.id, z.cameras?.[0])}
                 type="button"
               >
-                {z.configured
-                  ? <CheckCircle2 className="mt-px h-3.5 w-3.5 shrink-0 text-success" strokeWidth={2.25} />
-                  : <Circle className="mt-px h-3.5 w-3.5 shrink-0 text-fg-disabled" strokeWidth={2} />}
+                {/* Four states, not two: a stored zone that cannot work is
+                    neither done nor merely unstarted, and a green tick on it
+                    would be the same lie as hiding it was. The wrench is the
+                    state that adds "and you can clear this yourself".
+                    A PLAN block keeps the ordinary icon on purpose: nothing
+                    is wrong with the zone, the account simply does not
+                    include the feature, and a fault marker would blame the
+                    operator for something no setup step fixes. */}
+                {z.broken
+                  ? <TriangleAlert className="mt-px h-3.5 w-3.5 shrink-0 text-warning-ink" strokeWidth={2.25} />
+                  : fixable
+                    ? <Wrench className="mt-px h-3.5 w-3.5 shrink-0 text-warning-ink" strokeWidth={2.25} />
+                    : z.configured
+                      ? <CheckCircle2 className="mt-px h-3.5 w-3.5 shrink-0 text-success" strokeWidth={2.25} />
+                      : <Circle className="mt-px h-3.5 w-3.5 shrink-0 text-fg-disabled" strokeWidth={2} />}
                 <span className="min-w-0 flex-1">
                   <span className={`block break-words text-heading font-semibold leading-snug ${on ? 'text-brand-ink' : 'text-fg'}`}>
                     {z.label}
+                    {/* A zone that ALARMS on entry says so beside its name.
+                        The access mode was computed for this list all along
+                        and only ever reached the subtitle, as a fallback
+                        BEHIND the profile -- so the zones that matter most
+                        were the least likely to say what they were. */}
+                    {z.restricted ? (
+                      <span className="ml-1.5 align-middle text-micro font-bold uppercase text-danger">
+                        No entry
+                      </span>
+                    ) : null}
                   </span>
                   <span className="mt-0.5 block text-small text-fg-subtle">
                     {z.subtitle}
+                    {/* "Not counting" rather than 0: a zone on a camera with
+                        no head-count stream is not an empty zone, and 0 reads
+                        as "nobody is in there". The long form elsewhere is
+                        "N present now"; the rail is 220-330px wide. */}
+                    {/* A broken zone's subtitle already says nothing can
+                        count it; "Not counting" after it adds no fact. */}
+                    {z.broken ? '' : z.count == null ? ' · Not counting' : ` · ${nfmt(z.count)} now`}
                     {z.capacity > 0 ? ` · cap ${nfmt(z.capacity)}` : ''}
                     {z.cameras?.length > 1 ? ` · ${z.cameras.length} cams` : ''}
                   </span>
                 </span>
                 {z.locked ? <Lock className="mt-px h-3 w-3 shrink-0 text-danger" strokeWidth={2.5} /> : null}
               </button>
+              {/* WHY this zone is not working, and the one panel where it is
+                  put right. The link is offered ONLY when there is something
+                  to switch on: a plan block's line is grey and ends there,
+                  because a button that cannot work is the defect this page
+                  has spent the branch removing. */}
+              {z.blocked ? (
+                <p className="flex flex-wrap items-baseline gap-x-1.5 pb-1.5 pl-7 pr-2.5 text-small leading-snug">
+                  <span className={`font-semibold ${fixable ? 'text-warning-ink' : 'text-fg-muted'}`}>
+                    {z.blocked.label}
+                  </span>
+                  {z.blocked.cameraId ? (
+                    <Link
+                      className="font-semibold text-brand hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                      title="Open this camera in Camera Setup, AI Detection"
+                      to={aiSetupPath(z.blocked.cameraId)}
+                    >
+                      Fix
+                    </Link>
+                  ) : null}
+                </p>
+              ) : null}
               {removable ? (
                 <ZoneRowMenu
                   className="right-1 top-1.5"
