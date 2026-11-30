@@ -187,6 +187,10 @@ services:
       STREAM_SERVICE_RECORDINGS_DIR: /recordings
       RECORD_SUB: "0"
       TRANSCODER_ALLOW_HW: "true"
+      # Concurrent H.265->H.264 live-tile transcodes (code default 8). At 8, an
+      # account with 18 H.265 cameras had 10 tiles refused ("at capacity") and
+      # retrying. Each transcode is ~16% of one core on this 56-core host.
+      TRANSCODER_MAX: "24"
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
       FRONTEND_URL: https://try.drishyam.io
