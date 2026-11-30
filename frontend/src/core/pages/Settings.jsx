@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { useGroups } from '@/core/hooks/useQueries';
 import { useAuthStore } from '@/core/store/authStore';
+import { useSetupChecklist } from '@/core/help/useSetupChecklist';
 import { makeEntitlement } from '@/core/nav/entitlements';
 import { licenseService } from '@/core/services/license';
 import ManageUsersSection from './settings/ManageUsersSection';
@@ -337,18 +338,12 @@ export default function Settings() {
   );
 }
 
-const SETUP_STEPS = [
-  { title: 'Enable AI usage alerts', note: 'Warn management before monthly token usage crosses budget.', done: true, ai: true },
-  { title: 'Review report recipients', note: 'Add security head and IT admin to scheduled reports.', done: true },
-  { title: 'Map camera locations', note: 'Journey Map is clearer when cameras have readable area names.', done: false, href: '/camera-setup?tab=cameras', ai: true },
-  { title: 'Set retention policy', note: 'Define how long AI events, snapshots, and audit logs are kept.', vmsNote: 'Define how long snapshots and audit logs are kept.', done: true },
-];
 
 function OverviewSection({ user, onOpenSection }) {
   const navigate = useNavigate();
   const aiOn = useAiOn();
-  const steps = SETUP_STEPS.filter((s) => aiOn || !s.ai);
-  const doneCount = steps.filter((s) => s.done).length;
+  // The same live checklist as Help › Getting started.
+  const { steps, doneCount } = useSetupChecklist();
   // Same query keys as the Feature Controls and Security sections, so the
   // cards share their cache and update the moment a switch is flipped there.
   const featuresQ = useQuery({ queryKey: FEATURES_QUERY_KEY, queryFn: featureSettingsService.list });
@@ -379,10 +374,10 @@ function OverviewSection({ user, onOpenSection }) {
         >
           {steps.map((step) => (
             <ChecklistItem
-              key={step.title}
+              key={step.id}
               title={step.title}
-              note={(!aiOn && step.vmsNote) || step.note}
-              done={step.done}
+              note={step.status ? `${step.why} (${step.status})` : step.why}
+              done={step.done === true}
               onSetup={step.href ? () => navigate(step.href) : undefined}
             />
           ))}

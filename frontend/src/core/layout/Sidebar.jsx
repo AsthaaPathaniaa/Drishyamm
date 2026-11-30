@@ -39,6 +39,7 @@ import {
   AudioLines,
   ShieldCheck,
 } from 'lucide-react';
+  LifeBuoy,
 import logo from '@/assets/drishyam-logo.svg';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/core/ui/tooltip';
 import {
@@ -181,6 +182,7 @@ const SETUP = {
     { to: '/settings',           label: 'Settings',      icon: Settings,   hint: 'Your account, email alerts and privacy' },
   ],
 };
+    { to: '/help',               label: 'Help',          icon: LifeBuoy,   hint: 'A simple guide to every feature' },
 
 // Drishyam's own icons for the top-level rows, keyed by route (or `iconKey`).
 // `icon` in the nav config is the stock lucide glyph and what the sidebar
