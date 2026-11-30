@@ -38,11 +38,16 @@
  */
 import { PROFILE_BY_ID, withinHours } from '../occupancy-data.js';
 import { BROKEN_LABEL } from '../zone-model.js';
-import { ACCESS_MODE_BY_ID } from './access-data.js';
+import { ACCESS_MODE_BY_ID, alarmsOnEntry } from './access-data.js';
 // Relative, not '@/', for the same reason the rest of this file is pure: it
 // has to run under `node --test`. zoneDetector has no imports of its own.
 import { faceProducing, bodyProducing } from '../../../core/services/zoneDetector.js';
 import { aiOn } from '../../../core/services/aiConsent.js';
+// The SAME question the panel the fix link opens asks before it shows the
+// body-detection switch (aiCamera.js cameraFeatures: `hidden` on the
+// zone-body row). Asked here through that function and not re-derived, so the
+// rail cannot offer a fix in a panel that offers nothing -- see blockedBy.
+import { hasRestrictedZone } from '../../../core/services/aiCamera.js';
 
 /**
  * WHY a zone is not working, or null when it is -- and whether the operator
@@ -61,6 +66,33 @@ import { aiOn } from '../../../core/services/aiConsent.js';
  *   no-eyes  armed, but neither detector is producing boxes on this camera,
  *            so it watches nothing. Fixable in the same panel, which is also
  *            where the detector is chosen.
+ *
+ * A FIX LINK IS ONLY OFFERED WHERE THE PANEL IT OPENS CAN FIX IT.
+ * ---------------------------------------------------------------
+ * `no-eyes` is asked only of a camera that CARRIES the armed zone, as the
+ * server counts them (`restrictedZones.armed` on the registry row), because
+ * the panel the link opens hides the body-detection switch on a camera with no
+ * zone of its own -- rightly: a toggle that saves and changes nothing is worse
+ * than no toggle.
+ *
+ * Which bites on a MULTI-CAMERA zone. A zone drawn on three views is ONE row
+ * in `/restricted-zones`, stored against `cameras[0]` (room-settings' saveRoom
+ * sends `monitorId: saved.cameras[0]`), so the other two cameras report
+ * `armed: 0`. This used to fault them anyway, and the Fix link landed on a
+ * drawer with no such switch in it -- the operator arrived at a panel with
+ * nothing to change and no way to know why.
+ *
+ * It was also the wrong camera to name. The engine reads zones by monitorId
+ * (zoneIntrusion.service.js `zonesFor`), so the zone never evaluates frames
+ * from the other two at all: turning a detector on there would not have made
+ * this zone fire. The honest answer is to diagnose the camera the zone is
+ * actually armed on, and say nothing about the ones it is not -- which is the
+ * same rule as `plan`, one step down: no fix is offered where no fix exists.
+ *
+ * (That a multi-camera restricted zone is armed on only one of its views is a
+ * real gap, and a bigger one than a dead link. It is not this function's to
+ * close: the rail reports what is in the way, and it must not invent a fix for
+ * something no switch on that panel can change.)
  *
  * "Not counting" is deliberately NOT here. It is not a fault and not fixable
  * by a switch -- it means no head-count stream right now -- and the rail
@@ -93,7 +125,11 @@ function blockedBy(cams, byMon, plan, needs) {
   if (off) return { code: 'ai-off', label: 'AI is off', cameraId: off.id || null };
 
   if (needs === 'restricted') {
-    const blind = rows.find((c) => !faceProducing(c) && !bodyProducing(c));
+    // Only the cameras this zone is armed on -- the ones whose panel offers the
+    // detector switch. See the note above: on the rest, neither the diagnosis
+    // nor the fix would be true.
+    const blind = rows.filter(hasRestrictedZone)
+      .find((c) => !faceProducing(c) && !bodyProducing(c));
     if (blind) {
       return { code: 'no-eyes', label: 'Nothing is detecting here', cameraId: blind.id || null };
     }
@@ -116,7 +152,12 @@ function row(id, live, room, at, byMon, plan) {
   // access mode has been computed here all along and only ever reached the
   // subtitle, as a fallback behind the profile -- so the zones that matter
   // most were the ones least likely to say what they were.
-  const restricted = Boolean(room?.access?.mode) && room.access.mode !== 'public';
+  //
+  // Asked through the shared helper, not inline: the save path asks the same
+  // question (toApi's `alertOnEntry`), and a rail that answered it its own
+  // way could diagnose a zone as a counting area while saving it as one that
+  // alarms -- the exact mismatch this rail exists to make visible.
+  const restricted = alarmsOnEntry(room);
   const cameras = live?.cameraIds || room?.cameras || [];
   return {
     id,

@@ -216,7 +216,16 @@ const aiOff = (id) => ({ id, ai: { enabled: false } });
 // enabled, but parked at mode 'off' -- off by the backend's own rule.
 const parked = (id) => ({ id, ai: { enabled: true, mode: 'off', faceRecognition: true } });
 // On, and nothing produces boxes: faces off, body detection not opted into.
-const blind = (id) => ({ id, ai: { enabled: true, mode: 'detect', faceRecognition: false } });
+//
+// `restrictedZones.armed` is part of every real registry row (the backend's
+// serializeAiCamera counts it from /restricted-zones) and it is what says this
+// camera CARRIES the armed zone. The no-eyes diagnosis asks for it, because
+// the panel its fix link opens only offers the body-detection switch on a
+// camera that has a zone -- so a row without it is a row the rail must say
+// nothing about. See the multi-camera test below.
+const blind = (id, armed = 1) => ({
+  id, ai: { enabled: true, mode: 'detect', faceRecognition: false }, restrictedZones: { armed },
+});
 
 const FULL = { headcount: true, restricted_zone: true };
 const rowFor = (id, over = {}) => zoneRows({
@@ -289,6 +298,37 @@ test('an armed zone with no producer says nothing is detecting; a counting one d
   // the same camera under a counting zone is not faulted for it.
   const lobby = rowFor('lobby', { camByMonitor: { m1: blind('cam-1') }, plan: FULL });
   assert.equal(lobby.blocked, null);
+});
+
+test('no-eyes is only said about a camera the zone is actually armed on', () => {
+  // A zone drawn on two views is ONE row in /restricted-zones, stored against
+  // `cameras[0]` -- so the second camera reports `armed: 0`. It used to be
+  // faulted anyway, and its Fix link opened a panel with no such switch in it,
+  // because that panel hides the body toggle on a camera with no zone. The
+  // engine does not read this zone on that camera either (zones are looked up
+  // by monitorId), so the detector there could not have made it fire.
+  const saved = {
+    pair: {
+      id: 'pair', name: 'Vault', cameras: ['m1', 'm9'], boundaries: { m1: BOX, m9: BOX },
+      access: { mode: 'lockout' },
+    },
+  };
+  const rowsOf = (byMon) => zoneRows({
+    saved, regionZones: [], at: DAY, camByMonitor: byMon, plan: FULL,
+  })[0];
+
+  // Primary armed and producing; the second view blind but carrying no zone.
+  assert.equal(rowsOf({ m1: ok('cam-1'), m9: blind('cam-9', 0) }).blocked, null);
+
+  // The camera that DOES carry it is still diagnosed, and is the one named.
+  const onPrimary = rowsOf({ m1: blind('cam-1'), m9: blind('cam-9', 0) });
+  assert.equal(onPrimary.blocked.code, 'no-eyes');
+  assert.equal(onPrimary.blocked.cameraId, 'cam-1');
+
+  // AI off is NOT narrowed this way: the master switch is per camera, the
+  // panel always offers it, and a zone write to that camera is refused while
+  // it is off whichever view carries the stored row.
+  assert.equal(rowsOf({ m1: ok('cam-1'), m9: aiOff('cam-9') }).blocked.code, 'ai-off');
 });
 
 test('body detection alone is enough to feed an armed zone', () => {
