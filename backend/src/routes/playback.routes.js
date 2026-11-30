@@ -12,6 +12,8 @@ router.use(requireFeature('playback', 'restricted_zone'));
 // NVR playback (replay the NVR's own recordings over RTSP → HLS/WebRTC).
 router.post('/nvr/start', ctrl.startNvrPlayback);
 router.post('/nvr/stop', ctrl.stopNvrPlayback);
+// The sound of a running replay, on its own socket (the picture is video only).
+router.post('/nvr/audio', ctrl.startNvrPlaybackAudio);
 // Where the NVR has footage (the Playback timeline's Recording track).
 router.get('/nvr/recordings', ctrl.searchNvrRecordings);
 // MP4 download of a range. Loaded by the browser directly (?token=).
