@@ -46,6 +46,20 @@ beforeEach(() => {
   _internals.resetArmedCache();
 });
 
+// The Date.now spy below outlives clearAllMocks (that resets calls, not the
+// implementation), so a frozen clock would leak into the next test.
+afterEach(() => { jest.restoreAllMocks(); });
+
+/**
+ * Age the armed cache. ZONE_RELOAD_MS is 60s and not exported, so the clock is
+ * moved rather than waited out; the service reads the time through Date.now().
+ */
+const advanceClock = (ms) => {
+  const base = Date.now();
+  jest.spyOn(Date, 'now').mockImplementation(() => base + ms);
+};
+const PAST_RELOAD = 10 * 60_000;   // comfortably past ZONE_RELOAD_MS (60s)
+
 describe('armedMonitorIds', () => {
   test('asks only for cameras whose zone is ENABLED', async () => {
     RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
@@ -153,6 +167,113 @@ describe('overlayNeededMonitorIds', () => {
     expect(await overlayNeededMonitorIds()).toEqual(['zone-cam']);
     expect(await overlayNeededMonitorIds(null)).toEqual(['zone-cam']);
     expect(await overlayNeededMonitorIds(['', null, 'ok'])).toEqual(['ok', 'zone-cam']);
+  });
+});
+
+/**
+ * The DISARM bug: a refresh failure used to lose the armed list.
+ *
+ * armedMonitorIds returned its cache only while fresh and otherwise threw, and
+ * overlayNeededMonitorIds answered with the browser-watched set alone. So for
+ * as long as a database blip lasted, every camera carrying an armed zone that
+ * nobody happened to have open in a browser was dropped from /ai/viewers --
+ * the AI forwarder stopped posting its boxes, the engine saw nothing, and the
+ * zone could not fire. The failure window was unbounded: the list came back
+ * only when the database did.
+ *
+ * A stale armed list is wrong about at most a zone drawn during the outage. No
+ * armed list is wrong about all of them, and quietly.
+ */
+describe('armedMonitorIds through a database outage', () => {
+  test('a FRESH cache is served without a query at all', async () => {
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
+    expect(await armedMonitorIds()).toEqual(['cam-a']);
+
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    advanceClock(30_000);                                 // still inside ZONE_RELOAD_MS
+    expect(await armedMonitorIds()).toEqual(['cam-a']);
+    expect(RestrictedZone.findAll).toHaveBeenCalledTimes(1);
+    expect(logger.warn).not.toHaveBeenCalled();           // nothing went wrong yet
+  });
+
+  test('a STALE cache is served when the refresh query throws', async () => {
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
+    await armedMonitorIds();
+
+    advanceClock(PAST_RELOAD);
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    // Neither a throw nor an empty list: the last known answer.
+    expect(await armedMonitorIds()).toEqual(['cam-a']);
+    // And it DID try -- the cache is not pinned, so recovery is automatic.
+    expect(RestrictedZone.findAll).toHaveBeenCalledTimes(2);
+  });
+
+  test('so the armed camera NOBODY IS WATCHING keeps its boxes', async () => {
+    // The whole point of the fail-safe, at the level the AI service sees.
+    RestrictedZone.findAll.mockResolvedValue(rows('zone-cam'));
+    await overlayNeededMonitorIds(['watched-cam']);
+
+    advanceClock(PAST_RELOAD);
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    const out = await overlayNeededMonitorIds(['watched-cam']);
+    expect(out.sort()).toEqual(['watched-cam', 'zone-cam']);
+  });
+
+  test('the stale answer recovers the moment the database answers again', async () => {
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
+    await armedMonitorIds();
+
+    advanceClock(PAST_RELOAD);
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    expect(await armedMonitorIds()).toEqual(['cam-a']);
+
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a', 'cam-b'));
+    expect((await armedMonitorIds()).sort()).toEqual(['cam-a', 'cam-b']);
+  });
+
+  test('the staleness is logged once per streak, and again after a recovery', async () => {
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
+    await armedMonitorIds();
+
+    advanceClock(PAST_RELOAD);
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    await armedMonitorIds();
+    await armedMonitorIds();
+    await armedMonitorIds();
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn.mock.calls[0][0]).toMatch(/stale/i);
+
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
+    await armedMonitorIds();                   // success clears the streak
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down again'));
+    advanceClock(PAST_RELOAD * 2);
+    await armedMonitorIds();
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  test('a successfully loaded EMPTY list still counts as a filled cache', async () => {
+    // A deployment with no armed zones at all. `ids: []` is the right answer
+    // here, not a signal that the cache has never loaded.
+    RestrictedZone.findAll.mockResolvedValue([]);
+    expect(await armedMonitorIds()).toEqual([]);
+
+    advanceClock(PAST_RELOAD);
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    await expect(armedMonitorIds()).resolves.toEqual([]);
+  });
+
+  test('an EMPTY cache rethrows, so the caller can fall back', async () => {
+    // Cold start into an outage: there is no last known list to serve, and
+    // armedMonitorIds says so rather than passing off [] as an answer.
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    await expect(armedMonitorIds()).rejects.toThrow('db down');
+  });
+
+  test('and THEN the overlay answer is the browser set alone', async () => {
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    expect(await overlayNeededMonitorIds(['watched-cam'])).toEqual(['watched-cam']);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn.mock.calls[0][0]).toMatch(/nobody is watching/i);
   });
 });
 
