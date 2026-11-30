@@ -81,12 +81,13 @@ import ZoneCanvas from '@/modules/headcount/ZoneCanvas';
 import { aiService } from '@/core/services/ai';
 import { buildEnablePayload } from '@/core/services/aiCamera';
 import { useOccupancy } from '../useOccupancy';
+import { consentCopy } from '@/modules/headcount/counting-status';
 import { defaultRoom, removeRoom, saveRoom } from '../room-settings';
 import {
-  boundaryOn, colorsOnCamera, hasShape, newZoneId, zoneProblems, zonesOnCamera,
+  boundaryOn, colorsOnCamera, hasShape, newZoneId, zonesOnCamera,
 } from '../zone-model';
 import {
-  applyZoneEntry, enableBodyDetection, zoneDetectorProblem, zoneEntry,
+  applyZoneEntry, enableBodyDetection, zoneEntry,
 } from '@/core/services/zoneDetector';
 import { ZoneDetectorDialog } from '@/core/components/ZoneDetectorDialog';
 import ZoneRail from './ZoneRail';
@@ -101,7 +102,8 @@ import {
   CanvasFrame, CanvasLoading, ResultNote, SetupGrid, SetupHeader, StepTitle,
 } from './SetupChrome';
 import { useZoneDetections } from './useZoneDetections';
-import { defaultAccess } from './access-data';
+import { COUNTING_ONLY_AI, countingAiGate, zoneSaveProblems } from './save-problems';
+import { alarmsOnEntry, defaultAccess } from './access-data';
 
 // What the canvas shows. The zone's shape and the camera's entry line are
 // drawn on the same picture, so they are two tools on one canvas, not two pages.
@@ -546,6 +548,10 @@ function ZoneEditorPage({
   // operator answers which detector they should use. The save that raised the
   // question resumes once they have.
   const [zoneGate, setZoneGate] = useState(null);
+  // The cameras whose master AI switch has to come on before a COUNTING zone
+  // can count. A different question from `zoneGate` with a different answer:
+  // that one picks a detector, this one only needs a yes.
+  const [countingGate, setCountingGate] = useState(null);
 
   const dirty = JSON.stringify(draft) !== baseline;
   // An entry line moved but not saved is unsaved work too.
@@ -686,15 +692,11 @@ function ZoneEditorPage({
   };
 
   const save = async ({ detectorChosen = false, carried = [] } = {}) => {
-    const problems = zoneProblems(draft, saved, nameOf);
-    // A zone cannot be ARMED on a camera with nothing detecting people: the
-    // backend refuses it with a 409, and an operator should never have to send
-    // a save to find that out. Checked per view, because a zone can span
-    // cameras and only one of them may be anonymous.
-    for (const m of draft.cameras || []) {
-      const problem = zoneDetectorProblem(camByMonitor[m], nameOf(m));
-      if (problem) problems.push(problem);
-    }
+    // Names, boundaries, and -- for a zone that ALARMS only -- whether a
+    // detector could raise a breach on each of its cameras. Both halves live
+    // in save-problems.js so they can be tested: a counting zone used to be
+    // held back by the armed-zone detector check, which it has no need of.
+    const problems = zoneSaveProblems({ draft, saved, nameOf, camByMonitor });
     if (problems.length) {
       setResult({ blocked: problems });
       return;
@@ -716,13 +718,42 @@ function ZoneEditorPage({
     // written to as well (`touched` in saveRoom), but asking an operator to
     // switch AI on for a camera they are taking this zone off would be the
     // wrong question about the right event.
-    if (!detectorChosen) {
+    //
+    // And only for a zone that ALARMS on entry, because only that zone needs
+    // to know WHO crossed the boundary. A zone that merely counts is fed by
+    // the head-count detector, which needs neither producer -- so asking this
+    // of a counting zone sent an operator to pick a detector that has no
+    // effect on their zone, and the "Recognise faces" option there would have
+    // spent a face licence for nothing. `zoneEntry` itself is untouched: its
+    // copy and its options are right for the restricted zones it is still
+    // raised for.
+    if (!detectorChosen && alarmsOnEntry(draft)) {
       const gate = zoneEntry(
         (draft.cameras || []).map((m) => camByMonitor[m]).filter(Boolean),
         (row) => nameOf(row.monitorId),
       );
       if (gate) {
         setZoneGate(gate);
+        return;
+      }
+    }
+
+    // The same question for the OTHER kind of zone, in the words that fit it.
+    //
+    // A counting zone needs no producer, which is why it skips the gate above
+    // -- but it does need the master switch. headcountCameras() selects
+    // through `eligible()`, which filters on `isAiEnabled`, so a zone on an
+    // AI-off camera is stored, shows a green tick, and counts nothing. Ever.
+    //
+    // Until the gate above became conditional this was caught by accident: an
+    // AI-off camera has no producer either, so `zoneEntry` swept it up and
+    // asked about detectors. Right outcome, wrong question. Now it is asked on
+    // purpose, with head count's own consent copy -- which states what the
+    // detector dialog could not, that faces are NOT matched.
+    if (!detectorChosen) {
+      const needAi = countingAiGate(draft, camByMonitor);
+      if (needAi) {
+        setCountingGate(needAi);
         return;
       }
     }
@@ -1024,6 +1055,54 @@ function ZoneEditorPage({
       }}
       onOpenChange={(open) => { if (!open) setZoneGate(null); }}
       open={Boolean(zoneGate)}
+    />
+
+    {/* Switch the master AI on so a COUNTING zone can actually count. Head
+        count's own wording (consentCopy), because this is head count's
+        question and the promise inside it -- faces are not matched -- is held
+        to by contracts/headcount-camera-row.json at both ends. */}
+    <ConfirmDialog
+      cancelLabel="Leave AI off"
+      confirmLabel={countingGate ? consentCopy(countingGate).confirmLabel : 'Switch AI on'}
+      description={countingGate ? consentCopy(countingGate).body : null}
+      onConfirm={async () => {
+        // Sequential, not Promise.all: each one is a licence check and a
+        // settings write, and a burst is how a batch half-lands.
+        const cams = countingGate || [];
+        const failed = [];
+        for (const row of cams) {
+          try {
+            // COUNTING_ONLY_AI through buildEnablePayload: master on, faces
+            // explicitly OFF, and every other stored choice preserved, so no
+            // second detector is started. The payload is asserted against the
+            // contract in save-problems.test.js.
+            await aiService.updateCameraAiLifecycle(row.id, buildEnablePayload(row, COUNTING_ONLY_AI));
+          } catch (err) {
+            failed.push(`${nameOf(row.monitorId)}: ${
+              err?.response?.data?.message || err?.message || 'the request was refused'}`);
+          }
+        }
+        // THROWN, which is how ConfirmDialog stays open and shows why: it
+        // closes itself the moment onConfirm resolves. A camera still switched
+        // off is a camera this zone will never count on, so saving now would
+        // be saving a known lie -- the same reason the detector dialog above
+        // throws rather than returning.
+        if (failed.length) {
+          throw new Error(`Not switched on — ${failed.join('; ')}. The zone was not saved.`);
+        }
+        // Re-read first: the editor's own warnings are derived from the
+        // registry and would otherwise describe cameras that just changed.
+        await onRefreshRegistry?.();
+        setCountingGate(null);
+        // `detectorChosen` is the flag that skips BOTH gates, and the question
+        // has been answered -- the registry in this closure is still the old
+        // one, so asking again would ask about the cameras just fixed.
+        await save({ detectorChosen: true });
+      }}
+      onOpenChange={(open) => { if (!open) setCountingGate(null); }}
+      open={Boolean(countingGate?.length)}
+      title={countingGate ? consentCopy(countingGate).title : ''}
+      tone="warning"
     />
     </>
   );

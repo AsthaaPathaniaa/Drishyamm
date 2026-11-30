@@ -75,6 +75,22 @@ export const accessModeUnavailable = (id) => ACCESS_MODE_BY_ID[id]?.unavailable 
  */
 export const alarmOnlyZone = (zone) => zone?.access?.mode === 'lockout';
 
+/**
+ * Does this zone ALARM on entry, or does it only count?
+ *
+ * The same question the server already asks: restricted-zones-api.js toApi()
+ * sends `alertOnEntry: access.mode !== 'public'`. It was also being asked
+ * inline in the rail (zone-rows.js), which is how a zone could be diagnosed
+ * as a counting area while being saved as one that alarms -- so it lives here
+ * instead, next to the modes themselves, and both sides read the one answer.
+ *
+ * A zone with NO access record is not called alarming. Every zone saved
+ * before access modes existed carries nothing here, and `undefined !==
+ * 'public'` is true -- so the bare comparison would promise an alarm from
+ * every one of them.
+ */
+export const alarmsOnEntry = (zone) => Boolean(zone?.access?.mode) && zone.access.mode !== 'public';
+
 /** Starting set of roles. Editable per zone — there is no directory to read. */
 export const DEFAULT_ROLES = [
   'IT Dept',
