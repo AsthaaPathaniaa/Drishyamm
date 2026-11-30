@@ -14,6 +14,7 @@ import { aiService } from '@/core/services/ai';
 import { playbackService } from '@/core/services/playback';
 import { relaySupported } from '@/core/services/liveRelay';
 import { canDecodeHevc } from '@/core/services/codecSupport';
+import { listenPlayback } from '@/core/services/liveAudio';
 import { API_BASE } from '@/core/config/endpoints';
 import CameraPicker from '@/core/pages/playback/CameraPicker';
 import PlaybackTimeline from '@/core/pages/playback/PlaybackTimeline';
@@ -56,6 +57,13 @@ const LEAD_MIN_S = 2;
 const LEAD_MAX_S = 30;
 const PLAY_RUN_S = 20;
 const DRY_S = 0.4;                  // less than this ahead while playing = the buffer ran dry
+// A new replay (first play, a skip past what's buffered) starts only once it
+// has START_LEAD_S of footage, while the loading overlay is still up. The NVR
+// replays in real time, so a replay started on its first frame ran dry at
+// once and every skip landed on the "Buffering footage" hold. START_WAIT_MS
+// caps the wait on a link too slow to ever get there (the hold takes over).
+const START_LEAD_S = LEAD_MIN_S;
+const START_WAIT_MS = 8000;
 // NVRs send replay in bursts with long silences, so a rate measured over a
 // short window swings wildly. Measure over RATE_WINDOW_MS, and back off: a
 // buffer that runs dry within PLAY_RUN_S of resuming doubles the lead needed
@@ -475,16 +483,23 @@ export default function NvrPlayback() {
         if (err?.name === 'QuotaExceededError') { r.queue.unshift(next); trim(true); }
       }
     };
+    const startPlaying = () => {
+      r.started = true;
+      const s = sessionRef.current;
+      if (s?.gen === gen) s.mediaBase = video.buffered.start(0);
+      video.currentTime = video.buffered.start(0);
+      setPhase('playing');
+      video.playbackRate = rateRef.current;
+      playOrMute(video, forcedMute);
+    };
+    r.startPlaying = startPlaying;
     const onUpdateEnd = () => {
       if (r.dead || gen !== genRef.current) return;
       if (!r.started && video.buffered.length) {
-        r.started = true;
-        const s = sessionRef.current;
-        if (s?.gen === gen) s.mediaBase = video.buffered.start(0);
-        video.currentTime = video.buffered.start(0);
-        setPhase('playing');
-        video.playbackRate = rateRef.current;
-        playOrMute(video, forcedMute);
+        const now = performance.now();
+        if (!r.firstAt) r.firstAt = now;
+        const have = video.buffered.end(video.buffered.length - 1) - video.buffered.start(0);
+        if (have >= START_LEAD_S || now - r.firstAt > START_WAIT_MS) startPlaying();
       }
       trim(false);
       pump();
@@ -543,7 +558,10 @@ export default function NvrPlayback() {
       // Closed before a single frame: the NVR had nothing, or refused. Let the
       // HLS path try (it reports "no footage" properly). After playing, the
       // stall check sees the end and carries on from there.
-      if (!r.started) fallbackRef.current?.(gen);
+      if (r.started) return;
+      // A short replay that ended before START_LEAD_S: play what came.
+      if (video.buffered.length) r.startPlaying();
+      else fallbackRef.current?.(gen);
     };
   }, [setPhase, forcedMute]);
 
@@ -820,8 +838,40 @@ export default function NvrPlayback() {
     const next = !mutedRef.current;
     mutedRef.current = next;
     setMuted(next);
-    if (videoRef.current) videoRef.current.muted = next;
   }, []);
+
+  // Sound comes on its own socket and <audio> element (services/liveAudio
+  // listenPlayback), following the video's playhead, only while unmuted. The
+  // replay itself is video only and the <video> stays muted: muxed together,
+  // every late NVR audio packet held the picture back (recordings stuttered),
+  // the same cause live view fixed in PR #9.
+  useEffect(() => {
+    // Set on the element: React doesn't reliably apply `muted`.
+    if (videoRef.current && !videoRef.current.muted) videoRef.current.muted = true;
+    if (phase !== 'playing' || muted) return undefined;
+    const s0 = sessionRef.current;
+    if (!s0?.pathName) return undefined;
+    const { pathName, monitorId: mon } = s0;
+    return listenPlayback({
+      pathName,
+      monitorId: mon,
+      clock: () => {
+        const v = videoRef.current;
+        const s = sessionRef.current;
+        if (!v || !s || s.pathName !== pathName || s.mediaBase == null) return null;
+        return {
+          wallMs: s.startMs + (v.currentTime - s.mediaBase) * 1000,
+          paused: v.paused || v.seeking || holdRef.current,
+          rate: v.playbackRate || 1,
+        };
+      },
+      onState: (st) => {
+        // The browser wants a click before sound: show the player as muted,
+        // the viewer's unmute click then starts it.
+        if (st === 'blocked') forcedMute();
+      },
+    });
+  }, [phase, muted, forcedMute]);
 
   const seekTo = useCallback((target, { preroll = false } = {}) => {
     const t = Math.min(target - (preroll ? PREROLL_MS : 0), Date.now() - 5000);
@@ -1171,7 +1221,7 @@ export default function NvrPlayback() {
                 <video
                   ref={videoRef}
                   playsInline
-                  muted={muted}
+                  muted
                   onTimeUpdate={onTimeUpdate}
                   onProgress={onTimeUpdate}
                   onPlay={onPlay}
