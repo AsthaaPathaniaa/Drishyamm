@@ -15,7 +15,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  HEADCOUNT_NEEDS_AI, aiOnAfterSave, planHeadcountChange,
+  HEADCOUNT_NEEDS_AI, aiOffWarningCopy, aiOnAfterSave, countingStopsOnAiOff,
+  planHeadcountChange,
 } from './ai-setup-headcount.js';
 
 /** One row as GET /ai/cameras serialises it (serializeAiCamera, backend). */
@@ -162,4 +163,53 @@ test('a payload with no mode resolves it the way the save will', () => {
     }).refuse,
     HEADCOUNT_NEEDS_AI,
   );
+});
+
+/* ── turning the master off while counting is on ───────────────────────────── */
+
+test('a camera that is counting is asked about before AI goes off', () => {
+  assert.equal(countingStopsOnAiOff(row({ headcount: { enabled: true } })), true);
+});
+
+test('a camera nobody asked to count switches off with no question', () => {
+  // A dialog that always appears is a dialog nobody reads, so the question is
+  // raised only when there is something to lose.
+  assert.equal(countingStopsOnAiOff(row()), false);
+  assert.equal(countingStopsOnAiOff(row({ headcount: { enabled: false } })), false);
+  assert.equal(countingStopsOnAiOff({}), false);
+  assert.equal(countingStopsOnAiOff(undefined), false);
+  // Strictly true, matching `wanted` in modules/headcount/counting-status.js.
+  assert.equal(countingStopsOnAiOff(row({ headcount: { enabled: 1 } })), false);
+  assert.equal(countingStopsOnAiOff(row({ headcount: { enabled: 'yes' } })), false);
+});
+
+test('the warning says what stops, and that nothing is lost', () => {
+  const copy = aiOffWarningCopy(row());
+  // What stops: counting, and not only counting -- the master gates every
+  // feature, so a dialog naming just the count would understate the click.
+  assert.match(copy.body, /stops the count/);
+  assert.match(copy.body, /every other AI feature/);
+  // What is KEPT. The reasonable fear is that the counting area is discarded;
+  // the lifecycle route writes settings.ai alone, so it is not.
+  assert.match(copy.body, /counting area stays drawn/);
+  assert.match(copy.body, /starts\s+again as soon as you switch AI back on/);
+  // The camera is named, so a drawer open on the wrong one is obvious.
+  assert.match(copy.body, /Front entrance/);
+  assert.match(copy.title, /stop counting people\?$/);
+});
+
+test('both buttons say what they do, so neither is a bare yes/no', () => {
+  const copy = aiOffWarningCopy(row());
+  assert.equal(copy.confirmLabel, 'Turn AI off and stop counting');
+  // Not "Cancel": leaving is a legitimate answer and this names it.
+  assert.equal(copy.cancelLabel, 'Keep AI on');
+  assert.doesNotMatch(copy.cancelLabel, /^Cancel$/);
+});
+
+test('an unnamed camera still reads as a sentence', () => {
+  // Falls back to the monitor id, then to a pronoun -- never to "undefined is
+  // counting people right now".
+  assert.match(aiOffWarningCopy({ monitorId: 'MON7' }).body, /^MON7 is counting/);
+  assert.match(aiOffWarningCopy({}).body, /^This camera is counting/);
+  assert.match(aiOffWarningCopy(undefined).body, /^This camera is counting/);
 });

@@ -12,6 +12,7 @@ import {
 } from '@/core/services/aiCamera';
 import { Button } from '@/core/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/core/ui/sheet';
+import { ConfirmDialog } from '@/core/ui/confirm-dialog';
 // The producer rules live in ONE file. They used to live in
 // modules/occupancy/zone-setup, and this import was a layering inversion --
 // core reaching into a feature -- taken deliberately because the alternative
@@ -21,7 +22,9 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/core/ui/she
 // belongs; occupancy now imports it from core like everyone else.
 import { zoneEntry } from '@/core/services/zoneDetector';
 import { ZoneDetectorDialog } from './ZoneDetectorDialog';
-import { planHeadcountChange } from './ai-setup-headcount.js';
+import {
+  aiOffWarningCopy, countingStopsOnAiOff, planHeadcountChange,
+} from './ai-setup-headcount.js';
 
 /**
  * The "Set up AI" drawer: which features, where the camera is, start.
@@ -111,6 +114,11 @@ function SetupDrawer({ camera, onClose, onSaved }) {
   // The zone the operator is trying to draw on a camera that cannot carry one.
   // Holds the pending navigation, so the answer resumes it.
   const [zoneGate, setZoneGate] = useState(null);
+  // Set when "Turn AI off" would also stop a count that is running, which is
+  // a second effect the operator cannot see from this drawer -- the counting
+  // tick lives on the head-count page. Holds nothing: the only pending action
+  // is the one disable call, rebuilt on confirm.
+  const [askingAiOff, setAskingAiOff] = useState(false);
   const navigate = useNavigate();
 
   const submit = async (payload, headcountEnabled) => {
@@ -328,13 +336,40 @@ function SetupDrawer({ camera, onClose, onSaved }) {
           <button
             className="mt-2 w-full rounded-lg py-2 text-small font-medium text-danger-ink hover:bg-danger-soft disabled:opacity-60"
             disabled={saving}
-            onClick={() => submit(buildDisablePayload(camera))}
+            onClick={() => {
+              // Asked only when there is something to lose. A camera nobody
+              // asked to count switches off with no question, because a
+              // dialog that always appears is a dialog nobody reads.
+              if (countingStopsOnAiOff(camera)) {
+                setAskingAiOff(true);
+                return;
+              }
+              submit(buildDisablePayload(camera));
+            }}
             type="button"
           >
             Turn AI off
           </button>
         ) : null}
       </div>
+
+      {/* The second effect of "Turn AI off": the count stops too. A QUESTION
+          and not a block -- turning AI off is a legitimate thing to want, and
+          a camera an operator is finished with has to stay switchable-off.
+          `submit` reports its own failures in the footer above, so the dialog
+          does not also need to: it closes and the sentence is already there. */}
+      <ConfirmDialog
+        cancelLabel={aiOffWarningCopy(camera).cancelLabel}
+        confirmLabel={aiOffWarningCopy(camera).confirmLabel}
+        description={aiOffWarningCopy(camera).body}
+        onConfirm={async () => {
+          setAskingAiOff(false);
+          await submit(buildDisablePayload(camera));
+        }}
+        onOpenChange={(open) => { if (!open) setAskingAiOff(false); }}
+        open={askingAiOff}
+        title={aiOffWarningCopy(camera).title}
+      />
 
       {/* Asked instead of navigating, and the navigation resumes once a
           detector is on. A failure keeps the dialog open: a camera that did
