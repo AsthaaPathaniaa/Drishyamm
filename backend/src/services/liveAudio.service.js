@@ -79,14 +79,18 @@ async function resolveInput(s) {
   // Same choice as the video relay: read Stream Service when it already pulls
   // this stream (no extra NVR session), else the NVR itself, paced like every
   // other NVR open.
+  // A recording replay (`direct`) always reads the NVR: its Stream Service
+  // path, if any, is the video-only transcode.
   const relay = require('./liveRelay.service');
-  if (await relay._internals.sourceReady(s.path)) return relay._internals.sourceUrl(s.path);
+  if (!s.direct && await relay._internals.sourceReady(s.path)) return relay._internals.sourceUrl(s.path);
   if (s.nvrUrl) {
-    // Lowest priority in the per-NVR open queue: sound must never make a
-    // picture wait. ("Unmute all" in Live View asks for every tile's audio at
-    // once; at `view` priority those opens took turns with the tiles' video.)
+    // Lowest priority in the per-NVR open queue by default: sound must never
+    // make a picture wait. ("Unmute all" in Live View asks for every tile's
+    // audio at once; at `view` priority those opens took turns with the
+    // tiles' video.) Playback asks for `view`: its sound is requested a few
+    // seconds ahead of the picture and has to arrive in time.
     const transcoder = require('./transcoder.service');
-    await transcoder.paceNvrOpen(s.monitorId, { priority: transcoder.OPEN_PRIORITY.warm });
+    await transcoder.paceNvrOpen(s.monitorId, { priority: s.priority ?? transcoder.OPEN_PRIORITY.warm });
     return s.nvrUrl;
   }
   return relay._internals.sourceUrl(s.path);
@@ -156,7 +160,7 @@ async function spawnAudio(s) {
     s.killReason = null;
     if (!s.init && NO_AUDIO_RE.test(err)) {
       logger.info('liveAudio: camera has no audio track', { path: s.path });
-      _noAudio.set(s.key, Date.now() + NO_AUDIO_MS);
+      _noAudio.set(s.noAudioKey || s.key, Date.now() + NO_AUDIO_MS);
       for (const ws of s.listeners) send(ws, JSON.stringify({ type: 'noaudio' }));
       stopAudio(s.key);
       return;
@@ -194,17 +198,22 @@ function touchIdle(s) {
   if (s.idleTimer.unref) s.idleTimer.unref();
 }
 
-/** Attach an audio-only WebSocket listener (ticket fields: path, monitorId, nvrUrl). */
-function addListener(ws, { path, monitorId, nvrUrl = null }) {
+/**
+ * Attach an audio-only WebSocket listener. Ticket fields: path, monitorId,
+ * nvrUrl; for a recording replay also direct (read nvrUrl, never Stream
+ * Service), priority (NVR open queue) and noAudioKey (a camera without sound
+ * is remembered per camera, not per replay URL, which changes on every seek).
+ */
+function addListener(ws, { path, monitorId, nvrUrl = null, direct = false, priority, noAudioKey = null }) {
   const key = nvrUrl || path;
-  if ((_noAudio.get(key) || 0) > Date.now()) {
+  if ((_noAudio.get(noAudioKey || key) || 0) > Date.now()) {
     send(ws, JSON.stringify({ type: 'noaudio' }));
     try { ws.close(1000, 'no audio'); } catch (_) {}
     return;
   }
   let s = _streams.get(key);
   if (!s) {
-    s = { key, path, monitorId, nvrUrl, listeners: new Set(), init: null, proc: null, stopped: false, restarts: 0, idleTimer: null };
+    s = { key, path, monitorId, nvrUrl, direct, priority, noAudioKey, listeners: new Set(), init: null, proc: null, stopped: false, restarts: 0, idleTimer: null };
     _streams.set(key, s);
     spawnAudio(s).catch((e) => logger.error('liveAudio: spawn failed', { path, error: e.message }));
   }

@@ -40,6 +40,11 @@ const logger = require('../config/logger');
 const config = require('../config/env');
 const liveRelay = require('../services/liveRelay.service');
 const nvrLoad = require('../services/nvrLoad.service');
+const liveAudio = require('../services/liveAudio.service');
+const transcoder = require('../services/transcoder.service');
+
+// Playback sound (POST /nvr/audio). PLAYBACK_AUDIO=0 turns it off.
+const PLAYBACK_AUDIO_ON = process.env.PLAYBACK_AUDIO !== '0';
 
 const MAX_RANGE_MS = 6 * 3600 * 1000;      // cap one request at 6h of footage
 const MAX_SESSION_MS = 30 * 60 * 1000;     // hard-kill ffmpeg after 30 min
@@ -72,11 +77,17 @@ const exportsByUser = new Map();
 // ffmpeg echoes its input URL in errors, and the NVR's credentials are in it.
 const redact = (s) => String(s || '').replace(/\/\/[^@\s/]*@/g, '//***@');
 
+function stopAudioOf(s) {
+  for (const key of s.audioKeys || []) liveAudio.stopAudio(key);
+  s.audioKeys?.clear();
+}
+
 function stopSession(pathN) {
   const s = sessions.get(pathN);
   if (!s) return;
   sessions.delete(pathN);
   clearTimeout(s.timer);
+  stopAudioOf(s);
   edgeRelay.closeReplay(s.edgeJob);
   if (s.relay) liveRelay.stopRelay(s.relayPath || pathN);
   try { s.proc?.kill('SIGKILL'); } catch { /* already gone */ }
@@ -108,9 +119,11 @@ function spawnTranscode(pathN, nvrRtsp, edgeJob = null, { copy = false } = {}) {
     '-hide_banner', '-loglevel', 'error',
     '-rtsp_transport', 'tcp',
     '-i', nvrRtsp,
-    // NVR audio is G.711, which HLS can't carry: re-encoded to AAC.
+    // Video only. The sound has its own socket (POST /nvr/audio): carried in
+    // the same stream, the player held the picture back for every late NVR
+    // audio packet.
     '-map', '0:v:0', ...video,
-    ...AAC_AUDIO_ARGS,
+    '-an',
     '-f', 'rtsp', '-rtsp_transport', 'tcp', `${MEDIAMTX_RTSP}/${pathN}`,
   ];
   const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -119,7 +132,7 @@ function spawnTranscode(pathN, nvrRtsp, edgeJob = null, { copy = false } = {}) {
   proc.on('exit', (code) => {
     if (code && code !== 255) logger.warn('nvr playback ffmpeg exited', { pathN, code, tail: redact(tail).trim().slice(-200) });
     const s = sessions.get(pathN);
-    if (s && s.proc === proc) { clearTimeout(s.timer); sessions.delete(pathN); s.release?.(); }
+    if (s && s.proc === proc) { clearTimeout(s.timer); sessions.delete(pathN); stopAudioOf(s); s.release?.(); }
     edgeRelay.closeReplay(edgeJob);
   });
   proc.on('error', (e) => logger.error('nvr playback ffmpeg spawn error', { pathN, error: e.message }));
@@ -252,7 +265,7 @@ const startNvrPlayback = asyncHandler(async (req, res) => {
     });
     // The relay itself is counted by nvrLoad (a direct relay): claim only.
     const nvr = claimNvr(cam, null);
-    sessions.set(pathN, { proc: null, relay: true, release: nvr.release, startedAt: Date.now(), timer: setTimeout(() => stopSession(pathN), MAX_SESSION_MS) });
+    sessions.set(pathN, { proc: null, relay: true, release: nvr.release, startedAt: Date.now(), timer: setTimeout(() => stopSession(pathN), MAX_SESSION_MS), userId: req.user.id, cam, endMs });
     logger.info('nvr playback started', { userId: req.user.id, monitorId, deviceType: cam.deviceType, pathN, mode: 'relay', nvrLoad: loadInfo(nvr.load) });
     return res.json({
       success: true, mode: 'relay', pathName: pathN, ticket,
@@ -265,7 +278,7 @@ const startNvrPlayback = asyncHandler(async (req, res) => {
   if (wantRelay && cam.edge && (src.h264 || hevcOk)) {
     const relayPath = String(src.url).split('/').pop();      // pbsrc_<site>_<token>_<id>
     const ticket = liveRelay.issueTicket({ userId: req.user.id, monitorId, path: relayPath, variant: 'main', once: true });
-    sessions.set(pathN, { proc: null, relay: true, relayPath, edgeJob: src.edgeJob, startedAt: Date.now(), timer: setTimeout(() => stopSession(pathN), MAX_SESSION_MS) });
+    sessions.set(pathN, { proc: null, relay: true, relayPath, edgeJob: src.edgeJob, startedAt: Date.now(), timer: setTimeout(() => stopSession(pathN), MAX_SESSION_MS), userId: req.user.id, cam, endMs });
     logger.info('nvr playback started', { userId: req.user.id, monitorId, deviceType: cam.deviceType, pathN, mode: 'relay', via: 'site relay' });
     return res.json({
       success: true, mode: 'relay', pathName: pathN, ticket,
@@ -276,7 +289,7 @@ const startNvrPlayback = asyncHandler(async (req, res) => {
   const nvr = claimNvr(cam, 'playback');
   spawnTranscode(pathN, src.url, src.edgeJob, { copy: src.h264 });
   const session = sessions.get(pathN);
-  if (session) session.release = nvr.release; else nvr.release();
+  if (session) Object.assign(session, { release: nvr.release, userId: req.user.id, cam, endMs }); else nvr.release();
 
   logger.info('nvr playback started', { userId: req.user.id, monitorId, deviceType: cam.deviceType, pathN, nvrLoad: loadInfo(nvr.load) });
   res.json({
@@ -292,6 +305,36 @@ const startNvrPlayback = asyncHandler(async (req, res) => {
     deviceType: cam.deviceType,
     nvrLoad: loadInfo(nvr.load),
   });
+});
+
+// POST /api/playback/nvr/audio   { pathName, at }
+// The sound of a running replay, on its own audio-only socket (the picture
+// stays video only). `at` (epoch ms) is where the sound should start: the
+// player asks a little ahead of its playhead, so the NVR's audio arrives
+// before the picture gets there, and asks again after a seek. Answers
+// { ticket, at } for the /api/stream/live WebSocket, or { audio: false } when
+// there is no sound to give (switched off, site-relay camera).
+const startNvrPlaybackAudio = asyncHandler(async (req, res) => {
+  const { pathName } = req.body || {};
+  if (!pathName || !/^pb_[A-Za-z0-9_]+$/.test(pathName)) throw new AppError('Invalid pathName.', 400);
+  const s = sessions.get(pathName);
+  if (!s || s.userId !== req.user.id) throw new AppError('Playback session not found.', 404);
+  // Site-relay cameras: the relay replays the NVR for us and cannot open a
+  // second, audio-only replay yet.
+  if (!PLAYBACK_AUDIO_ON || s.cam.edge) return res.json({ success: true, audio: false });
+  const at = Math.round(Number(req.body.at));
+  if (!Number.isFinite(at) || at >= s.endMs) throw new AppError('Invalid at.', 400);
+
+  const { monitorId } = s.cam.camera;
+  const nvrUrl = nvrPlaybackRtsp(s.cam, at, s.endMs);
+  // A previous position's sound (before a seek) is no longer wanted.
+  stopAudioOf(s);
+  s.audioKeys = new Set([nvrUrl]);
+  const ticket = liveRelay.issueAudioTicket({
+    userId: req.user.id, monitorId, path: pathName, nvrUrl,
+    direct: true, priority: transcoder.OPEN_PRIORITY.view, noAudioKey: `pb|${monitorId}`,
+  });
+  res.json({ success: true, audio: true, ticket, at });
 });
 
 // POST /api/playback/nvr/stop   { pathName }  (or ?pathName= — the page's
@@ -605,13 +648,14 @@ const exportNvrClip = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  startNvrPlaybackAudio,
   startNvrPlayback,
   stopNvrPlayback,
   searchNvrRecordings,
   exportNvrClip,
   // exported for tests
   exportArgs,
-  _internals: { sessions, stopSession, sweepEndedRelaySessions, claimNvr },
+  _internals: { sessions, stopSession, sweepEndedRelaySessions, claimNvr, spawnTranscode },
   // Shared with evidence export (services/evidence/build.js): the same NVR
   // claim, the same one-pull-per-user lock and the same range cap.
   nvrPull: { loadCamera, assertPlayback, playbackSource, claimNvr, parseRange, exportsByUser, MAX_EXPORT_MS },
