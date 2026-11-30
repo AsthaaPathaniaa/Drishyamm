@@ -38,8 +38,8 @@ import {
   MessageCircleQuestion,
   AudioLines,
   ShieldCheck,
-} from 'lucide-react';
   LifeBuoy,
+} from 'lucide-react';
 import logo from '@/assets/drishyam-logo.svg';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/core/ui/tooltip';
 import {
@@ -180,9 +180,9 @@ const SETUP = {
     { to: '/health',             label: 'Camera Status', icon: HeartPulse, feature: 'camera_health', hint: 'Which cameras are working or offline' },
     { to: '/settings?tab=users', label: 'Users',         icon: UsersRound, feature: 'user_management', roles: USER_ADMIN_ROLES, hint: 'Who in your team can log in' },
     { to: '/settings',           label: 'Settings',      icon: Settings,   hint: 'Your account, email alerts and privacy' },
+    { to: '/help',               label: 'Help',          icon: LifeBuoy,   hint: 'A simple guide to every feature' },
   ],
 };
-    { to: '/help',               label: 'Help',          icon: LifeBuoy,   hint: 'A simple guide to every feature' },
 
 // Drishyam's own icons for the top-level rows, keyed by route (or `iconKey`).
 // `icon` in the nav config is the stock lucide glyph and what the sidebar
