@@ -199,6 +199,22 @@ export default function HeadCount() {
     return true;
   }), [enriched, filter]);
 
+  const runningIds = useMemo(() => new Set(streams.map((x) => x.id)), [streams]);
+
+  // How many cameras this detector will open, and how many it has open. Comes
+  // from GET /health, so an older detector that does not send the caps simply
+  // reports no capacity problem rather than a guessed one.
+  //
+  // DECLARED HERE, above toggleHeadcount, because that callback NAMES it in
+  // its dependency array. A dependency array is evaluated during render like
+  // any other argument, so a `const` declared further down the component is
+  // in its temporal dead zone at that moment: the page threw
+  // "Cannot access 'detector' before initialization" on first render and
+  // every operator got the error boundary instead of the wall.
+  const detector = useMemo(
+    () => detectorCapacity(health, runningIds.size), [health, runningIds],
+  );
+
   /**
    * Tick or untick one camera.
    *
@@ -343,18 +359,11 @@ export default function HeadCount() {
   }, []);
 
   const enabledCount = camList.filter((c) => c.headcount?.enabled === true).length;
-  const runningIds = useMemo(() => new Set(streams.map((x) => x.id)), [streams]);
 
   // Every camera the operator ticked that the detector is NOT serving. The
   // wall is built from the detector, so without this those cameras have no
   // tile and no mention: the header reads "6/20" and four tiles are on screen.
   // See counting-status.js for why the gap exists at all.
-  // How many cameras this detector will open, and how many it has open. Comes
-  // from GET /health, so an older detector that does not send the caps simply
-  // reports no capacity problem rather than a guessed one.
-  const detector = useMemo(
-    () => detectorCapacity(health, runningIds.size), [health, runningIds],
-  );
   const stranded = useMemo(
     () => notCounting(camList, runningIds, detector), [camList, runningIds, detector],
   );
