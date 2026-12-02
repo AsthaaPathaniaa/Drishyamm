@@ -337,17 +337,19 @@ export async function saveRoom(room, opts = {}) {
   // raised from the primary's view.
   let serverSaved = false;
   let saved = next[zone.id];
-  // Set when the server stored the zone but its intrusion pipeline cannot see
-  // it yet. NOT a failure -- `serverSaved` stays true, because the row landed
-  // -- so it is reported apart from `error`, which means "something did not
-  // save". Conflating the two would either hide this or claim a save failed.
-  let notArmedYet = null;
+  // What the server wants said about this save beyond "it landed" -- today
+  // only "saved, but not guarding yet", when the intrusion pipeline cannot see
+  // the zone yet. NOT failures: `serverSaved` stays true, because the row did
+  // land, so they are reported apart from `error`, which means "something did
+  // not save". Conflating the two would either hide these or claim a save
+  // failed.
+  let notices = [];
   try {
     const back = await putZone(
       { ...saved, monitorId: saved.cameras[0], boundary: boundaryOn(saved, saved.cameras[0]) },
       { cameraName: saved.name },
     );
-    notArmedYet = back?.notice || null;
+    notices = Array.isArray(back?.notices) ? back.notices : [];
     saved = normalizeZone(zone.id, { ...merge(saved, back || {}), id: zone.id });
     serverSaved = true;
   } catch {
@@ -361,7 +363,7 @@ export async function saveRoom(room, opts = {}) {
     rooms: final,
     engineSaved,
     serverSaved,
-    notArmedYet,
+    notices,
     error: partialNote('Saved on this browser, but', failures),
   };
 }

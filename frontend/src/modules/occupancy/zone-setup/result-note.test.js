@@ -24,7 +24,7 @@ test('a clean save is green and says so', () => {
 });
 
 test('a zone that is saved but not guarding replaces the tick, in amber', () => {
-  const note = resultNote({ result: { notArmedYet: NOT_ARMED }, savedText: SAVED });
+  const note = resultNote({ result: { notices: [NOT_ARMED] }, savedText: SAVED });
   assert.equal(note.text, NOT_ARMED);
   // Amber: it asks the operator to wait before trusting the zone.
   assert.equal(note.tone, 'warn');
@@ -37,7 +37,7 @@ test('a real failure outranks the not-guarding notice', () => {
   // failed. An operator whose work was refused must not read "Saved" in any
   // form, so the error wins.
   const note = resultNote({
-    result: { error: 'the access rules could not be saved', notArmedYet: NOT_ARMED },
+    result: { error: 'the access rules could not be saved', notices: [NOT_ARMED] },
     savedText: SAVED,
   });
   assert.match(note.text, /could not be saved/);
@@ -58,4 +58,22 @@ test('no result shows whatever the page was already flashing', () => {
 test('a result with nothing to say says nothing', () => {
   // Not the empty string, which would render an empty amber box.
   assert.equal(resultNote({ result: {} }).text, null);
+  // An empty notices array is the normal healthy shape, not a message.
+  assert.deepEqual(
+    resultNote({ result: { notices: [] }, savedText: SAVED }),
+    { text: SAVED, tone: 'ok' },
+  );
+  // And a notices array of blanks is still nothing to say.
+  assert.deepEqual(
+    resultNote({ result: { notices: [null, ''] }, savedText: SAVED }),
+    { text: SAVED, tone: 'ok' },
+  );
+});
+
+test('several notices read as one note, not a stack', () => {
+  // The same join ZoneSetup already uses for an error plus what the detector
+  // dialog carried: one note under one button.
+  const note = resultNote({ result: { notices: ['First thing.', 'Second thing.'] } });
+  assert.equal(note.text, 'First thing. Second thing.');
+  assert.equal(note.tone, 'warn');
 });

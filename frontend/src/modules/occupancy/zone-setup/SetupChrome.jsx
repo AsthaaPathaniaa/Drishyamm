@@ -26,10 +26,10 @@ export function ResultNote({ result, flash, savedText }) {
     );
   }
   // The order of these cases lives in result-note.js, with its reasoning and
-  // its tests. `notArmedYet` is the one worth knowing about here: the save
-  // LANDED, so it is not an error, but a green tick would be the whole defect
-  // it exists to fix -- a zone stored and not yet guarding looked exactly like
-  // one that is.
+  // its tests. The server's `notices` are the ones worth knowing about here:
+  // the save LANDED, so they are not errors, but a green tick would be the
+  // whole defect they exist to fix -- a zone stored and not yet guarding
+  // looked exactly like one that is.
   const { text, tone } = resultNote({ result, flash, savedText });
   if (!text) return null;
   const warn = tone === 'warn';

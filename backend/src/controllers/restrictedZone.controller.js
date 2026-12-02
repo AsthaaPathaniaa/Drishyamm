@@ -86,19 +86,19 @@ const list = asyncHandler(async (req, res) => {
  * Never throws. A zone save must not fail because the thing that reports on
  * the save failed.
  */
-function notArmedYetNotice(monitorId, enabled) {
-  if (enabled === false) return null;
+function notArmedYetNotices(monitorId, enabled) {
+  if (enabled === false) return [];
   try {
     // eslint-disable-next-line global-require
     const { armedListStatus } = require('../services/zoneIntrusion.service');
     const { stale, ids } = armedListStatus();
-    if (!stale) return null;
-    if (Array.isArray(ids) && ids.includes(String(monitorId))) return null;
-    return 'Saved, but not guarding yet: the server cannot refresh its list of '
+    if (!stale) return [];
+    if (Array.isArray(ids) && ids.includes(String(monitorId))) return [];
+    return ['Saved, but not guarding yet: the server cannot refresh its list of '
       + 'armed zones. This zone starts guarding on its own, usually within '
-      + 'seconds, once that clears.';
+      + 'seconds, once that clears.'];
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -134,9 +134,12 @@ const create = asyncHandler(async (req, res) => {
     allowed: Array.isArray(b.allowed) ? b.allowed : [],
     enabled: b.enabled !== false,
   });
-  // `notice` rather than an error: the row IS saved. See notArmedYetNotice.
-  const notice = notArmedYetNotice(zone.monitorId, zone.enabled);
-  res.status(201).json({ success: true, zone, ...(notice ? { notice } : {}) });
+  // `notices` rather than an error: the row IS saved. Same name, shape and
+  // always-present empty array as ai.controller.js's writes, so a caller reads
+  // one convention for "things to tell the operator about this save".
+  res.status(201).json({
+    success: true, zone, notices: notArmedYetNotices(zone.monitorId, zone.enabled),
+  });
 });
 
 // PUT /api/restricted-zones/:id
@@ -167,8 +170,9 @@ const update = asyncHandler(async (req, res) => {
   await zone.update(patch);
   // Asked after the write, so it reads the zone as it now is -- a zone just
   // re-enabled needs the sentence as much as a brand new one.
-  const notice = notArmedYetNotice(zone.monitorId, zone.enabled);
-  res.json({ success: true, zone, ...(notice ? { notice } : {}) });
+  res.json({
+    success: true, zone, notices: notArmedYetNotices(zone.monitorId, zone.enabled),
+  });
 });
 
 // DELETE /api/restricted-zones/:id

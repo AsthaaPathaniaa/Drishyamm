@@ -16,29 +16,37 @@
  *
  * Precedence, most serious first:
  *
- *   error        something did not save. Outranks everything: an operator
- *                whose work was refused must not read "Saved" in any form.
- *   notArmedYet  the zone IS saved and is not guarding yet, because the
- *                intrusion pipeline cannot refresh its armed-zone list. Ranks
- *                over the cheerful default precisely because it looks like
- *                success: the row landed, so without this the operator gets a
- *                green tick for a zone that is watching nothing. Its sentence
- *                opens with "Saved, but", so it reads as the whole message.
- *   message      anything else the caller wants said verbatim.
- *   savedText    the clean save. A zone and a gate land in different places,
- *                so the caller supplies the wording.
+ *   error      something did not save. Outranks everything: an operator whose
+ *              work was refused must not read "Saved" in any form.
+ *   notices    the save LANDED and is not fully in force. Today that is only
+ *              "saved, but not guarding yet", when the intrusion pipeline
+ *              cannot refresh its armed-zone list. It ranks over the cheerful
+ *              default precisely because it looks like success: the row
+ *              landed, so without this the operator gets a green tick for a
+ *              zone that is watching nothing. The sentences open with "Saved,
+ *              but", so they read as the whole message rather than a footnote.
+ *   message    anything else the caller wants said verbatim.
+ *   savedText  the clean save. A zone and a gate land in different places, so
+ *              the caller supplies the wording.
  *
  * With no result at all, `flash` is whatever the page was already showing.
  *
- * `tone` is 'warn' for the first two and 'ok' for the rest -- amber for
- * anything that asks the operator to do or to wait for something, green only
- * when the save is complete AND in force.
+ * Joined with a space, the way ZoneSetup already joins an error with what the
+ * detector dialog carried -- one note under one button, not a stack.
+ *
+ * `tone` is 'warn' for the first two and 'ok' for the rest. Notices are amber
+ * HERE, though the AI drawer shows its own in info-blue, and the difference is
+ * the point: those report something the server already DID, while a zone's
+ * notice reports something not yet true. Green belongs only to a save that is
+ * complete and in force.
  */
 export function resultNote({ result, flash = null, savedText = null } = {}) {
   if (!result) return { text: flash || null, tone: 'ok' };
 
-  const text = result.error || result.notArmedYet || result.message || savedText || null;
-  const tone = result.error || result.notArmedYet ? 'warn' : 'ok';
+  const notices = (Array.isArray(result.notices) ? result.notices : [])
+    .filter(Boolean).join(' ') || null;
+  const text = result.error || notices || result.message || savedText || null;
+  const tone = result.error || notices ? 'warn' : 'ok';
   return { text, tone };
 }
 

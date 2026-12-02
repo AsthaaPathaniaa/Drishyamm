@@ -57,16 +57,16 @@ beforeEach(() => {
   armedListStatus.mockReturnValue({ stale: false, since: null, ids: [] });
 });
 
-const noticeOf = (body) => body && body.notice;
+const noticeOf = (body) => (body.notices || []).join(' ');
 
 describe('creating a zone', () => {
   test('a healthy list says nothing extra', async () => {
     const { response } = await run(create, req(NEW_ZONE));
     expect(response.statusCode).toBe(201);
     expect(response.body.success).toBe(true);
-    // No key at all, rather than a null one: every existing caller reads this
-    // response and a new always-present field is a new thing to explain.
-    expect('notice' in response.body).toBe(false);
+    // Present and empty, the same shape ai.controller.js's writes return, so
+    // a caller reads one convention rather than two.
+    expect(response.body.notices).toEqual([]);
   });
 
   test('a stale list says the zone is saved but not guarding yet', async () => {
@@ -87,14 +87,14 @@ describe('creating a zone', () => {
     // an operator learns to ignore the true one.
     armedListStatus.mockReturnValue({ stale: true, since: 1, ids: ['cam-new'] });
     const { response } = await run(create, req(NEW_ZONE));
-    expect('notice' in response.body).toBe(false);
+    expect(response.body.notices).toEqual([]);
   });
 
   test('a zone saved switched OFF is not warned about', async () => {
     // It is not meant to be guarding, so "not guarding yet" would be noise.
     armedListStatus.mockReturnValue({ stale: true, since: 1, ids: [] });
     const { response } = await run(create, req({ ...NEW_ZONE, enabled: false }));
-    expect('notice' in response.body).toBe(false);
+    expect(response.body.notices).toEqual([]);
   });
 
   test('a broken status reporter never costs the operator the save', async () => {
@@ -104,7 +104,7 @@ describe('creating a zone', () => {
     expect(err).toBeNull();
     expect(response.statusCode).toBe(201);
     expect(response.body.success).toBe(true);
-    expect('notice' in response.body).toBe(false);
+    expect(response.body.notices).toEqual([]);
   });
 });
 
@@ -132,7 +132,7 @@ describe('updating a zone', () => {
     armedListStatus.mockReturnValue({ stale: true, since: 1, ids: [] });
 
     const { response } = await run(update, req({ enabled: false }, { id: 'z1' }));
-    expect('notice' in response.body).toBe(false);
+    expect(response.body.notices).toEqual([]);
   });
 
   test('a healthy list leaves an ordinary edit unchanged', async () => {
@@ -142,6 +142,6 @@ describe('updating a zone', () => {
 
     const { response } = await run(update, req({ name: 'Vault' }, { id: 'z1' }));
     expect(response.body.success).toBe(true);
-    expect('notice' in response.body).toBe(false);
+    expect(response.body.notices).toEqual([]);
   });
 });
