@@ -322,3 +322,85 @@ describe('GET /api/internal/ai/viewers', () => {
     expect(body).toEqual({ ok: true, monitorIds: ['watched-cam'] });
   });
 });
+
+/**
+ * Reporting the stale list, so a zone saved during the outage can say that it
+ * is not guarding yet.
+ *
+ * The fail-safe above keeps every EXISTING zone armed, which is the important
+ * half. This is the other half: a zone drawn while the list cannot refresh is
+ * in the database and absent from the list, so its camera is sent no boxes and
+ * it cannot fire. The save is not refused -- the gap clears itself -- but it
+ * has to be sayable, and restrictedZone.controller.js asks here.
+ */
+describe('armedListStatus', () => {
+  const { armedListStatus } = zoneIntrusion;
+
+  test('a healthy list is not stale', async () => {
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
+    await armedMonitorIds();
+    expect(armedListStatus()).toEqual({ stale: false, since: null, ids: ['cam-a'] });
+  });
+
+  test('a never-filled cache is not called stale either', () => {
+    // Nothing has been served, so there is no stale list to warn about. The
+    // caller gets the error from armedMonitorIds instead.
+    expect(armedListStatus()).toEqual({ stale: false, since: null, ids: [] });
+  });
+
+  test('a failed refresh reports stale, and carries the list still being served', async () => {
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a', 'cam-b'));
+    await armedMonitorIds();
+    const filledAt = Date.now();
+
+    advanceClock(PAST_RELOAD);
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    await armedMonitorIds();
+
+    const st = armedListStatus();
+    expect(st.stale).toBe(true);
+    // The cameras still guarded, so the controller can stay silent about a
+    // second zone drawn on one of them.
+    expect(st.ids).toEqual(['cam-a', 'cam-b']);
+    // Dated from the last SUCCESSFUL load, which is how old the served list
+    // actually is -- not from the moment the poll failed.
+    expect(st.since).toBe(filledAt);
+  });
+
+  test('the stale clock does not restart on each failed poll', async () => {
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
+    await armedMonitorIds();
+    const filledAt = Date.now();
+
+    advanceClock(PAST_RELOAD);
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    await armedMonitorIds();
+    const first = armedListStatus().since;
+
+    // A later poll, still failing. Were `since` reset here, a list hours old
+    // would always report as seconds old and the operator would be told the
+    // wrong thing about how far behind it is.
+    advanceClock(PAST_RELOAD * 2);
+    await armedMonitorIds();
+    expect(armedListStatus().since).toBe(first);
+    expect(armedListStatus().since).toBe(filledAt);
+  });
+
+  test('a recovered refresh clears stale', async () => {
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a'));
+    await armedMonitorIds();
+
+    advanceClock(PAST_RELOAD);
+    RestrictedZone.findAll.mockRejectedValue(new Error('db down'));
+    await armedMonitorIds();
+    expect(armedListStatus().stale).toBe(true);
+
+    RestrictedZone.findAll.mockResolvedValue(rows('cam-a', 'cam-new'));
+    await armedMonitorIds();
+    const st = armedListStatus();
+    expect(st.stale).toBe(false);
+    expect(st.since).toBeNull();
+    // And the zone drawn during the outage is now in force.
+    expect(st.ids).toEqual(['cam-a', 'cam-new']);
+  });
+});

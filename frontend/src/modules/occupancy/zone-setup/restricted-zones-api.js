@@ -178,7 +178,16 @@ export async function putZone(room, opts) {
   const { data } = room.zoneId
     ? await api.put(`/restricted-zones/${room.zoneId}`, payload)
     : await api.post('/restricted-zones', payload);
-  return data?.zone ? fromApi(data.zone) : { ...fromApi({ ...payload, id: room.zoneId }), zoneId: room.zoneId };
+  // `notice` is carried through rather than dropped: the server says here when
+  // a zone is stored but not yet guarding (its armed-zone list cannot
+  // refresh), and that is the one fact about this save the operator cannot see
+  // anywhere else. Attached to the returned zone so saveRoom can surface it
+  // without a second shape to thread through.
+  const notice = data?.notice || null;
+  const back = data?.zone
+    ? fromApi(data.zone)
+    : { ...fromApi({ ...payload, id: room.zoneId }), zoneId: room.zoneId };
+  return notice ? { ...back, notice } : back;
 }
 
 export async function deleteZone(zoneId) {

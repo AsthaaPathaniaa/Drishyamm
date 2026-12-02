@@ -63,6 +63,45 @@ const list = asyncHandler(async (req, res) => {
   res.json({ success: true, zones });
 });
 
+/**
+ * One sentence when a zone is stored but not yet guarding, else null.
+ *
+ * The intrusion pipeline reads a cached list of cameras that carry armed
+ * zones. While that list cannot refresh (a database outage), the fail-safe in
+ * zoneIntrusion.service.js keeps serving the last good one -- so every
+ * EXISTING zone keeps working, and a zone created now is absent from it. The
+ * row is saved; the pipeline has not heard of it; its camera is sent no boxes,
+ * so it cannot fire.
+ *
+ * That gap closes itself, usually within seconds: the service does not reset
+ * its refresh clock on failure, so it retries on every /ai/viewers poll and
+ * picks the new zone up the moment the database answers. The save is therefore
+ * not refused -- losing an operator's work over a fault that clears itself
+ * would be the worse trade. What was missing is that nobody was TOLD, so a
+ * zone that is not yet in force looked exactly like one that is.
+ *
+ * Silent when the camera is already on the list: boxes are already flowing for
+ * it, so a second zone drawn there fires at once and a warning would be false.
+ *
+ * Never throws. A zone save must not fail because the thing that reports on
+ * the save failed.
+ */
+function notArmedYetNotice(monitorId, enabled) {
+  if (enabled === false) return null;
+  try {
+    // eslint-disable-next-line global-require
+    const { armedListStatus } = require('../services/zoneIntrusion.service');
+    const { stale, ids } = armedListStatus();
+    if (!stale) return null;
+    if (Array.isArray(ids) && ids.includes(String(monitorId))) return null;
+    return 'Saved, but not guarding yet: the server cannot refresh its list of '
+      + 'armed zones. This zone starts guarding on its own, usually within '
+      + 'seconds, once that clears.';
+  } catch {
+    return null;
+  }
+}
+
 // POST /api/restricted-zones
 const create = asyncHandler(async (req, res) => {
   const b = req.body || {};
@@ -95,7 +134,9 @@ const create = asyncHandler(async (req, res) => {
     allowed: Array.isArray(b.allowed) ? b.allowed : [],
     enabled: b.enabled !== false,
   });
-  res.status(201).json({ success: true, zone });
+  // `notice` rather than an error: the row IS saved. See notArmedYetNotice.
+  const notice = notArmedYetNotice(zone.monitorId, zone.enabled);
+  res.status(201).json({ success: true, zone, ...(notice ? { notice } : {}) });
 });
 
 // PUT /api/restricted-zones/:id
@@ -124,7 +165,10 @@ const update = asyncHandler(async (req, res) => {
   if (Array.isArray(b.allowed)) patch.allowed = b.allowed;
   if (typeof b.enabled === 'boolean') patch.enabled = b.enabled;
   await zone.update(patch);
-  res.json({ success: true, zone });
+  // Asked after the write, so it reads the zone as it now is -- a zone just
+  // re-enabled needs the sentence as much as a brand new one.
+  const notice = notArmedYetNotice(zone.monitorId, zone.enabled);
+  res.json({ success: true, zone, ...(notice ? { notice } : {}) });
 });
 
 // DELETE /api/restricted-zones/:id

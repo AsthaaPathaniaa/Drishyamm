@@ -120,6 +120,23 @@ let armedCache = { at: 0, ids: [] };
 let armedWarned = false;
 
 /**
+ * When the armed list went stale, or 0 while it is fresh.
+ *
+ * Kept SEPARATE from `armedWarned`, which is a log-throttle and nothing else:
+ * reading a "have I logged yet" flag as the system's state is how a throttle
+ * comes to decide behaviour. Set only where the cache is actually served past
+ * its refresh, cleared on the first success.
+ *
+ * It exists so the operator can be told. The fail-safe below keeps every
+ * EXISTING zone guarding, which is the important half -- but a zone drawn
+ * while this is set is stored in the database and absent from this list, so
+ * the pipeline sends its camera no boxes and the zone cannot fire until the
+ * refresh succeeds. That is a save which looks complete and is not yet in
+ * force, and the only thing wrong with it is that nothing says so.
+ */
+let armedStaleSince = 0;
+
+/**
  * One line per failure streak, not one per poll. /ai/viewers is polled every
  * couple of seconds by every AI shard, so a line per call is a line nobody
  * reads. A success clears the flag, which is what makes a SECOND outage
@@ -145,6 +162,7 @@ async function armedMonitorIds() {
     const ids = [...new Set(rows.map((r) => r && r.monitorId).filter(Boolean))];
     armedCache = { at: Date.now(), ids };
     armedWarned = false;
+    armedStaleSince = 0;
     return ids;
   } catch (err) {
     // FAIL SAFE: a refresh that fails must not DISARM the zones.
@@ -160,6 +178,11 @@ async function armedMonitorIds() {
     // `at` is deliberately NOT refreshed here, so this keeps retrying on each
     // poll and recovers the moment the database answers again.
     if (armedCache.at) {
+      // Dated from the last SUCCESSFUL load, not from now: what matters to the
+      // operator is how old the list they are being served is, and a value
+      // reset on every failed poll would restart that clock every two seconds
+      // and always read as brand new.
+      if (!armedStaleSince) armedStaleSince = armedCache.at;
       warnArmedOnce('zoneIntrusion: armed-zone refresh failed -- serving the last known armed list (now stale); a zone armed since then will not fire until this clears', err);
       return armedCache.ids;
     }
@@ -392,14 +415,36 @@ function init() {
   logger.info('zoneIntrusion engine armed (occupancy model: enter/stay-heartbeat/clear)');
 }
 
+/**
+ * Can a zone armed RIGHT NOW take effect, as `{ stale, since, ids }`?
+ *
+ * Asked by the restricted-zone route so that a save made during a database
+ * outage can say what it did and did not achieve. The row is written either
+ * way -- this is not a reason to refuse the save, and refusing it would lose
+ * the operator's work for a fault that clears itself.
+ *
+ * `ids` is handed back so the caller can tell the two cases apart: a camera
+ * ALREADY on the list has boxes flowing, so a second zone drawn on it fires
+ * immediately and must not be warned about. Only a camera missing from a
+ * stale list has to wait.
+ */
+function armedListStatus() {
+  return { stale: armedStaleSince > 0, since: armedStaleSince || null, ids: armedCache.ids };
+}
+
 module.exports = {
   init,
+  // Read by restrictedZone.controller.js, so a zone saved while the list
+  // cannot refresh can say that it is not guarding yet.
+  armedListStatus,
   // Read by internal.routes.js's /ai/viewers. Exported from here, rather than
   // the route querying zones itself, so that what a zone needs stays with the
   // engine that needs it.
   overlayNeededMonitorIds,
   armedMonitorIds,
   _internals: {
-    resetArmedCache: () => { armedCache = { at: 0, ids: [] }; armedWarned = false; },
+    resetArmedCache: () => {
+      armedCache = { at: 0, ids: [] }; armedWarned = false; armedStaleSince = 0;
+    },
   },
 };
