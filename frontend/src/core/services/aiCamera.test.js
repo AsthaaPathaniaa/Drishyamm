@@ -109,8 +109,22 @@ test('a setup row links to the camera it was opened from', () => {
   // "draw the first zone on this camera". `cam` only picks which camera
   // inside an ALREADY-CHOSEN zone is shown, so it was silently ignored and
   // the link landed on whichever zone the page defaulted to.
-  assert.equal(featureSetupPath(zone, row()), '/occupancy/zone-setup?zone=m1');
+  //
+  // `&for=guard` is what makes this link different from the head-count link
+  // above. Both open the same camera on the same page through the same
+  // parameter; only this one came to draw a zone that ALARMS. Without it the
+  // editor seeded every new zone as a counting area and the zone raised
+  // nothing -- see zone-kind.js.
+  assert.equal(featureSetupPath(zone, row()), '/occupancy/zone-setup?zone=m1&for=guard');
   assert.notEqual(featureSetupPath(zone, row()), '/occupancy/zone-setup?cam=m1');
+  // The two links are no longer the same URL. This is the whole defect, as
+  // one assertion: a change that made them identical again would pass every
+  // other check in this file.
+  assert.notEqual(featureSetupPath(zone, row()), featureSetupPath(count, row()));
+  // And the two rows that have no intent keep the URLs they had, so the
+  // parameter is additive rather than a new requirement.
+  assert.doesNotMatch(featureSetupPath(count, row()), /for=/);
+  assert.doesNotMatch(featureSetupPath(foot, row()), /for=/);
 });
 
 test('a setup link falls back to the bare page rather than a broken one', () => {

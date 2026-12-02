@@ -15,7 +15,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  NO_ENTRY_MODE, NO_ENTRY_TYPE, PDF_ROW_LIMIT, SERVER_PAGE_MAX, SHIFT_OPTIONS, STATUS_OPTIONS,
+  BREACH_KINDS, DEFAULT_BREACH_KIND, NO_ENTRY_MODE, NO_ENTRY_TYPE, PDF_ROW_LIMIT, SERVER_PAGE_MAX,
+  SHIFT_OPTIONS, STATUS_OPTIONS, breachKind, breachKindForType, breachTypeOf,
   exportName, exportParams, isNoEntry, monitorIdsFor, pdfOverflowNote, pdfPagePlan, scopeIsEmpty,
   zoneBreachParams,
 } from './no-entry.js';
@@ -38,15 +39,74 @@ test('the mode shows restricted-zone entries and nothing else', () => {
 test('an unrecognised face is a different type, so it can never be asked for', () => {
   // The old page filtered client-side over a mixed feed and let
   // person.unknown, loitering and watchlist hits in beside real intrusions.
-  // Here the type is not a parameter at all: nothing a caller passes can
-  // widen it, because the request carries no event type and the endpoint
-  // answers only zone.intrusion (see backend/test/zoneBreaches.test.js).
+  // Here the event type is not a parameter at all: what travels is `kind`, a
+  // closed vocabulary of two, so nothing a caller passes can widen these
+  // endpoints to another row of ai_events (backend/test/zoneBreaches.test.js).
   for (const type of ['person.unknown', 'loitering', 'person.alert', 'alert', 'unknown']) {
-    assert.notEqual(NO_ENTRY_TYPE, type);
+    for (const k of BREACH_KINDS) assert.notEqual(k.type, type);
   }
   const params = zoneBreachParams({ eventType: 'person.unknown', type: 'loitering' });
   assert.ok(!('eventType' in params));
   assert.ok(!('type' in params));
+  // ...and an invented kind reads as the default rather than as itself.
+  assert.equal(zoneBreachParams({ kind: 'person.unknown' }).kind, DEFAULT_BREACH_KIND);
+});
+
+/* ---------------------------- The two kinds ----------------------------- */
+
+test('the page shows the two things a zone reports, as two separate lists', () => {
+  // The capacity half was written by the engine and displayed nowhere: a zone
+  // over its limit logged occupancy.threshold while this page asked only for
+  // zone.intrusion. Both are reachable now, and they stay apart -- different
+  // questions, different actions.
+  assert.deepEqual(BREACH_KINDS.map((k) => k.id), ['entry', 'capacity']);
+  assert.deepEqual(BREACH_KINDS.map((k) => k.type), ['zone.intrusion', 'occupancy.threshold']);
+  assert.deepEqual(BREACH_KINDS.map((k) => k.label), ['Entry breaches', 'Over capacity']);
+  // One type each, never both in one request: a merged list would carry a
+  // count in its header that answers neither question.
+  assert.equal(new Set(BREACH_KINDS.map((k) => k.type)).size, 2);
+});
+
+test('the kind the page opens on is the one it has always shown', () => {
+  assert.equal(DEFAULT_BREACH_KIND, 'entry');
+  assert.equal(breachTypeOf(DEFAULT_BREACH_KIND), NO_ENTRY_TYPE);
+  assert.equal(zoneBreachParams().kind, 'entry');
+});
+
+test('the kind is always sent, so the rows never depend on a shared default', () => {
+  // Both ends default to entry breaches, which is exactly why it is sent
+  // explicitly: two codebases agreeing about an absent parameter is an
+  // agreement nothing checks.
+  assert.equal(zoneBreachParams({ kind: 'capacity' }).kind, 'capacity');
+  assert.ok('kind' in zoneBreachParams());
+});
+
+test('a deep link naming an event type opens the list that holds it', () => {
+  assert.equal(breachKindForType('occupancy.threshold'), 'capacity');
+  assert.equal(breachKindForType('zone.intrusion'), 'entry');
+  // A type this page does not show still opens on something.
+  assert.equal(breachKindForType('person.unknown'), 'entry');
+  assert.equal(breachKindForType(undefined), 'entry');
+});
+
+test('each kind carries its own words, singular and plural', () => {
+  // The trends panel and the table print these. An -es rule applied to the
+  // wrong word read "186 eventes" before both forms were stated.
+  for (const k of BREACH_KINDS) {
+    assert.ok(k.noun && k.nouns && k.noun !== k.nouns, `${k.id} needs both forms`);
+    assert.ok(k.tagline && k.emptyTitle && k.emptyBody && k.emptyWhy, `${k.id} needs its copy`);
+    assert.ok(k.file && k.reportTitle && k.reportSubtitle, `${k.id} needs its export words`);
+  }
+  // And no two kinds describe themselves the same way, in any of it.
+  for (const field of ['label', 'tagline', 'emptyTitle', 'file', 'reportTitle', 'reportSubtitle']) {
+    assert.equal(new Set(BREACH_KINDS.map((k) => k[field])).size, BREACH_KINDS.length, field);
+  }
+});
+
+test('an unknown kind falls back to entry breaches rather than to nothing', () => {
+  assert.equal(breachKind('nonsense').id, 'entry');
+  assert.equal(breachKind(undefined).id, 'entry');
+  assert.equal(breachTypeOf('nonsense'), NO_ENTRY_TYPE);
 });
 
 /* ───────────────────────── Filters → the server ───────────────────────── */
@@ -58,7 +118,8 @@ test('the date range goes to the server untouched', () => {
 
 test('an unset filter is omitted rather than sent as "all"', () => {
   const p = range({ zoneId: 'all', severity: 'all', status: 'all', shift: 'all', query: '  ' });
-  assert.deepEqual(Object.keys(p).sort(), ['page', 'pageSize', 'since', 'until']);
+  // `kind` is not a filter and is always there: it decides WHICH rows exist.
+  assert.deepEqual(Object.keys(p).sort(), ['kind', 'page', 'pageSize', 'since', 'until']);
 });
 
 test('severity: the page grades high/medium/info, the column stores critical/warning/info', () => {
@@ -119,6 +180,7 @@ test('every filter travels together', () => {
     pageSize: 50,
   });
   assert.deepEqual(p, {
+    kind: 'entry',
     since: SINCE,
     until: UNTIL,
     monitorIds: 'cam-a,cam-b',
@@ -200,8 +262,12 @@ test('the CSV export carries the filters on screen and no page of its own', () =
   });
   assert.equal(onScreen.page, 7);
   assert.deepEqual(exportParams(onScreen), {
+    kind: 'entry',
     since: SINCE, until: UNTIL, monitorIds: 'cam-a', severity: 'critical', shift: 'night', q: 'dock',
   });
+  // The kind SURVIVES the strip. It is not a filter, and an export that
+  // dropped it would hand back the other list under this one's filename.
+  assert.equal(exportParams(range({ kind: 'capacity', page: 7 })).kind, 'capacity');
 });
 
 test('the PDF loads the whole range in 100-row pages, up to its ceiling', () => {

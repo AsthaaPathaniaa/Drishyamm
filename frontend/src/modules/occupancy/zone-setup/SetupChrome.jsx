@@ -7,6 +7,7 @@
  */
 import { Loader2, MapPin, Users, X } from 'lucide-react';
 import { PageAction, PageHeader } from '@/core/layout/OperationsPage';
+import { resultNote } from './result-note';
 
 /**
  * The outcome of the last save or delete, or why a save was refused.
@@ -24,9 +25,14 @@ export function ResultNote({ result, flash, savedText }) {
       </div>
     );
   }
-  const text = result ? result.error || result.message || savedText : flash;
+  // The order of these cases lives in result-note.js, with its reasoning and
+  // its tests. The server's `notices` are the ones worth knowing about here:
+  // the save LANDED, so they are not errors, but a green tick would be the
+  // whole defect they exist to fix -- a zone stored and not yet guarding
+  // looked exactly like one that is.
+  const { text, tone } = resultNote({ result, flash, savedText });
   if (!text) return null;
-  const warn = Boolean(result?.error);
+  const warn = tone === 'warn';
   return (
     <p className={`rounded-xl border px-3.5 py-2.5 text-body leading-relaxed ${
       warn ? 'border-warning-line bg-warning-soft text-warning-ink' : 'border-success-line bg-success-soft text-success-ink'

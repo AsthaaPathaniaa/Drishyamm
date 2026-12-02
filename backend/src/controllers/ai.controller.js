@@ -44,7 +44,7 @@ const {
 } = require('../services/zoneProducer.service');
 const { getClient } = require('../config/redis');
 const {
-  IST_OFFSET_MS, SHIFT_LABELS, ZONE_BREACH_EVENT_TYPE, buildZoneBreachWhere, withZoneBreachCursor,
+  BREACH_EVENT_TYPES, IST_OFFSET_MS, SHIFT_LABELS, buildZoneBreachWhere, withZoneBreachCursor,
 } = require('../utils/aiEventFilters');
 
 // AI service base URL + service token (used to authenticate proxy calls)
@@ -2555,9 +2555,14 @@ const listZoneBreaches = asyncHandler(async (req, res) => {
 /**
  * POST /api/ai/zone-breaches/:id/resolve
  *
- * Close a breach out. Scoped to the caller's own rows and to this one event
- * type, so a breach id from another organisation is a 404 and not a 403 —
- * there is nothing to tell them about.
+ * Close a breach out. Scoped to the caller's own rows and to the types these
+ * endpoints serve, so a breach id from another organisation is a 404 and not a
+ * 403 — there is nothing to tell them about.
+ *
+ * BOTH KINDS, because the page shows both: an over-capacity row is resolved by
+ * the same button on the same table as an entry breach. Pinned to one type,
+ * this answered 404 for every capacity row the moment they became visible —
+ * a button that looks identical to the one beside it and cannot work.
  *
  * Acknowledging comes first when it has not happened: "resolved but nobody
  * ever looked at it" is not a state the log should be able to show, and the
@@ -2568,7 +2573,7 @@ const resolveZoneBreach = asyncHandler(async (req, res) => {
     where: {
       id: req.params.id,
       userId: req.user.id,
-      eventType: ZONE_BREACH_EVENT_TYPE,
+      eventType: { [Op.in]: BREACH_EVENT_TYPES },
     },
   });
   if (!row) throw new AppError('Breach not found.', 404);
@@ -2679,6 +2684,22 @@ function csvCell(v) {
 
 const csvLine = (cells) => `${cells.map(csvCell).join(',')}\r\n`;
 
+/**
+ * What each kind of export is called, in the file and in its name.
+ *
+ * The kind is in the TITLE LINE and in the FILENAME, not only in the rows. A
+ * saved CSV of over-capacity events is indistinguishable from one of entry
+ * breaches once it is in somebody's downloads folder -- same columns, same
+ * severities, same shape -- and the two take different actions, so a file that
+ * does not say which it is can be acted on wrongly months later.
+ */
+const BREACH_CSV_KIND = {
+  entry: { title: 'Drishyam - restricted-zone breaches', rows: 'Entry breaches', file: 'zone-breaches' },
+  capacity: { title: 'Drishyam - zones over capacity', rows: 'Over capacity', file: 'zone-over-capacity' },
+};
+
+const csvKind = (filters) => BREACH_CSV_KIND[filters.kind] || BREACH_CSV_KIND.entry;
+
 /** What this file covers, so a saved export can still be read months later. */
 function breachCsvHeader(filters, cameraNames, zoneName) {
   const from = filters.since === null ? 'earliest recorded' : istStamp(filters.since);
@@ -2686,8 +2707,10 @@ function breachCsvHeader(filters, cameraNames, zoneName) {
   const cameras = filters.monitorIds.length
     ? filters.monitorIds.map((id) => cameraNames[id] || id).join(', ')
     : 'All cameras';
+  const kind = csvKind(filters);
   return [
-    ['Drishyam - restricted-zone breaches'],
+    [kind.title],
+    ['Rows', kind.rows],
     ['Date range (IST)', `${from} to ${to}`],
     ['Shift', SHIFT_LABELS[filters.shift] || 'All shifts'],
     ['Zone', zoneName || filters.zoneId || 'All zones'],
@@ -2702,7 +2725,7 @@ function breachCsvHeader(filters, cameraNames, zoneName) {
 
 function csvFilename(filters) {
   const day = (ms) => (ms === null ? 'start' : istStamp(ms).slice(0, 10));
-  return `zone-breaches_${day(filters.since)}_${filters.until === null ? 'now' : day(filters.until)}.csv`;
+  return `${csvKind(filters).file}_${day(filters.since)}_${filters.until === null ? 'now' : day(filters.until)}.csv`;
 }
 
 /**

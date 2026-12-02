@@ -19,7 +19,7 @@ import {
 import { Field, InfoTip, Segmented } from '../components/bits';
 import {
   ACCESS_MODES, DEFAULT_ROLES, SCHEDULE_MODES,
-  SELECTABLE_ACCESS_MODES, accessModeUnavailable,
+  SELECTABLE_ACCESS_MODES, accessModeUnavailable, entryAlertNote,
 } from './access-data';
 import { zoneCoverage } from '@/core/services/zoneDetector';
 
@@ -70,6 +70,11 @@ export default function StepAccess({
   // a public zone, or a lockout already covered by body detection.
   const coverage = camera ? zoneCoverage(camera, access.mode) : null;
 
+  // Which of the modes on offer actually alarms. Derived in access-data.js
+  // from the same list the radio renders, so the sentence cannot outlive the
+  // mode set it describes -- null when it would no longer be true.
+  const entryAlert = entryAlertNote();
+
   return (
     <div className="flex flex-col gap-3">
       <Group icon={ShieldCheck} title="Who may enter">
@@ -83,6 +88,16 @@ export default function StepAccess({
           options={unavailableReason ? ACCESS_MODES : SELECTABLE_ACCESS_MODES}
           value={access.mode}
         />
+
+        {/* The other half of what this list means. The reason the THIRD mode
+            is missing has always been shown (below); that of the two left,
+            only one alarms, was not -- so Counting only read as a neutral
+            default rather than as "this zone will never raise an entry
+            alert". Quiet grey: it is a fact about the choices, not a warning
+            about this zone, which is what the lines under it are for. */}
+        {entryAlert ? (
+          <p className="mt-1.5 text-small leading-relaxed text-fg-subtle">{entryAlert}</p>
+        ) : null}
 
         {unavailableReason ? (
           <p className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-warning-line bg-warning-soft px-2.5 py-2 text-small leading-relaxed text-warning-ink">

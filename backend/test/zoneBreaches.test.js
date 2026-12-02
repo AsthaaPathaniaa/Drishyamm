@@ -218,6 +218,190 @@ describe('GET /zone-breaches', () => {
   });
 });
 
+
+/* ------------------- The two kinds a zone reports ---------------------- */
+
+/**
+ * A zone writes TWO kinds of event and only one of them had a page.
+ *
+ * zoneIntrusion.service.js fireAlert() writes `occupancy.threshold` whenever a
+ * zone with a maxOccupancy goes over it, and `zone.intrusion` when somebody is
+ * in there who should not be. The query here was pinned to the second, so the
+ * capacity rows were stored, alerted on and counted in the PDF reports while
+ * no page in the product showed them -- and the limit that raises them is set
+ * in the zone rail, two clicks away, which made it read as a number that does
+ * nothing.
+ *
+ * `kind` picks one. Never both: the two take different actions, and a count
+ * over the pair would answer neither question.
+ */
+describe('kind: entry breaches or over capacity', () => {
+  /** One of each, on the same zone and camera, a minute apart. */
+  function bothKinds() {
+    const entry = breach({ ts: at('2026-11-10', '10:00') });
+    const capacity = breach({
+      ts: at('2026-11-10', '10:01'),
+      eventType: 'occupancy.threshold',
+      severity: 'warning',
+      payload: {
+        zoneId: 'zone-1', zoneName: 'Server room', count: 13, capacity: 12,
+        matchedName: '13 in Server room (limit 12)',
+      },
+    });
+    return { entry, capacity };
+  }
+
+  test('kind=capacity returns the rows that had no page, and only those', async () => {
+    const { capacity } = bothKinds();
+    const { res } = await call(ctrl.listZoneBreaches, { kind: 'capacity' });
+    expect(res.body.data).toHaveLength(1);
+    expect(res.body.data[0].id).toBe(capacity.id);
+    expect(res.body.data[0].eventType).toBe('occupancy.threshold');
+    expect(res.body.pagination.total).toBe(1);
+    // The limit and the count come through on the row, so the table can say
+    // 13 of 12 rather than just "13 people".
+    expect(res.body.data[0]).toMatchObject({ peopleCount: 13, zoneName: 'Server room' });
+    expect(res.body.data[0].payload.capacity).toBe(12);
+  });
+
+  test('kind=entry is unchanged, and no capacity row leaks into it', async () => {
+    const { entry } = bothKinds();
+    const { res } = await call(ctrl.listZoneBreaches, { kind: 'entry' });
+    expect(res.body.data.map((r) => r.id)).toEqual([entry.id]);
+  });
+
+  test('no kind at all means entry breaches: an old link opens on what it did', async () => {
+    const { entry } = bothKinds();
+    const { res } = await call(ctrl.listZoneBreaches);
+    expect(res.body.data.map((r) => r.id)).toEqual([entry.id]);
+    expect(res.body.filters.kind).toBe('entry');
+  });
+
+  test('an invented kind falls back to entry rather than widening anything', async () => {
+    bothKinds();
+    breach({ eventType: 'person.unknown' });
+    for (const kind of ['person.unknown', 'all', '', 'ALL EVENTS', '../entry']) {
+      const { res } = await call(ctrl.listZoneBreaches, { kind });
+      expect(res.body.filters.kind).toBe('entry');
+      expect(res.body.data.map((r) => r.eventType)).toEqual(['zone.intrusion']);
+    }
+  });
+
+  test('the two never arrive in one list, however they are asked for', async () => {
+    bothKinds();
+    // Both spellings at once, and a raw event type beside them: one type comes
+    // back, because `kind` is a closed vocabulary and nothing else is read.
+    const { res } = await call(ctrl.listZoneBreaches, {
+      kind: 'capacity', eventType: 'zone.intrusion', type: 'zone.intrusion',
+    });
+    expect(new Set(res.body.data.map((r) => r.eventType))).toEqual(new Set(['occupancy.threshold']));
+  });
+
+  test('only a ZONE over capacity, never a camera or a space over theirs', async () => {
+    // occupancy.threshold has three writers and two of them are not zones:
+    // internal.routes.js raises it for a CAMERA over its own threshold, and
+    // occupancyEvaluator.service.js for a SPACE over its capacity. Both would
+    // land here with an empty Zone cell, out of reach of the zone filter, and
+    // counted in a total an operator reads as "zones over capacity".
+    const zoneRow = breach({
+      eventType: 'occupancy.threshold',
+      payload: { zoneId: 'zone-1', zoneName: 'Server room', count: 13, capacity: 12 },
+    });
+    breach({
+      eventType: 'occupancy.threshold',
+      payload: { count: 30, capacity: 25, source: 'head-count', cameraName: 'Server room door' },
+    });
+    breach({
+      eventType: 'occupancy.threshold',
+      payload: { spaceId: 'space-4', spaceName: 'Cafeteria', count: 40, capacity: 35, source: 'occupancy-evaluator' },
+    });
+    // A row whose zone id is explicitly null is not a zone row either.
+    breach({ eventType: 'occupancy.threshold', payload: { zoneId: null, count: 9, capacity: 8 } });
+
+    const { res } = await call(ctrl.listZoneBreaches, { kind: 'capacity' });
+    expect(res.body.data.map((r) => r.id)).toEqual([zoneRow.id]);
+    expect(res.body.pagination.total).toBe(1);
+
+    // The trends panel and the CSV read the same clause, so they agree.
+    const trends = await call(ctrl.zoneBreachTrends, { kind: 'capacity' });
+    expect(trends.res.body.data.total).toBe(1);
+    const { text } = await exportCsv({ format: 'csv', kind: 'capacity' });
+    expect(csvRows(text)).toHaveLength(1);
+  });
+
+  test('every other filter still applies inside the chosen kind', async () => {
+    breach({ eventType: 'occupancy.threshold', monitorId: 'cam-a', ts: at('2026-11-10', '23:30') });
+    breach({ eventType: 'occupancy.threshold', monitorId: 'cam-b', ts: at('2026-11-10', '23:40') });
+    breach({ eventType: 'occupancy.threshold', monitorId: 'cam-a', ts: at('2026-11-10', '10:00') });
+
+    const night = await call(ctrl.listZoneBreaches, { kind: 'capacity', shift: 'night', monitorIds: 'cam-a' });
+    expect(night.res.body.pagination.total).toBe(1);
+    expect(night.res.body.data[0].monitorId).toBe('cam-a');
+  });
+
+  test('another organisation is still invisible in either kind', async () => {
+    breach({ userId: OTHER, monitorId: 'cam-z', eventType: 'occupancy.threshold' });
+    const { res } = await call(ctrl.listZoneBreaches, { kind: 'capacity' });
+    expect(res.body.data).toEqual([]);
+  });
+
+  test('the trends panel counts the kind on screen, not the pair', async () => {
+    bothKinds();
+    breach({ ts: at('2026-11-10', '10:02'), eventType: 'occupancy.threshold' });
+
+    const capacity = await call(ctrl.zoneBreachTrends, { kind: 'capacity' });
+    expect(capacity.res.body.data.total).toBe(2);
+    const entry = await call(ctrl.zoneBreachTrends, { kind: 'entry' });
+    expect(entry.res.body.data.total).toBe(1);
+  });
+});
+
+/* ------------------------- Resolving either one ------------------------ */
+
+describe('POST /zone-breaches/:id/resolve', () => {
+  const resolve = (id, user = { id: ME }) => new Promise((resolve_, reject) => {
+    const res = {
+      statusCode: 200,
+      json(b) { this.body = b; resolve_({ res: this, err: null }); return this; },
+    };
+    Promise.resolve(ctrl.resolveZoneBreach({ params: { id }, user, query: {} }, res,
+      (err) => resolve_({ res, err }))).catch(reject);
+  });
+
+  test('an over-capacity row resolves, like the entry breach beside it', async () => {
+    // The page shows both through one table with one Resolve button. Pinned to
+    // one event type, this answered 404 for every capacity row the moment they
+    // became visible -- a button identical to the one next to it that could
+    // not work.
+    const row = breach({ eventType: 'occupancy.threshold' });
+    const { res, err } = await resolve(row.id);
+    expect(err).toBeFalsy();
+    expect(res.body.data.status).toBe('resolved');
+    // Acknowledged on the way through: "resolved but nobody looked at it" is
+    // not a state this log can show.
+    expect(res.body.data.acknowledgedBy).toBe(ME);
+  });
+
+  test('an entry breach still resolves', async () => {
+    const row = breach();
+    const { res, err } = await resolve(row.id);
+    expect(err).toBeFalsy();
+    expect(res.body.data.status).toBe('resolved');
+  });
+
+  test('a row of any other type is still a 404, not something to close out', async () => {
+    const row = breach({ eventType: 'person.unknown' });
+    const { err } = await resolve(row.id);
+    expect(err).toMatchObject({ statusCode: 404 });
+  });
+
+  test('a row belonging to another organisation is a 404 and not a 403', async () => {
+    const row = breach({ userId: OTHER, monitorId: 'cam-z', eventType: 'occupancy.threshold' });
+    const { err } = await resolve(row.id);
+    expect(err).toMatchObject({ statusCode: 404 });
+  });
+});
+
 /* ───────────────────────────── Paging ────────────────────────────────── */
 
 describe('paging past the 200-row ceiling of /events', () => {
@@ -591,6 +775,27 @@ describe('GET /zone-breaches/export', () => {
     const { text } = await exportCsv({ format: 'csv', shift: 'night', monitorIds: 'cam-a' });
     expect(csvRows(text)).toHaveLength(1);
     expect(csvRows(text)[0][0]).toBe('2026-11-10 02:00:00');
+  });
+
+  test('an over-capacity export says which list it is, in the file and its name', async () => {
+    // The two kinds export the same columns, so a saved CSV that does not name
+    // its kind is indistinguishable from the other one in a downloads folder
+    // -- and they take different actions.
+    breach({ eventType: 'occupancy.threshold' });
+    breach();
+
+    const { text, headers } = await exportCsv({ format: 'csv', kind: 'capacity' });
+    expect(text).toContain('"Drishyam - zones over capacity"');
+    expect(text).toContain('"Rows","Over capacity"');
+    expect(headers['Content-Disposition']).toMatch(/^attachment; filename="zone-over-capacity_/);
+    // One kind per file: the entry breach beside it is not in this one.
+    expect(csvRows(text)).toHaveLength(1);
+
+    const entry = await exportCsv({ format: 'csv' });
+    expect(entry.text).toContain('"Drishyam - restricted-zone breaches"');
+    expect(entry.text).toContain('"Rows","Entry breaches"');
+    expect(entry.headers['Content-Disposition']).toMatch(/^attachment; filename="zone-breaches_/);
+    expect(csvRows(entry.text)).toHaveLength(1);
   });
 
   test('a format other than csv is refused before anything is written', async () => {

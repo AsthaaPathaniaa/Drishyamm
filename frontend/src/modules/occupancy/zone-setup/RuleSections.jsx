@@ -55,8 +55,21 @@ export default function RuleSections({
   // holds the AI camera registry, and a second reader of it could disagree
   // with the first about whether a detector is running.
   camera = null, onEnableBodyDetection, enablingBody = false, bodyNote = '',
+  // A section a LINK asked for, from `?rules=` -- the rail's "Counting only ...
+  // Change" lands here. Added to whatever this browser had open rather than
+  // replacing it: the link's job is to make one section reachable, not to
+  // rearrange the drawer somebody has been tuning twenty zones in.
+  //
+  // Seeded, not applied by an effect, so it is open on the first paint. It is
+  // also NOT written back to storage: a section opened by following a link once
+  // should not still be open on every zone next week.
+  openSection = null,
 }) {
-  const [open, setOpen] = useState(readOpen);
+  const [open, setOpen] = useState(() => {
+    const stored = readOpen();
+    if (openSection) stored.add(openSection);
+    return stored;
+  });
   const toggle = (id) => setOpen((prev) => {
     const next = new Set(prev);
     if (next.has(id)) next.delete(id); else next.add(id);

@@ -95,7 +95,7 @@ import { aiSetupPath } from '@/core/services/aiCamera';
 import { useAuthStore } from '@/core/store/authStore';
 import { nfmt } from '../occupancy-data';
 import { colorsOnCamera, zonesOnCamera } from '../zone-model';
-import { zoneRows } from './zone-rows';
+import { accessStepPath, zoneRows } from './zone-rows';
 
 const MODES = [
   { id: 'camera', label: 'By camera', Icon: Video },
@@ -118,6 +118,9 @@ export default function ZoneRail({
   // nothing": a rail rendered before the registry loads must not claim a zone
   // is broken, so every row's `blocked` stays null until this arrives.
   camByMonitor = null,
+  // The zone id the page was opened on with `?for=guard`. Straight through to
+  // zone-rows, which says what it is for.
+  guardIntent = null,
 }) {
   const [query, setQuery] = useState('');
   const q = query.trim().toLowerCase();
@@ -215,6 +218,7 @@ export default function ZoneRail({
             <ZoneList
               activeZoneId={activeZoneId}
               camByMonitor={camByMonitor}
+              guardIntent={guardIntent}
               onDeleteZone={onDeleteZone}
               onMode={onMode}
               onPick={onPick}
@@ -544,7 +548,7 @@ function CreateAction({ icon: Icon, onClick, children }) {
 
 function ZoneList({
   regionZones, zones, saved, activeZoneId, pendingId, onPick, onDeleteZone, onMode, query,
-  camByMonitor,
+  camByMonitor, guardIntent = null,
 }) {
   // The plan is read HERE rather than threaded down from the page, because
   // this list is the only thing in the rail that asks about it -- and `has`
@@ -559,7 +563,7 @@ function ZoneList({
   // dashboard's live-only one, and a saved zone on a camera nobody counts is
   // absent from it by design.
   const ordered = zoneRows({
-    saved, regionZones, draft: zones[activeZoneId], query, camByMonitor, plan,
+    saved, regionZones, draft: zones[activeZoneId], query, camByMonitor, plan, guardIntent,
   });
 
   if (!ordered.length) {
@@ -597,7 +601,15 @@ function ZoneList({
         // A block the OPERATOR can clear, as against one only a sales
         // conversation can: it decides both the icon and whether a fix link
         // is offered at all.
-        const fixable = Boolean(z.blocked && z.blocked.code !== 'plan');
+        //
+        // An ADVISORY is neither. The zone works -- "Counting only" is a line
+        // about what it does, not about what is wrong with it -- so it keeps
+        // the ordinary icon and the grey text, the same treatment a plan block
+        // gets and for the same reason: a fault marker would tell the operator
+        // their working zone is broken. It still carries a link, which is
+        // where a plan block and an advisory part company.
+        const advisory = Boolean(z.blocked?.advisory);
+        const fixable = Boolean(z.blocked && z.blocked.code !== 'plan' && !advisory);
         return (
           <li key={z.id}>
             {/* The border, background and hover live on the WRAPPER, not on
@@ -666,6 +678,11 @@ function ZoneList({
                   <span className={`font-semibold ${fixable ? 'text-warning-ink' : 'text-fg-muted'}`}>
                     {z.blocked.label}
                   </span>
+                  {/* The diagnosis names the THING to fix and the rail knows
+                      where that thing is edited -- a camera's detectors are in
+                      Camera Setup, a zone's access mode is in its own rules
+                      drawer. Either way the link opens the control itself, not
+                      the page it is somewhere on (c6e41d4). */}
                   {z.blocked.cameraId ? (
                     <Link
                       className="font-semibold text-brand hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
@@ -673,6 +690,14 @@ function ZoneList({
                       to={aiSetupPath(z.blocked.cameraId)}
                     >
                       Fix
+                    </Link>
+                  ) : z.blocked.zoneId ? (
+                    <Link
+                      className="font-semibold text-brand hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                      title="Open this zone's access rules, where the entry alert is switched on"
+                      to={accessStepPath(z.blocked.zoneId)}
+                    >
+                      Change
                     </Link>
                   ) : null}
                 </p>
