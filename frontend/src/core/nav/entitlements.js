@@ -54,7 +54,7 @@ export const DEMO_KEYS = ['weapon', 'fire', 'aggression', 'anpr', 'activity'];
  * New real features shipped dark: on ONLY when listed, like DEMO_KEYS, but
  * they don't open the demo pages. Mirror of featureCatalog.js (`optIn: true`).
  */
-export const OPT_IN_KEYS = ['investigate_search', 'evidence_export', 'investigate_cases', 'investigate_ask', 'investigate_audio', 'investigate_gender'];
+export const OPT_IN_KEYS = ['map', 'investigate_search', 'evidence_export', 'investigate_cases', 'investigate_ask', 'investigate_audio', 'investigate_gender'];
 
 /**
  * Who may save zones — restricted zones, head-count rooms and gates, AI Feed
