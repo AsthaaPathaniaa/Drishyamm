@@ -137,8 +137,96 @@ function blockedBy(cams, byMon, plan, needs) {
   return null;
 }
 
+/**
+ * Where "Counting only" sends the operator: this zone, with its access step
+ * open.
+ *
+ * `&rules=access` is what opens the drawer AT the mode selector. Without it
+ * the link lands on the zone with the rules drawer SHUT and the access section
+ * collapsed inside it -- a link that works, a page that loads, and the one
+ * control two clicks away behind furniture. That is the failure c6e41d4 wrote
+ * the no-dead-links rule for, and it applies to a link into this page exactly
+ * as it does to one into Camera Setup.
+ *
+ * Built here, beside the diagnosis, for the same reason `aiSetupPath` lives in
+ * aiCamera.js: the rail renders the href and a test has to be able to walk it
+ * without mounting any JSX.
+ */
+export function accessStepPath(zoneId) {
+  return `/occupancy/zone-setup?zone=${encodeURIComponent(zoneId)}&rules=access`;
+}
+
+/** Said on a zone that counts and nothing more. */
+export const COUNTING_ONLY_LABEL = 'Counting only — this zone will never raise an entry alert';
+
+/**
+ * A zone sitting in counting mode that was probably meant to guard -- or null.
+ *
+ * NOT A FAULT, and the row marks it as one deliberately (`advisory`): this
+ * zone works, the server stored it, and everything it was asked to do it does.
+ * The reason it is reported at all is that the thing it does NOT do is
+ * invisible: `defaultAccess()` returns `mode: 'public'`, the engine takes its
+ * `zone.alertOnEntry === false` early exit, and a rail with nothing to say
+ * about any of it stayed silent through three days of an operator waiting for
+ * breaches that could not arrive. Silence was the defect.
+ *
+ * WHICH IS WHY IT IS NARROW. "Counting zone" on its own is not a signal --
+ * most zones here are counting areas and are right to be -- so a line on every
+ * one of them would be noise that teaches operators to read past this rail,
+ * and the next real fault would go unread too. Two signals, both meaning "this
+ * zone does nothing at all, or was asked to do something else":
+ *
+ *   no capacity    a counting zone with no limit alerts on NOTHING: not on
+ *                  entry, because it counts, and not on capacity, because
+ *                  there is none to exceed. It is a shape that reports a
+ *                  number nobody is watching. Every zone drawn through this
+ *                  page gets a real limit from its profile (`defaultRoom`
+ *                  applies ROOM_PROFILES[0]), so this is not the ordinary
+ *                  case -- it is a zone saved under a lockout, whose capacity
+ *                  the save forced to 0, now sitting in counting mode.
+ *   guard intent   the operator reached this zone through the Restricted zone
+ *                  link (`?for=guard`) and it is not a guard zone. That link
+ *                  SEEDS a new zone into lockout (zone-kind.js), so the only
+ *                  way to arrive here is the case the seeding cannot cover: a
+ *                  zone already stored as a counting area, which must keep its
+ *                  own mode when opened. The click said one thing and the
+ *                  stored zone says another, and this is the one place that
+ *                  mismatch can be seen.
+ *
+ * A zone whose profile and capacity both say "count people here" gets nothing:
+ * it is doing what it was built to do.
+ *
+ * @param room         the stored record, or null/undefined for a live-only row
+ * @param guardIntent  the zone id the URL states a guard intent for, if any
+ */
+function countingOnly(room, guardIntent) {
+  // No stored record at all. This is the whole-view card buildRegionZones
+  // emits for a camera that is counting with nothing drawn on it -- not a
+  // zone, so not a zone with the wrong mode. The row already says "Not
+  // configured".
+  if (!room?.id) return null;
+  // Already saying something worse, and something actionable.
+  if (room.broken) return null;
+  const meantToGuard = guardIntent && guardIntent === room.id;
+  const noLimit = !(Number(room.maxCapacity) > 0);
+  if (!meantToGuard && !noLimit) return null;
+  return {
+    code: 'counting-only',
+    label: COUNTING_ONLY_LABEL,
+    // No camera. Nothing on any camera's panel changes what a zone ALARMS on
+    // -- that is this zone's own access mode -- and offering the AI Detection
+    // link here would be the dead link c6e41d4 removed, rebuilt for a new
+    // reason. The zone is what gets fixed, so the zone is what is named.
+    cameraId: null,
+    zoneId: room.id,
+    // The row keeps its ordinary icon and its grey line: a wrench here would
+    // tell an operator their working zone is broken.
+    advisory: true,
+  };
+}
+
 /** One row, from whichever of the two sources know this id. */
-function row(id, live, room, at, byMon, plan) {
+function row(id, live, room, at, byMon, plan, guardIntent) {
   // A zone synced from the server carries no profile -- that field has no
   // column there -- so the subtitle degrades to the next most useful fact
   // rather than printing "Not configured" beside a green tick.
@@ -148,22 +236,33 @@ function row(id, live, room, at, byMon, plan) {
   // camera left on it. It is listed so it can be seen and deleted, and it
   // says what is wrong instead of a profile that no longer means anything.
   const broken = room?.broken || null;
-  // A zone that ALARMS on entry, rather than one that merely counts. The
-  // access mode has been computed here all along and only ever reached the
-  // subtitle, as a fallback behind the profile -- so the zones that matter
-  // most were the ones least likely to say what they were.
+  // A zone that ALARMS on entry, rather than one that merely counts.
   //
   // Asked through the shared helper, not inline: the save path asks the same
   // question (toApi's `alertOnEntry`), and a rail that answered it its own
   // way could diagnose a zone as a counting area while saving it as one that
-  // alarms -- the exact mismatch this rail exists to make visible.
+  // alarms -- the exact mismatch this rail exists to make visible. The
+  // subtitle below shows the mode and does NOT re-derive this question for
+  // itself, for the same reason.
   const restricted = alarmsOnEntry(room);
   const cameras = live?.cameraIds || room?.cameras || [];
   return {
     id,
     label: live?.label || room?.name || 'Unnamed zone',
     restricted,
-    blocked: blockedBy(cameras, byMon, plan, restricted ? 'restricted' : 'counting'),
+    // THE ORDER IS THE DESIGN, one level up from blockedBy's own ordering.
+    // A real fault always wins: `countingOnly` is advice about a zone that
+    // WORKS, and a zone whose camera has AI off has a worse problem than the
+    // kind of alert it would raise if it ran. `||` is the ranking, so a
+    // reason added to blockedBy later cannot be pushed under this one by
+    // accident.
+    //
+    // It sits outside blockedBy on purpose: that function diagnoses CAMERAS
+    // and says nothing without a registry to read ("silence, not accusation"),
+    // while this is a question about the zone's own stored record and is
+    // answerable before any camera list has loaded.
+    blocked: blockedBy(cameras, byMon, plan, restricted ? 'restricted' : 'counting')
+      || (restricted ? null : countingOnly(room, guardIntent)),
     // Monitor ids, as the rail's row click, camera count and delete payload
     // all expect. (`live.cameras` is camera NAMES -- not this.)
     cameras,
@@ -184,9 +283,28 @@ function row(id, live, room, at, byMon, plan) {
     // tick -- and it lands where the sort already puts anything unconfigured,
     // at the top, which is where something needing attention belongs.
     configured: Boolean(room) && !broken,
+    // THE ACCESS MODE FIRST, the profile behind it.
+    //
+    // The order was the other way round, and the profile always won: every
+    // zone this page creates gets one, because `defaultRoom()` applies
+    // ROOM_PROFILES[0] to all of them. So the mode -- computed on the line
+    // above, and the only field that says whether the zone ALARMS -- never
+    // reached the screen, and the rail printed "Workplace" over a room nobody
+    // may enter. An operator reading their zone list could not tell a
+    // counting area from a no-entry zone, which is the one distinction this
+    // list has to carry.
+    //
+    // The profile is kept as the fallback rather than dropped: it is the only
+    // thing a zone with no access record has to say for itself (every zone
+    // saved before access modes existed), and it was the subtitle those rows
+    // already showed.
+    //
+    // A zone synced from the server has NEITHER -- no profile column there,
+    // and no access record until it is edited here -- so it degrades to
+    // "Configured" rather than printing "Not configured" beside a green tick.
     subtitle: broken
       ? (BROKEN_LABEL[broken] || 'Needs attention')
-      : profile?.label || (room ? (mode?.label || 'Configured') : 'Not configured'),
+      : mode?.label || profile?.label || (room ? 'Configured' : 'Not configured'),
   };
 }
 
@@ -206,6 +324,16 @@ export function zoneRows({
   // rather than missing, so a page that has not loaded them yet says nothing
   // instead of telling every customer they have not bought the feature.
   camByMonitor = null, plan = {},
+  // The zone id the URL states a guard intent for (`?for=guard`), or null.
+  //
+  // READ LIVE, never stored. The intent is what one click meant, so it is
+  // true while the operator is standing on that link and false afterwards --
+  // which is exactly the life it should have. Persisting it onto the zone
+  // would turn a question asked once into a line the operator cannot clear
+  // except by making it true, and a zone that deliberately counts would carry
+  // "you meant this to guard" for ever. The durable half of this signal is
+  // the capacity one, which reads the stored record.
+  guardIntent = null,
 } = {}) {
   const live = new Map((regionZones || []).map((z) => [z.id, z]));
   const rows = [];
@@ -218,9 +346,11 @@ export function zoneRows({
 
   // Live cards first, in the order the dashboard sorted them, so nothing that
   // was already listed moves relative to a row with the same name.
-  for (const z of regionZones || []) add(row(z.id, z, saved?.[z.id], at, camByMonitor, plan));
+  for (const z of regionZones || []) add(row(z.id, z, saved?.[z.id], at, camByMonitor, plan, guardIntent));
   // Then every stored zone none of those covered: the rows this list lost.
-  for (const [id, room] of Object.entries(saved || {})) add(row(id, live.get(id), room, at, camByMonitor, plan));
+  for (const [id, room] of Object.entries(saved || {})) {
+    add(row(id, live.get(id), room, at, camByMonitor, plan, guardIntent));
+  }
   // And the zone being drafted, if no store has it yet -- a zone that vanished
   // from the rail the moment it was created would read as a failed click. Once
   // saved it is already above, under its stored name, so this cannot double it.

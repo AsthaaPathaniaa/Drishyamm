@@ -12,7 +12,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { zoneRows } from './zone-rows.js';
+import { COUNTING_ONLY_LABEL, accessStepPath, zoneRows } from './zone-rows.js';
 import { buildRegionZones } from '../occupancy-data.js';
 import { BROKEN_LABEL, BROKEN_NO_CAMERA, normalizeZones } from '../zone-model.js';
 
@@ -54,10 +54,14 @@ test('a saved zone whose cameras have no head-count stream is still in the list'
   const server = rowsAt(DAY).find((z) => z.id === 'server');
   assert.equal(server.label, 'Server room');
   assert.equal(server.configured, true);
-  // Its own fields, not a live card's: the capacity it was saved with, the
-  // profile it was given, and the cameras it is drawn on.
+  // Its own fields, not a live card's: the capacity it was saved with, what
+  // it DOES, and the cameras it is drawn on.
   assert.equal(server.capacity, 4);
-  assert.equal(server.subtitle, 'Restricted / Secure Zone');
+  // Its ACCESS MODE, not its profile. This assertion read
+  // 'Restricted / Secure Zone' -- the profile -- and that was the defect
+  // written down: this zone is a lockout, and the row said so nowhere. See
+  // the subtitle tests below.
+  assert.equal(server.subtitle, 'Strict lockout (max = 0)');
   assert.deepEqual(server.cameras, ['m9']);
 });
 
@@ -382,6 +386,214 @@ test('`restricted` is the access mode, not the profile -- and public is not rest
   assert.equal(zoneRows({
     saved: open, regionZones: [], at: DAY, camByMonitor: REGISTRY, plan: { headcount: false },
   })[0].blocked.code, 'plan');
+});
+
+/**
+ * The subtitle, which is the only line on the row that can say what the zone
+ * DOES.
+ *
+ * The profile used to win it outright, and every zone has one: `defaultRoom()`
+ * applies ROOM_PROFILES[0] to all of them, so the rail printed "Workplace"
+ * over a room nobody may enter and the access mode never reached the screen at
+ * all. An operator could not tell a counting area from a no-entry zone by
+ * looking at the list -- which is the one distinction it has to carry, and the
+ * one a zone list is read for.
+ */
+test('a counting zone subtitles as its MODE, not as its profile', () => {
+  const counting = {
+    hall: {
+      id: 'hall', name: 'Main hall', cameras: ['m1'],
+      // The shape every zone this page creates has: a profile from
+      // `defaultRoom()` and an access record from `defaultAccess()`.
+      profile: 'workplace', access: { mode: 'public' },
+    },
+  };
+  const row = zoneRows({ saved: counting, regionZones: [], at: DAY })[0];
+  assert.equal(row.subtitle, 'Counting only — no entry alarm');
+  // The regression, stated as itself: 'Workplace' is what the row printed for
+  // every zone, whatever it was for.
+  assert.notEqual(row.subtitle, 'Workplace');
+});
+
+test('a lockout zone subtitles as lockout, however it is profiled', () => {
+  // Profiled 'workplace' -- the default -- while armed as a lockout, which is
+  // exactly the zone the old order hid: the profile is the least informative
+  // field on it and it was the only one shown.
+  const locked = {
+    vault: {
+      id: 'vault', name: 'Vault', cameras: ['m1'],
+      profile: 'workplace', access: { mode: 'lockout' },
+    },
+  };
+  const row = zoneRows({ saved: locked, regionZones: [], at: DAY })[0];
+  assert.equal(row.subtitle, 'Strict lockout (max = 0)');
+  assert.notEqual(row.subtitle, 'Workplace');
+  // And the row's own answer to the same question agrees with what it prints.
+  // The subtitle reads the mode the line above `restricted` computed; it does
+  // not ask a second time, so these two cannot disagree.
+  assert.equal(row.restricted, true);
+});
+
+test('a zone with NO access record still falls back to its profile', () => {
+  // Every zone saved before access modes existed. The profile is the only
+  // thing it has to say for itself, and it is the subtitle those rows already
+  // showed -- so keeping it behind the mode is what makes this change
+  // additive rather than a line going blank.
+  const old = { lobby: { id: 'lobby', name: 'Lobby', cameras: ['m1'], profile: 'transit' } };
+  assert.equal(
+    zoneRows({ saved: old, regionZones: [], at: DAY })[0].subtitle,
+    'Transit / Lobby',
+  );
+  // An unrecognised mode is no mode: a value this build does not know must
+  // fall through to the profile rather than print nothing.
+  const odd = {
+    lobby: { id: 'lobby', name: 'Lobby', cameras: ['m1'], profile: 'transit', access: { mode: 'nonsense' } },
+  };
+  assert.equal(
+    zoneRows({ saved: odd, regionZones: [], at: DAY })[0].subtitle,
+    'Transit / Lobby',
+  );
+});
+
+test('a zone with neither mode nor profile still says it is configured', () => {
+  // Synced from the server: no profile column there, and no access record
+  // until it is edited here. "Not configured" beside a green tick would be
+  // the row contradicting itself, so it degrades one step instead.
+  const synced = { z1: { id: 'z1', name: 'Imported zone', cameras: ['m1'] } };
+  const row = zoneRows({ saved: synced, regionZones: [], at: DAY })[0];
+  assert.equal(row.subtitle, 'Configured');
+  assert.equal(row.configured, true);
+  // And a live card with nothing stored behind it is the other way round.
+  const live = zoneRows({
+    saved: {}, regionZones: [{ id: 'm1', label: 'Lobby cam', cameraIds: ['m1'], count: 3, capacity: 0 }], at: DAY,
+  })[0];
+  assert.equal(live.subtitle, 'Not configured');
+  assert.equal(live.configured, false);
+});
+
+test('a broken zone still outranks both: it says what is wrong', () => {
+  // The order above the mode is unchanged. A stored record that cannot work
+  // must not print a mode that implies it does.
+  const broken = {
+    gone: {
+      id: 'gone', name: 'Old store', cameras: [],
+      profile: 'workplace', access: { mode: 'lockout' }, broken: BROKEN_NO_CAMERA,
+    },
+  };
+  const row = zoneRows({ saved: broken, regionZones: [], at: DAY })[0];
+  assert.equal(row.subtitle, BROKEN_LABEL[BROKEN_NO_CAMERA]);
+  assert.notEqual(row.subtitle, 'Strict lockout (max = 0)');
+});
+
+/**
+ * "Counting only": the one thing this panel reports that is NOT a fault.
+ *
+ * A counting zone works. The reason it is reported at all is that what it does
+ * not do is invisible -- it raises no entry alert, and nothing said so -- and
+ * the reason it is reported NARROWLY is that most zones here are counting
+ * areas and are right to be. A line on all of them is noise, and noise on this
+ * rail is how the next real fault goes unread.
+ */
+const counting = (over = {}) => ({
+  lobby: {
+    id: 'lobby', name: 'Lobby', cameras: ['m1'], boundaries: { m1: BOX },
+    profile: 'workplace', access: { mode: 'public' }, ...over,
+  },
+});
+
+const advise = (saved, over = {}) => zoneRows({
+  saved, regionZones: [], at: DAY, camByMonitor: REGISTRY, plan: FULL, ...over,
+})[0];
+
+test('a counting zone with no capacity alerts on nothing, and is told so', () => {
+  // Not on entry, because it counts. Not on capacity, because there is none
+  // to exceed. It is a shape reporting a number nobody is watching -- and the
+  // state a zone lands in when it was saved under a lockout, whose capacity
+  // the save forced to 0, and then put back into counting mode.
+  const row = advise(counting());
+  assert.equal(row.blocked.code, 'counting-only');
+  assert.equal(row.blocked.label, COUNTING_ONLY_LABEL);
+  // The ZONE is named, never a camera: nothing on a camera's panel decides
+  // what a zone alarms on, so a camera link here would be a dead one.
+  assert.equal(row.blocked.cameraId, null);
+  assert.equal(row.blocked.zoneId, 'lobby');
+  assert.equal(accessStepPath(row.blocked.zoneId), '/occupancy/zone-setup?zone=lobby&rules=access');
+  // Advisory, so the rail keeps the ordinary icon rather than the wrench.
+  assert.equal(row.blocked.advisory, true);
+  // An explicit 0 is the same answer as none at all.
+  assert.equal(advise(counting({ maxCapacity: 0 })).blocked.code, 'counting-only');
+});
+
+test('a zone whose profile and capacity say "count people here" stays SILENT', () => {
+  // THE CASE THAT MUST NOT FIRE.
+  assert.equal(advise(counting({ maxCapacity: 60 })).blocked, null);
+  assert.equal(advise(counting({ maxCapacity: 1 })).blocked, null);
+  // A string from storage counts as a limit, as it does everywhere else on
+  // the row (`Number(room?.maxCapacity)`).
+  assert.equal(advise(counting({ maxCapacity: '45' })).blocked, null);
+});
+
+test('a zone that already alarms is never told it only counts', () => {
+  // Capacity 0 is NORMAL on a lockout -- the save forces it, because nobody
+  // is permitted -- so the capacity signal must never reach an armed zone.
+  assert.equal(advise(counting({ access: { mode: 'lockout' }, maxCapacity: 0 })).blocked, null);
+  // The site's own server room: a lockout on capacity 0, with its camera
+  // working, so there is nothing at all to say about it. (Through REGISTRY it
+  // reports `ai-off`, which is a real fault and a different test.)
+  assert.equal(
+    rowFor('server', { camByMonitor: { ...REGISTRY, m9: ok('cam-9') }, plan: FULL }).blocked,
+    null,
+  );
+});
+
+test('the guard intent names ONE zone, and only while the URL says so', () => {
+  // A zone plainly meant to count, reached through the Restricted zone link.
+  // The click said "guard" and the stored zone says "counting"; this is the
+  // only place that mismatch is visible, because the seeding cannot fix it --
+  // a stored zone must keep its own mode when opened.
+  const quiet = counting({ maxCapacity: 60 });
+  assert.equal(advise(quiet).blocked, null);
+  assert.equal(advise(quiet, { guardIntent: 'lobby' }).blocked.code, 'counting-only');
+  // Another zone's id says nothing about this one.
+  assert.equal(advise(quiet, { guardIntent: 'somewhere-else' }).blocked, null);
+  // And an intent on a zone that already alarms is already satisfied.
+  assert.equal(
+    advise(counting({ access: { mode: 'lockout' } }), { guardIntent: 'lobby' }).blocked,
+    null,
+  );
+});
+
+test('a camera view with nothing drawn on it is not a zone with the wrong mode', () => {
+  // buildRegionZones emits a whole-view card for a camera that is counting
+  // with no zone on it. Those are rows in this list and always have been, and
+  // they have NO stored record -- so they read as counting with no capacity,
+  // which is every bit of the signal and none of the meaning. The row already
+  // says "Not configured"; telling it to go and change its access mode would
+  // point at a zone that does not exist.
+  const live = zoneRows({
+    saved: {},
+    regionZones: [{ id: 'm1', label: 'Lobby cam', cameraIds: ['m1'], count: 3, capacity: 0 }],
+    at: DAY, camByMonitor: REGISTRY, plan: FULL,
+  })[0];
+  assert.equal(live.subtitle, 'Not configured');
+  assert.equal(live.blocked, null);
+});
+
+test('a broken zone is not told about its access mode', () => {
+  // It has no camera left, so it counts nothing and alarms on nothing. The
+  // row already says what is wrong and what to do -- delete it -- and a
+  // second line about entry alerts would be advice about a zone that cannot
+  // run at all.
+  const orphan = zoneRows({
+    // Through normalizeZones, which is what stamps `broken` on a record with
+    // no camera left -- the same way the page loads it.
+    saved: normalizeZones({
+      gone: { id: 'gone', name: 'Old store', cameras: [], boundaries: {}, access: { mode: 'public' } },
+    }),
+    regionZones: [], at: DAY, camByMonitor: REGISTRY, plan: FULL,
+  })[0];
+  assert.equal(orphan.broken, BROKEN_NO_CAMERA);
+  assert.equal(orphan.blocked, null);
 });
 
 test('a draft is never diagnosed: nothing is wrong with a zone still being drawn', () => {

@@ -38,7 +38,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { zoneRows } from './zone-rows.js';
+import { COUNTING_ONLY_LABEL, accessStepPath, zoneRows } from './zone-rows.js';
+import { ACCESS_MODE_BY_ID, SELECTABLE_ACCESS_MODES, alarmsOnEntry } from './access-data.js';
+import { GUARD, accessForKind } from './zone-kind.js';
 import {
   aiSetupPath, buildEnablePayload, visibleFeatures,
 } from '../../../core/services/aiCamera.js';
@@ -277,6 +279,142 @@ test('ai-off on an anonymous camera: the panel carries the second half of the fi
   assert.equal(panelFor(masterOnly).bodyForced, true);
 });
 
+/* ──────────────── counting-only, end to end ────────────────────────────── */
+
+/**
+ * The quietest failure this page has had, and the only one with no fault in it.
+ *
+ * A zone in counting mode is CORRECT: the server stored it, the camera counts,
+ * every check above passes. What it does not do is raise an entry alert --
+ * `defaultAccess()` returns `mode: 'public'`, and the engine takes its
+ * `zone.alertOnEntry === false` exit -- and nothing on the screen said so, so
+ * an operator waited three days for breaches that could not arrive.
+ *
+ * The link therefore goes somewhere new: not Camera Setup, which holds nothing
+ * that changes what a zone alarms on, but the zone's own access step. The same
+ * rule applies to it -- it has to land ON the control -- so the whole chain is
+ * walked here as the other two are.
+ */
+
+/** A counting zone with no limit: it alerts on nothing at all. */
+const NO_LIMIT = {
+  lobby: {
+    id: 'lobby', name: 'Lobby', cameras: ['m7'], boundaries: { m7: BOX },
+    profile: 'workplace', access: { mode: 'public' },
+  },
+};
+
+/** The same zone, plainly meant to count: a profile and a real limit. */
+const COUNTS = {
+  lobby: {
+    ...NO_LIMIT.lobby, maxCapacity: 60,
+  },
+};
+
+test('counting-only: the link lands on the access step, which holds the mode', () => {
+  // 1. The rail says what the zone does, and names the ZONE rather than a
+  //    camera: no camera's panel changes what a zone alarms on.
+  const row = railRow({ m7: camera() }, NO_LIMIT);
+  assert.equal(row.blocked.code, 'counting-only');
+  assert.equal(row.blocked.label, COUNTING_ONLY_LABEL);
+  assert.match(row.blocked.label, /never raise an entry alert/);
+  assert.equal(row.blocked.cameraId, null);
+  assert.equal(row.blocked.zoneId, 'lobby');
+
+  // 2. It is an ADVISORY, which is how the rail knows to keep the ordinary
+  //    icon and the grey line. The zone works; a wrench would say otherwise.
+  assert.equal(row.blocked.advisory, true);
+
+  // 3. The link opens that zone AND its access section. `?rules=access` is
+  //    the half that matters: without it the drawer lands shut and the
+  //    section collapsed inside it, which is a dead fix link wearing a
+  //    working one's clothes.
+  const href = accessStepPath(row.blocked.zoneId);
+  assert.equal(href, '/occupancy/zone-setup?zone=lobby&rules=access');
+  const params = new URLSearchParams(href.split('?')[1]);
+  assert.equal(params.get('zone'), 'lobby');
+  assert.equal(params.get('rules'), 'access');
+
+  // 4. The step that link opens really does hold the control. RuleSections'
+  //    'access' section renders StepAccess over SELECTABLE_ACCESS_MODES, so
+  //    the operator arrives at a chooser with a mode in it that ALARMS --
+  //    which is the thing they came to switch on.
+  const arming = SELECTABLE_ACCESS_MODES.filter((m) => alarmsOnEntry({ access: { mode: m.id } }));
+  assert.ok(arming.length, 'the access step must offer a mode that alarms');
+  assert.ok(arming.some((m) => m.id === 'lockout'));
+});
+
+test('counting-only: choosing an arming mode clears the row', () => {
+  // The fix, applied: the same record with the mode the access step sets.
+  const fixed = {
+    lobby: { ...NO_LIMIT.lobby, access: accessForKind(GUARD), maxCapacity: 0 },
+  };
+  const row = railRow({ m7: camera() }, fixed);
+  assert.equal(row.blocked, null);
+  // And it reads as a no-entry zone everywhere else on the row too.
+  assert.equal(row.restricted, true);
+  assert.equal(row.subtitle, ACCESS_MODE_BY_ID.lockout.label);
+});
+
+test('counting-only: a zone plainly meant to count stays SILENT', () => {
+  // THE CASE THAT MUST NOT FIRE. Most zones on this page are counting areas
+  // and are right to be. A line on every one of them is noise, and noise on
+  // this rail is how the next real fault goes unread -- which is the same
+  // failure as the silence, one step along.
+  assert.equal(railRow({ m7: camera() }, COUNTS).blocked, null);
+  // Nor does the advisory appear on a zone that already alarms.
+  assert.equal(railRow({ m7: camera() }, ZONE).blocked, null);
+});
+
+test('counting-only: a real fault outranks it', () => {
+  // Both are true of this zone: its camera's AI is off AND it would never
+  // alarm. Only one is worth saying, and it is the one with a switch behind
+  // it -- a zone whose camera is off has a worse problem than the kind of
+  // alert it would raise if it ran.
+  const row = railRow({ m7: aiOff() }, NO_LIMIT);
+  assert.equal(row.blocked.code, 'ai-off');
+  assert.equal(row.blocked.cameraId, 'cam-7');
+  assert.notEqual(row.blocked.advisory, true);
+
+  // A plan block outranks it too: there is nothing to switch on at all.
+  const unplanned = zoneRows({
+    saved: NO_LIMIT, regionZones: [], at: DAY, camByMonitor: { m7: camera() },
+    plan: { headcount: false, restricted_zone: true },
+  })[0];
+  assert.equal(unplanned.blocked.code, 'plan');
+});
+
+test('counting-only: the guard intent is the other signal, and it is live', () => {
+  // The case `?for=guard` cannot fix by seeding. The link SEEDS a new zone
+  // into lockout (zone-kind.js), but a zone already stored as a counting area
+  // must keep its own mode when opened -- so arriving at one through the
+  // Restricted zone link is a mismatch that can only be reported.
+  //
+  // COUNTS has a profile and a real limit, so the capacity signal is silent
+  // on it. The intent is the only thing that speaks.
+  const quiet = zoneRows({
+    saved: COUNTS, regionZones: [], at: DAY, camByMonitor: { m7: camera() }, plan: FULL,
+  })[0];
+  assert.equal(quiet.blocked, null);
+
+  const asked = zoneRows({
+    saved: COUNTS, regionZones: [], at: DAY, camByMonitor: { m7: camera() }, plan: FULL,
+    guardIntent: 'lobby',
+  })[0];
+  assert.equal(asked.blocked.code, 'counting-only');
+  assert.equal(asked.blocked.zoneId, 'lobby');
+
+  // It names ONE zone, not every row: the intent was stated about the zone
+  // `?zone=` points at, and saying it everywhere would be the noise the
+  // narrowing exists to avoid.
+  const other = zoneRows({
+    saved: { ...COUNTS, hall: { id: 'hall', name: 'Hall', cameras: ['m7'], maxCapacity: 30 } },
+    regionZones: [], at: DAY, camByMonitor: { m7: camera() }, plan: FULL, guardIntent: 'lobby',
+  });
+  assert.equal(other.find((z) => z.id === 'lobby').blocked.code, 'counting-only');
+  assert.equal(other.find((z) => z.id === 'hall').blocked, null);
+});
+
 /* ─────────────── The rule: no link without a control ──────────────────── */
 
 test('every fix link the rail offers opens a panel with something to change', () => {
@@ -290,8 +428,14 @@ test('every fix link the rail offers opens a panel with something to change', ()
     ['no-eyes', { m7: blind() }, ZONE],
     ['no-eyes, several zones on the camera', { m7: blind({ restrictedZones: { armed: 3 } }) }, ZONE],
     // A counting zone: only the master switch can block it, never a detector.
+    // Given a real capacity, because that is what a counting area has -- and
+    // because a counting zone with NO limit now carries an advisory of its own
+    // (zone-rows' countingOnly), which would muddle what this case is about.
     ['counting zone, ai off', { m7: aiOff() }, {
-      lobby: { id: 'lobby', name: 'Lobby', cameras: ['m7'], boundaries: { m7: BOX } },
+      lobby: {
+        id: 'lobby', name: 'Lobby', cameras: ['m7'], boundaries: { m7: BOX },
+        profile: 'workplace', maxCapacity: 60,
+      },
     }],
   ];
 
@@ -313,9 +457,23 @@ test('every fix link the rail offers opens a panel with something to change', ()
       panel.canStartAi || panel.bodyRow,
       `${what}: the panel offers nothing that would change this`,
     );
-    const cleared = panel.actions.some(
-      (payload) => railRow({ m7: afterSave(byMon.m7, payload) }, saved).blocked === null,
-    );
+    // CLEARED means the camera fault is gone, not that the row fell silent.
+    //
+    // This read `blocked === null`, which conflated the two -- and the rail now
+    // has a diagnosis that is not a camera fault at all: "Counting only" is
+    // advice about what a WORKING zone does, carries no cameraId, and sends the
+    // operator to the zone's own access step. A panel in Camera Setup is not
+    // supposed to clear it, so requiring silence here would fail this rule for
+    // a link that is not its subject.
+    //
+    // The guard is unweakened: it still asserts that every cameraId-carrying
+    // reason is answered by something on the panel that link opens. What it no
+    // longer does is demand the row say nothing else afterwards.
+    const stillFaulted = (payload) => {
+      const after = railRow({ m7: afterSave(byMon.m7, payload) }, saved).blocked;
+      return Boolean(after && !after.advisory);
+    };
+    const cleared = panel.actions.some((payload) => !stillFaulted(payload));
     assert.ok(cleared, `${what}: nothing the panel can save clears the row`);
   }
 });
