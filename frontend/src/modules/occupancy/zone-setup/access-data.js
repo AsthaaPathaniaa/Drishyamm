@@ -14,8 +14,26 @@
 export const ACCESS_MODES = [
   {
     id: 'public',
-    label: 'Public / Open',
-    blurb: 'All staff and visitors permitted. Counting and capacity rules still apply; nobody is flagged for being here.',
+    // NAMED FOR WHAT IT DOES, not for a door policy.
+    //
+    // "Public / Open" read as a rule about WHO MAY COME IN. What this mode
+    // actually decides is the zone's KIND: it switches head counting on for
+    // the zone's cameras (room-settings' saveRoom) and it does NOT arm the
+    // intrusion engine (`alertOnEntry: false`, read at zoneIntrusion.service).
+    //
+    // Those are different questions and the label answered the wrong one. An
+    // operator who drew a no-entry zone, left this default alone and waited
+    // for breaches was reading the label correctly: nothing in "Public /
+    // Open" says "this zone will never alarm". It is the DEFAULT mode
+    // (defaultAccess below), so that is the quiet path, not the rare one.
+    //
+    // The id stays `public`: it is an internal key and is never stored -- the
+    // mode is recomputed from `alertOnEntry` on the way back in
+    // (restricted-zones-api.js fromApi) -- so renaming it would churn a dozen
+    // call sites to say the same thing.
+    label: 'Counting only — no entry alarm',
+    blurb: 'Counts people and alerts when the zone goes over its capacity. Nobody is flagged '
+      + 'for being inside, so this raises no entry alert — choose Strict lockout if you need one.',
   },
   {
     id: 'restricted',
