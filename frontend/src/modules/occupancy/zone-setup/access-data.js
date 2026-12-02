@@ -80,6 +80,43 @@ export const SELECTABLE_ACCESS_MODES = ACCESS_MODES.filter((m) => !m.unavailable
 export const accessModeUnavailable = (id) => ACCESS_MODE_BY_ID[id]?.unavailable || null;
 
 /**
+ * The POSITIVE half of what the mode list is telling the operator.
+ *
+ * The editor already explains the mode that is MISSING: 'restricted' carries
+ * `unavailable` and shows its reason in place of a choice. Nobody was saying
+ * the other half -- that of the modes which remain, exactly one of them
+ * alarms. So an operator reading the list saw two options, no warning, and
+ * nothing to tell them that picking the first means this zone will never
+ * raise an entry alert. The explanation for the absent mode was louder than
+ * the fact about the present ones.
+ *
+ * HERE, NOT IN THE COMPONENT, because the sentence is a claim ABOUT this
+ * list, and a sentence that lives away from the data it describes is a
+ * sentence that gets left behind when the data changes. So it is derived from
+ * the list rather than written beside it: re-enable 'restricted' and this
+ * stops claiming lockout is the only one, instead of quietly lying about it.
+ *
+ * NULL rather than a reworded sentence when the premise no longer holds. A
+ * generated "X, Y and Z raise an entry alert" would be this function writing
+ * product copy from a template -- and the honest answer to "the mode set
+ * changed" is that somebody should write the new sentence, which the guard in
+ * access-data.test.js says out loud when it happens. Silence beats a lie, and
+ * a failing test beats both.
+ *
+ * `alarmsOnEntry` is the shared question (it is what the save path asks, and
+ * what the rail asks), not a second comparison that could answer differently.
+ * It is declared below this point, which is fine: this is called when the step
+ * renders, never while the module is still loading.
+ */
+export function entryAlertNote() {
+  const arming = SELECTABLE_ACCESS_MODES.filter((m) => alarmsOnEntry({ access: { mode: m.id } }));
+  if (arming.length === 1 && arming[0].id === 'lockout') {
+    return 'Strict lockout is the only mode that raises an entry alert today.';
+  }
+  return null;
+}
+
+/**
  * Does this zone ONLY alarm, with nothing to count?
  *
  * A strict lockout admits nobody, so there is no occupancy to report and no
