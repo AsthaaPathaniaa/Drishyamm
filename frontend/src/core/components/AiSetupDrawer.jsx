@@ -21,7 +21,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/core/ui/she
 // belongs; occupancy now imports it from core like everyone else.
 import { zoneEntry } from '@/core/services/zoneDetector';
 import { ZoneDetectorDialog } from './ZoneDetectorDialog';
-import { planHeadcountChange } from './ai-setup-headcount.js';
+import { countingAreasLink, countingScope, planHeadcountChange } from './ai-setup-headcount.js';
 
 /**
  * The "Set up AI" drawer: which features, where the camera is, start.
@@ -175,7 +175,16 @@ function SetupDrawer({ camera, onClose, onSaved }) {
   // Both derived with AI forced on, so the list shows what this camera WOULD
   // do rather than a page of "off" while it is being set up for the first time.
   const asIfOn = { ...camera, ai: { ...camera.ai, enabled: true } };
-  const drawn = Object.fromEntries(cameraFeatures(asIfOn).map((f) => [f.key, f.on]));
+  // `f.drawn`, NOT `f.on`. For a setup row the two differ now: a camera
+  // ticked for counting with no shape on it is `on` (it counts its whole
+  // view) and not `drawn`. This map answers "is there a shape here", which is
+  // what decides "Ready" and "Edit areas" -- reading `on` would make the row
+  // claim a counting area that does not exist, which is the reading
+  // cameraFeatures' own comment was written to prevent. Flag rows have no
+  // setup state at all, so they fall back to `on` and keep what they had.
+  const drawn = Object.fromEntries(
+    cameraFeatures(asIfOn).map((f) => [f.key, f.kind === 'setup' ? f.drawn === true : f.on]),
+  );
   // Rows whose feature has an effect on THIS camera. The zone-body child is
   // absent here until a zone is drawn.
   //
@@ -229,28 +238,61 @@ function SetupDrawer({ camera, onClose, onSaved }) {
                 </FeatureLine>
               );
             }
-            // A setup row is READY only when something has been drawn. Head
-            // count then gets a real on/off beside it: "a gate line exists" and
-            // "count across it" are two questions, and reading the flag as the
-            // answer to both is what made this row claim to be ready on a
-            // camera with nothing drawn at all.
+            // HEAD COUNT: a switch AND a link, in both states.
+            //
+            // The switch no longer waits for a shape. Counting the whole view
+            // is a real configuration -- the detector counts every track when
+            // no zone is set -- so a camera with nothing drawn is a camera
+            // that can start counting now, and the row says which of the two
+            // it is about to do. See countingScope for the whole argument.
+            //
+            // The link stays beside it rather than being replaced by a badge,
+            // because a camera that HAS areas is the one whose areas someone
+            // wants to change.
+            if (f.key === 'head_count') {
+              const scope = countingScope({ hasArea: drawn[f.key] });
+              return (
+                <FeatureLine feature={f} key={f.key} note={scope.note}>
+                  <span className="flex shrink-0 items-center gap-3">
+                    <Link
+                      className={`inline-flex items-center gap-1 text-small font-medium hover:underline ${
+                        drawn[f.key] ? 'text-success-ink' : 'text-brand-ink'
+                      }`}
+                      to={featureSetupPath(f, camera)}
+                    >
+                      {drawn[f.key] ? <Check className="h-3.5 w-3.5" /> : null}
+                      {countingAreasLink(drawn[f.key])}
+                    </Link>
+                    <Switch
+                      label={scope.label}
+                      onChange={(v) => updateDraft('headcountEnabled', v)}
+                      value={draft.headcountEnabled === true}
+                    />
+                  </span>
+                </FeatureLine>
+              );
+            }
+            // FOOTFALL and RESTRICTED ZONE are READY only when something has
+            // been drawn, and deliberately get no "whole view" switch.
+            //
+            // Neither has anything to be on about without a shape. A gate
+            // line is a line -- there is no whole-view crossing -- and a
+            // restricted zone IS its polygon: /restricted-zones stores no
+            // record for "the whole camera", and the intrusion engine tests
+            // points against `zone.points`. A switch here would save and arm
+            // nothing, which is the one kind of control this screen has spent
+            // the week removing.
+            //
+            // Both still carry a link in BOTH states, which is the half of
+            // the change that applies to them: SetupLink while nothing is
+            // drawn (gated for zones, which need a producer), and the Ready
+            // badge is itself the link to the page once one exists.
             return (
               <FeatureLine key={f.key} feature={f}>
                 {drawn[f.key] ? (
-                  <span className="flex shrink-0 items-center gap-3">
-                    <Link to={featureSetupPath(f, camera)} className="inline-flex items-center gap-1 text-small font-medium text-success-ink hover:underline">
-                      <Check className="h-3.5 w-3.5" /> Ready
-                    </Link>
-                    {/* Head count only. Footfall is configured through the
-                        footfall service and has no per-camera switch here. */}
-                    {f.key === 'head_count' ? (
-                      <Switch
-                        label="Count people inside this area"
-                        onChange={(v) => updateDraft('headcountEnabled', v)}
-                        value={draft.headcountEnabled === true}
-                      />
-                    ) : null}
-                  </span>
+                  <Link to={featureSetupPath(f, camera)} className="inline-flex items-center gap-1 text-small font-medium text-success-ink hover:underline">
+                    <Check className="h-3.5 w-3.5" /> Ready
+                  </Link>
                 ) : (
                   <SetupLink
                     camera={camera}

@@ -64,8 +64,18 @@ test('features: head count is READY only when a gate line is drawn', () => {
   // TOGGLE; a drawn zone is its setup state. They are different questions.
   const flagOnly = cameraFeatures(row({ headcount: { enabled: true, zones: [] } }));
   const bare = flagOnly.find((x) => x.key === 'head_count');
+  // THE GUARD THIS TEST EXISTS FOR, and it is now asserted on the field that
+  // means it. "Ready" and "Edit areas" in the AI drawer are driven by `drawn`,
+  // so a camera with `zones: []` must read false here however it is ticked.
+  assert.equal(bare.drawn, false, 'a flag with nothing drawn is not a drawn area');
+  // AI is off on this fixture, so the feature is not running either way.
   assert.equal(bare.on, false);
-  assert.equal(bare.needsSetup, false, 'a flag with nothing drawn is not a gate');
+  // `needsSetup` was asserted false here, which was the conflation rather
+  // than the guard: it means "this feature is set up and the camera's AI is
+  // off", and a camera TICKED for counting with its AI off is precisely that
+  // -- the stranded camera counting-status.js was written to explain. It
+  // counts nothing and the operator is owed the reason. Saying false hid it.
+  assert.equal(bare.needsSetup, true);
 });
 
 test('features: a drawn gate on a camera with AI off needs setup', () => {

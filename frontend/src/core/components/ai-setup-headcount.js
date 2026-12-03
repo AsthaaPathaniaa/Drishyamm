@@ -83,3 +83,67 @@ export function planHeadcountChange({ camera, payload, headcountEnabled } = {}) 
   }
   return { send: true, enabled: headcountEnabled, refuse: null };
 }
+
+/* ── What the switch is offering to count ────────────────────────────────── */
+
+/** Every person in the picture, because no shape narrows it. */
+export const WHOLE_VIEW_LABEL = 'Count the whole view';
+/** Only the people standing inside the shapes drawn in Zone Setup. */
+export const IN_AREAS_LABEL = 'Count people inside the areas drawn';
+
+/** Shown under the row, so the operator can read what the switch will do. */
+export const WHOLE_VIEW_NOTE = 'No counting area drawn, so the whole view is counted.';
+export const IN_AREAS_NOTE = 'Counts inside the areas drawn on this camera.';
+
+/**
+ * What the head-count switch says, and what the row says underneath it.
+ *
+ * THE SWITCH USED TO APPEAR ONLY AFTER A SHAPE HAD BEEN DRAWN. This drawer
+ * read "an area exists on this camera" as the precondition for "count on this
+ * camera", so a camera with nothing drawn got a link and no control at all --
+ * and drawing is OPTIONAL. The detector counts every track it finds when no
+ * zone is configured (ai/head-count zones.py `evaluate`: "With no zones
+ * configured every track counts (zone filtering is opt-in)"), and the Head
+ * Count page has said so in its own description all along ("A camera with no
+ * zone counts its whole view").
+ *
+ * So the commonest thing an operator wants from this panel -- count everyone
+ * this camera can see -- was the one thing the panel could not express. The
+ * way to get the control was to go to another page and draw a rectangle over
+ * the whole picture, which is a shape that means nothing, to be given back a
+ * switch that was never about shapes.
+ *
+ * The shape and the switch are two questions. `hasArea` decides the WORDING
+ * and nothing else: a switch that comes and goes with a shape is the defect
+ * above, so the caller renders it either way.
+ *
+ * Both notes are returned whatever the switch says, not only while it is on.
+ * The sentence answers "what would this do?", which is the question an
+ * operator has BEFORE they touch it; showing it only once counting had
+ * started would answer it exactly one click too late.
+ *
+ * @param hasArea is a counting area drawn on this camera?
+ * @returns {{ label: string, note: string }} label for the switch's
+ *          aria-label, note for the visible line under the row
+ */
+export function countingScope({ hasArea = false } = {}) {
+  return hasArea
+    ? { label: IN_AREAS_LABEL, note: IN_AREAS_NOTE }
+    : { label: WHOLE_VIEW_LABEL, note: WHOLE_VIEW_NOTE };
+}
+
+/**
+ * The link beside the switch, in BOTH states.
+ *
+ * The counting-areas page used to be reachable from this row only while
+ * nothing was drawn (the link was the row's whole right-hand side, replaced
+ * by a "Ready" badge the moment a shape existed). That is backwards: a
+ * camera with areas already on it is the one whose areas someone wants to
+ * change, and a camera counting its whole view is the one someone may want
+ * to narrow. Either way the answer is the same page.
+ *
+ * `drawn` only changes the verb, so the link cannot disappear.
+ */
+export function countingAreasLink(drawn) {
+  return drawn ? 'Edit areas' : 'Draw areas';
+}

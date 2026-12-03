@@ -329,7 +329,31 @@ export function cameraFeatures(row) {
         ...(isForced ? { forced: true, forcedReason: ZONE_BODY_REQUIRED_NOTE } : null),
       };
     }
-    return { ...f, on: aiOn && drawn[f.key], needsSetup: !aiOn && drawn[f.key], hidden: false };
+    // A setup row has TWO answers, and collapsing them is what made the AI
+    // drawer unable to offer counting on a camera with nothing drawn.
+    //
+    //   `drawn` is there a shape on this camera? It is the row's SETUP state,
+    //           and the drawer shows "Ready" and "Edit areas" from it.
+    //   `on`    is the feature doing anything? For head count that is also
+    //           true of a camera counting its WHOLE VIEW -- the detector
+    //           counts every track when no zone is configured (head-count
+    //           zones.py) -- so a camera ticked for counting with no shape is
+    //           counting, and the chip row has to say so. Reading `drawn`
+    //           alone left the operator with a switch they had just turned on
+    //           and a camera list that denied it.
+    //
+    // Only head count has the second reading. A footfall line and a
+    // restricted zone ARE their geometry: neither has a whole-view form, so
+    // for them the two answers stay the same answer.
+    const counting = f.key === 'head_count' && row?.headcount?.enabled === true;
+    const set = drawn[f.key] || counting;
+    return {
+      ...f,
+      drawn: drawn[f.key],
+      on: aiOn && set,
+      needsSetup: !aiOn && set,
+      hidden: false,
+    };
   });
 }
 
