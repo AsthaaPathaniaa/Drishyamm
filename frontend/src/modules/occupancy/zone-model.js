@@ -25,9 +25,13 @@
  * if the parts do not overlap on the floor, which is what drawing a boundary on
  * each camera is for: each view outlines its own slice of the room.
  *
- * Pure, with no imports, so it runs under `node --test` and can be shared by
- * the data layer, the persistence layer and the editor without a cycle.
+ * Pure, and its only imports are the equally pure zone-setup modules that own
+ * the access modes and the two zone kinds, so it still runs under `node --test`
+ * and can be shared by the data layer, the persistence layer and the editor
+ * without a cycle (neither of those imports anything from here).
  */
+import { alarmsOnEntry } from './zone-setup/access-data.js';
+import { COUNTING, GUARD } from './zone-setup/zone-kind.js';
 
 /** Fewer corners than this is not a shape. Mirrors headcount/zone-geometry. */
 export const MIN_CORNERS = 3;
@@ -179,12 +183,36 @@ export function colorsOnCamera(zones, monitorId) {
  * the number the camera sees is not the zone's number, and arming it would
  * alarm on the wrong count -- so the limit goes to 0 and the dashboard judges
  * the zone from the per-zone counts instead.
+ *
+ * EACH POLYGON CARRIES ITS KIND: what the zone is FOR, not just where it is.
+ * A pushed zone used to be `{ id, name, enabled, points }`, which says nothing
+ * about whether it counts people or guards a room -- so the Head Count page
+ * listed strict lockouts beside counting areas, correctly, given what it was
+ * handed, and every screen that needed the distinction had to look it up from
+ * another source by id.
+ *
+ * ASKED THROUGH `alarmsOnEntry`, never re-derived from the mode here. That
+ * helper exists because the rail once diagnosed a zone as counting while the
+ * save path wrote it as alarming (it is also what toApi's `alertOnEntry`
+ * asks), and a third reading of the same question is how that comes back.
+ *
+ * DISPLAY ONLY, on this side as on the server's. The field is a COPY of a fact
+ * whose authority is the server's `alertOnEntry` row, and a half-landed save
+ * can leave the copy stale. Nothing arms, disarms or alerts on it --
+ * zoneIntrusion.service.js goes on reading the row. See the note beside the
+ * field in backend/src/utils/zoneSanitise.js.
  */
 export function cameraPayload(zones, monitorId) {
   const on = zonesOnCamera(zones, monitorId);
   const polygons = on
     .filter((z) => hasShape(boundaryOn(z, monitorId)))
-    .map((z) => ({ id: z.id, name: z.name || 'Zone', enabled: true, points: boundaryOn(z, monitorId) }));
+    .map((z) => ({
+      id: z.id,
+      name: z.name || 'Zone',
+      enabled: true,
+      points: boundaryOn(z, monitorId),
+      kind: alarmsOnEntry(z) ? GUARD : COUNTING,
+    }));
   const solo = on.length === 1 && on[0].cameras.length === 1;
   return {
     threshold: solo ? Number(on[0].maxCapacity) || 0 : 0,

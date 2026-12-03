@@ -65,6 +65,10 @@ import { Button } from '@/core/ui/button';
 import { CameraEmptyState } from '@/core/components/CameraEmptyState';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/core/ui/tooltip';
 import { pointsToSvg } from './zone-geometry';
+// What a zone is FOR, as the zone pushed to the camera now carries it. Read
+// from the shared constant rather than compared to the string 'guard' here, so
+// this page and the editor that wrote the field cannot drift apart on the word.
+import { GUARD } from '@/modules/occupancy/zone-setup/zone-kind';
 import { ConfirmDialog } from '@/core/ui/confirm-dialog';
 import {
   needsAiConsent, isConsentRefusal, errorText,
@@ -1349,11 +1353,29 @@ function Tile({ s }) {
           <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
             {zones.map((z, i) => {
               const [lx, ly] = labelAt(z);
+              // A zone that ALARMS on entry, said beside its name -- the same
+              // words the zone rail uses for the same fact.
+              //
+              // This page listed strict lockouts beside counting areas with
+              // nothing to tell them apart, correctly, given what it was
+              // handed: the pushed zone said where it was and never what it
+              // was for. It now carries `kind`, so the marker is read off the
+              // zone rather than looked up by id from another source.
+              //
+              // A LABEL, AND ONLY A LABEL. `kind` is a display copy of the
+              // server's `alertOnEntry` and may be stale after a half-landed
+              // save, so it may mislabel this row and may never decide
+              // anything -- no count, no limit, no alert hangs off it here.
+              const guard = z.kind === GUARD;
               return (
                 <text key={z.id || i} x={`${lx * 100}%`} y={`${ly * 100}%`} dy="-6"
-                      className="fill-[#7FD8F0] text-micro font-semibold"
+                      className={`text-micro font-semibold ${guard ? 'fill-[#FF9B9B]' : 'fill-[#7FD8F0]'}`}
                       style={{ paintOrder: 'stroke', stroke: 'rgba(0,0,0,.85)', strokeWidth: 3 }}>
                   {z.name || 'Zone'}{zones.length === 1 && limit > 0 ? ` · capacity ${limit}` : ''}
+                  {/* A literal hue, like the outlines themselves: this sits
+                      over video, where a theme token has no say over what it
+                      lands on. */}
+                  {guard ? <tspan className="font-bold"> · No entry</tspan> : null}
                 </text>
               );
             })}
