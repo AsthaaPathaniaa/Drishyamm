@@ -82,7 +82,7 @@ import {
 } from './counting-status';
 
 const PAGE_DESCRIPTION =
-  'Live people count per camera. Choose which cameras count here; zones and their capacity are set in Zone Setup. A camera with no zone counts its whole view. Counts come from the head-count detector; a camera turns amber as it approaches its limit and red once it reaches it.';
+  'Live people count per camera. Choose which cameras count here; counting areas and their capacity are set in Zone Setup. A camera with no counting area counts its whole view. Counts come from the head-count detector; a camera turns amber as it approaches its limit and red once it reaches it.';
 
 /** A `notCountingReason` fragment, as a sentence of its own. */
 const reasonLine = (reason) => {
@@ -111,7 +111,7 @@ const FILTERS = [
   { id: 'all',      label: 'All' },
   { id: 'people',   label: 'With people' },
   { id: 'over',     label: 'Over limit' },
-  { id: 'area',     label: 'Zones set' },
+  { id: 'area',     label: 'Counting areas set' },
   { id: 'problem',  label: 'Needs attention' },
 ];
 
@@ -506,7 +506,7 @@ export default function HeadCount() {
           description={PAGE_DESCRIPTION}
           descriptionAs="tooltip"
           icon={Users}
-          tagline="Live people count per camera. Zones and capacity come from Zone Setup."
+          tagline="Live people count per camera. Counting areas and capacity come from Zone Setup."
           title="Head Count"
         />
 
@@ -910,7 +910,7 @@ function EmptyState({ onChoose, err, hasCameras }) {
           Choose cameras
         </Button>
       )}
-      description="Pick the cameras you want counted — each one appears here within about 15 seconds. Counting areas are optional: a camera with no zone counts its whole view."
+      description="Pick the cameras you want counted — each one appears here within about 15 seconds. Counting areas are optional: a camera with no counting area counts its whole view."
       title="No cameras are being counted yet"
     />
   );
@@ -1031,7 +1031,7 @@ function HoursPicker({ value, onChange }) {
  * The three detail levels as a segmented control rather than a dropdown: all
  * three are visible at once, each is its own hover target, and hovering (or
  * focusing) one says in a sentence what it reaches and what it costs. The row
- * is full width, so it never competes with Set up zones for horizontal space.
+ * is full width, so it never competes with Set up counting areas for horizontal space.
  */
 function DetailPicker({ value, onChange }) {
   const current = DETAIL_LEVELS.find((d) => d.v === value) || DETAIL_LEVELS[0];
@@ -1228,7 +1228,7 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
 
                     {hasZone && (
                       <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-[#0A4994]/85 px-1.5 py-0.5 text-micro font-bold uppercase tracking-wide text-white">
-                        <Crop size={9} /> Zone
+                        <Crop size={9} /> Area
                       </span>
                     )}
                   </div>
@@ -1244,10 +1244,10 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
 
                 {/* Per-camera settings appear only once it is actually being
                     counted, so an unselected grid stays clean. */}
-                {/* Detail and Set up zones shared one row, and in a card this
-                    narrow the select pushed the zone link against the card edge
+                {/* Detail and Set up counting areas shared one row, and in a card
+                    this narrow the select pushed that link against the card edge
                     — the one control an operator opens this dialog to press.
-                    They are stacked now: detail spans the row, Set up zones has
+                    They are stacked now: detail spans the row, the link has
                     a full row of its own and can never be squeezed out of it. */}
                 {on && (
                   <div className="space-y-1.5 border-t border-line px-2.5 py-2">
@@ -1263,11 +1263,11 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
                       value={cam.headcount?.countWindow || null}
                     />
                     <Link to={zoneSetupHref(cam.monitorId)}
-                      title="Draw the counting zone and set its capacity in Zone Setup"
+                      title="Draw the counting area and set its capacity in Zone Setup"
                       className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-line px-2 py-1.5
                                  text-micro font-semibold text-brand-ink transition duration-200
                                  hover:border-brand/40 hover:bg-brand-soft">
-                      <Crop size={11} /> Set up zones
+                      <Crop size={11} /> Set up counting areas
                     </Link>
                   </div>
                 )}
@@ -1281,7 +1281,7 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
 
         <footer className="flex items-center justify-between gap-3 border-t border-line px-5 py-3">
           <p className="text-caption text-fg-muted">
-            A camera with no zone counts everyone it can see; zones and limits are set in Zone Setup.
+            A camera with no counting area counts everyone it can see; counting areas and limits are set in Zone Setup.
             Raise <strong>detail</strong> for deep rooms — hover a level to see how far it reaches and what it costs.
             Changes apply within about 15 seconds.
           </p>
@@ -1406,7 +1406,7 @@ function Tile({ s }) {
             {reliable ? heads : '—'}
           </div>
           <div className="text-micro font-semibold uppercase tracking-wider text-white/60">
-            {limit > 0 ? `of ${limit}` : scoped ? 'in zone' : 'people'}
+            {limit > 0 ? `of ${limit}` : scoped ? 'in area' : 'people'}
           </div>
         </div>
       </div>
@@ -1455,8 +1455,8 @@ function Tile({ s }) {
                   (saved in Zone Setup without drawing), not "no zone". */}
               {pending && <AlertTriangle size={10} />}
               {pending ? ZONE_PENDING_LABEL
-                : scoped ? 'Counting zone'
-                  : limit > 0 ? `Whole camera view · limit ${limit}` : 'Whole camera view · no zones set up'}
+                : scoped ? 'Counting area'
+                  : limit > 0 ? `Whole camera view · limit ${limit}` : 'Whole camera view · no counting areas set up'}
             </span>
           )}
           {counting && (
@@ -1469,12 +1469,12 @@ function Tile({ s }) {
         {/* Revealed on hover, but always reachable by keyboard so it is not a
             mouse-only control. */}
         <Link to={zoneSetupHref(s.id)}
-          title="Zones and their capacity are set in Zone Setup"
+          title="Counting areas and their capacity are set in Zone Setup"
           className="shrink-0 rounded-md bg-white/12 px-2.5 py-1.5 text-caption font-semibold text-white
                      opacity-0 ring-1 ring-white/20 transition duration-200 hover:bg-white/22
                      focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2
                      focus-visible:ring-[#4CC9F0] group-hover:opacity-100">
-          Set up zones
+          Set up counting areas
         </Link>
       </div>
     </div>

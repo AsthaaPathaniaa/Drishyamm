@@ -27,7 +27,7 @@
  * So a counted camera that reports NO areas, while the registry says a zone is
  * drawn on it, is telling us the shape has not reached it: the registry write
  * landed and the detector's 15-second poll has not caught up, or never will.
- * The tile used to render that as "Counting zone" over the whole-view number,
+ * The tile used to render that as "Counting area" over the whole-view number,
  * which is the one reading it is not.
  *
  * Its one import is the AI-consent rule in core/services/aiConsent.js, which
@@ -381,7 +381,7 @@ export function zonesPending(stream) {
 }
 
 /** What the tile should say it is counting. */
-export const ZONE_PENDING_LABEL = 'Zone drawn, not yet applied · counting the whole view';
+export const ZONE_PENDING_LABEL = 'Counting area drawn, not yet applied · counting the whole view';
 
 /* ── consent to switch the camera's AI on ───────────────────────────────────
  *
