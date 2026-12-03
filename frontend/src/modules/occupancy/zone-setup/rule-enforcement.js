@@ -132,3 +132,55 @@ export const PENDING_HEADING = 'Not enforced yet';
 export const PENDING_NOTE = 'These save with the zone and are kept, but no service acts '
   + 'on them yet — nothing here will raise an alert. They are shown so the setting is '
   + 'not lost, and so this page does not claim a rule is armed when it is not.';
+
+/**
+ * What a completed save actually achieved, in one sentence.
+ *
+ * THE SENTENCE USED TO BE TYPED OUT IN ZoneSetup.jsx, and it had drifted into
+ * the opposite of what this file says. It read:
+ *
+ *   "Zone saved. Its boundaries and capacity are armed on its cameras;
+ *    behaviour, access mode and whitelist are held on this browser."
+ *
+ * Access mode and the whitelist are NOT held on this browser. `toApi` sends
+ * `alertOnEntry` and `allowed` on every save, the column stores them and
+ * zoneIntrusion.service reads them on every frame -- which is why the access
+ * row above is ENFORCED, and why it is the one rule that decides whether a
+ * zone alarms at all. Telling an operator their lock never left the browser,
+ * when it did, is the same lie as the reverse and costs more: it invites them
+ * to go looking for a second place to arm it, and there is none.
+ *
+ * Derived from RULE_SECTIONS rather than written beside it, so the sentence
+ * cannot disagree with the table again. The day the schedule section becomes
+ * enforced, this stops naming it with no one editing this string.
+ *
+ * The "held on this browser" half is kept whenever something really is, and
+ * dropped entirely when nothing is -- an empty clause reading "and nothing is
+ * held on this browser" is noise on a save that went perfectly.
+ */
+export function savedSummary(sections = RULE_SECTIONS) {
+  const names = {
+    capacity: 'capacity',
+    access: 'access rules',
+    schedule: 'the off-hours lock',
+    staffing: 'minimum staffing',
+    identity: 'the identity settings',
+  };
+  const label = (s) => names[s.id] || s.id;
+  const list = (items) => {
+    const parts = items.map(label);
+    if (parts.length <= 1) return parts[0] || '';
+    return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  };
+
+  const enforced = sections.filter((s) => s.status === ENFORCED);
+  const stored = sections.filter((s) => s.status === STORED_ONLY);
+
+  // The boundary is not a RULE_SECTIONS row -- it is the shape itself, sent as
+  // `points` on every save -- so it is named here rather than invented as a
+  // sixth section that no drawer renders.
+  const armed = `Zone saved. Its boundary${enforced.length ? `, ${list(enforced)}` : ''} `
+    + 'reached the server and the intrusion engine reads them.';
+  if (!stored.length) return armed;
+  return `${armed} Still held on this browser only: ${list(stored)} — saved, but no service reads them yet.`;
+}

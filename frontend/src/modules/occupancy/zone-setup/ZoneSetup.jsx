@@ -115,6 +115,11 @@ import {
   CanvasFrame, CanvasLoading, ResultNote, SetupGrid, SetupHeader, StepTitle,
 } from './SetupChrome';
 import { useZoneDetections } from './useZoneDetections';
+// The save sentence is DERIVED from the enforcement table rather than typed
+// here. Typed here, it had drifted into claiming the access mode and the
+// whitelist never left the browser -- the opposite of what toApi does, and
+// the one rule that decides whether the zone alarms at all.
+import { savedSummary } from './rule-enforcement';
 import { COUNTING_ONLY_AI, countingAiGate, zoneSaveProblems } from './save-problems';
 import { alarmsOnEntry, defaultAccess } from './access-data';
 import {
@@ -1031,7 +1036,7 @@ function ZoneEditorPage({
         <ResultNote
           flash={flash}
           result={result}
-          savedText="Zone saved. Its boundaries and capacity are armed on its cameras; behaviour, access mode and whitelist are held on this browser."
+          savedText={savedSummary()}
         />
 
         <SetupGrid

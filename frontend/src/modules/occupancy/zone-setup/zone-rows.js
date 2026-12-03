@@ -199,6 +199,63 @@ export const COUNTING_ONLY_LABEL = 'Counting only — this zone will never raise
  * @param room         the stored record, or null/undefined for a live-only row
  * @param guardIntent  the zone id the URL states a guard intent for, if any
  */
+export const FACES_ONLY_LABEL = 'Only catches a visible face — someone turned away will not set this off';
+
+/**
+ * A zone that ALARMS but whose camera can only see faces.
+ *
+ * `blockedBy` already reports the camera with NO producer at all ('no-eyes').
+ * This is the state one step better and still not what the operator thinks
+ * they bought: the face pipeline is running, so the zone does fire -- but
+ * only for a person whose face the camera can read. Turn away, pull a hood
+ * up, or walk past at an angle and no box is produced, so the zone that was
+ * drawn precisely to catch that person stays silent.
+ *
+ * NOT A FAULT, which is why it is advisory. The zone works and catches real
+ * intruders; what it has is a blind spot, and an operator who knows about it
+ * can decide whether the extra GPU is worth it. A wrench here would say their
+ * working zone is broken.
+ *
+ * It is only reachable with face recognition ON. With it off, body detection
+ * is MANDATORY rather than optional (zoneBodyRequired / the backend's
+ * bodyDetectionRequired) and the zone route refuses to arm without it -- so
+ * that combination is already impossible, and saying it here would be a
+ * warning about a state the product does not allow.
+ *
+ * Named on the CAMERA, because the switch is on the camera's own AI panel and
+ * `aiSetupPath` opens it with that camera selected. The first such camera, not
+ * a tally, for the reason blockedBy gives: a zone spans cameras and they are
+ * fixed one at a time.
+ */
+function facesOnly(room, cams, byMon) {
+  if (!room?.id || room.broken) return null;
+  // ONLY A LOCKOUT, and this is a correctness guard rather than a narrowing.
+  // The fix this advisory points at is zone-body detection, and an allow-list
+  // zone is BROKEN by it: the engine excuses a person whose box carries a
+  // name on the list, and zone-guard's boxes carry none ever, so authorised
+  // staff would raise a breach like an intruder (zoneProducer.service.js).
+  // Advising it there would be advice that makes the zone worse. That mode is
+  // not selectable today, but it is coming back, and a rule that is only
+  // right by accident of what the UI currently offers is a trap for whoever
+  // returns it.
+  if (room.access?.mode !== 'lockout') return null;
+  const rows = (cams || []).map((m) => byMon?.[m]).filter(Boolean);
+  if (!rows.length) return null;
+  // Only the cameras this zone is actually armed on carry the switch, so only
+  // those can be diagnosed -- the same narrowing blockedBy applies to
+  // 'no-eyes', and for the same reason.
+  const partial = rows.filter(hasRestrictedZone)
+    .find((c) => aiOn(c) && faceProducing(c) && !bodyProducing(c));
+  if (!partial) return null;
+  return {
+    code: 'faces-only',
+    label: FACES_ONLY_LABEL,
+    cameraId: partial.id || null,
+    zoneId: null,
+    advisory: true,
+  };
+}
+
 function countingOnly(room, guardIntent) {
   // No stored record at all. This is the whole-view card buildRegionZones
   // emits for a camera that is counting with nothing drawn on it -- not a
@@ -261,8 +318,12 @@ function row(id, live, room, at, byMon, plan, guardIntent) {
     // and says nothing without a registry to read ("silence, not accusation"),
     // while this is a question about the zone's own stored record and is
     // answerable before any camera list has loaded.
+    // A real fault always wins, then the advisory that fits the MODE: a
+    // counting zone is told it will never alarm, an alarming one is told what
+    // its detector cannot see. Neither question applies to the other mode, so
+    // they share the slot rather than competing for it.
     blocked: blockedBy(cameras, byMon, plan, restricted ? 'restricted' : 'counting')
-      || (restricted ? null : countingOnly(room, guardIntent)),
+      || (restricted ? facesOnly(room, cameras, byMon) : countingOnly(room, guardIntent)),
     // Monitor ids, as the rail's row click, camera count and delete payload
     // all expect. (`live.cameras` is camera NAMES -- not this.)
     cameras,
