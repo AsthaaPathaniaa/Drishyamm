@@ -110,7 +110,11 @@ export default function RulesDrawer({
         <header className="flex shrink-0 items-start gap-2 border-b border-line bg-surface px-4 py-3">
           <div className="min-w-0 flex-1">
             <SheetTitle className="text-heading font-bold text-fg">
-              <StepTitle n={2} text="Capacity & rules" />
+              {/* A lockout has no capacity -- the save forces its limit to 0
+                  -- so naming one in the step's own title is the first thing
+                  an operator reads and the first thing that is not true of
+                  their zone. */}
+              <StepTitle n={2} text={lockedOut ? 'Rules' : 'Capacity & rules'} />
             </SheetTitle>
             <SheetDescription className="mt-1.5 flex flex-wrap items-center gap-2 text-small leading-relaxed text-fg-subtle">
               {badge}

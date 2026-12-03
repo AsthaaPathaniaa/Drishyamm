@@ -249,14 +249,15 @@ test('ai-off: the link lands on Start AI, and the row clears', () => {
 
   const fixed = afterSave(byMon.m7, payload);
   assert.equal(faceProducing(fixed), true);
-  // THE FAULT IS GONE, which is the whole claim of this test. What is left is
-  // the faces-only ADVISORY: this camera now detects by face alone, so the
-  // zone has a blind spot. That is not what Start AI was meant to clear, and
-  // demanding a blanket null here would have required the row to stay quiet
-  // about a true limitation of the zone it had just switched on.
+  // THIS fault is gone, which is the whole claim of this test. What is left
+  // is a DIFFERENT fault: switching the master on does not hand the camera to
+  // zone-guard, so the zone still catches nobody and still says so. Asserted
+  // by name rather than as a blanket null, for the reason this file keeps
+  // arriving at -- "this fault is cleared" and "the row says nothing" are
+  // different claims, and only the first one is what Start AI promises.
   const after = railRow({ m7: fixed }).blocked;
   assert.notEqual(after?.code, 'ai-off');
-  assert.equal(after?.advisory, true);
+  assert.equal(after?.code, 'faces-only');
 });
 
 test('ai-off on an anonymous camera: the panel carries the second half of the fix', () => {
@@ -360,9 +361,9 @@ test('counting-only: choosing an arming mode clears the row', () => {
   };
   const row = railRow({ m7: camera() }, fixed);
   // The counting-only line is gone, which is the fix being tested. The
-  // faces-only advisory takes its place -- a different and equally true
-  // sentence about the zone that has just been armed, on a camera that
-  // detects by face alone.
+  // faces-only FAULT takes its place -- the zone has just been armed on a
+  // camera zone-guard is not watching, so it is now a different and worse
+  // problem rather than the same one.
   assert.notEqual(row.blocked?.code, 'counting-only');
   assert.equal(row.blocked?.code, 'faces-only');
   // And it reads as a no-entry zone everywhere else on the row too.
@@ -554,21 +555,36 @@ test('a plan block is the one diagnosis with no link, on purpose', () => {
   assert.equal(gated.blocked.cameraId, null);
 });
 
-/* ──────────────── faces-only: the blind spot a lockout keeps ──────────────── */
+/* ─────────── faces-only: a lockout zone-guard was never given ──────────── */
 
-test('faces-only: a lockout zone whose camera reads faces alone says so', () => {
-  // THE STATE THAT WAS NEVER REPORTED. `no-eyes` covers a camera with no
-  // producer at all; this is the one in between -- the face pipeline runs, so
-  // the zone fires, but only for a person whose face the camera can read.
-  // Turn away and no box is produced, which is exactly the intruder a no-entry
-  // zone is drawn for.
+test('faces-only: a lockout on a camera zone-guard is not watching says so', () => {
+  // THE STATE THAT COST THIS WHOLE CHAPTER. zoneGuardCameras() filters its
+  // camera list on `bodyProducerOn`, which is `aiOn(ai) && flag(ai,
+  // 'zoneBodyDetection')` -- and that flag is ABSENT by default. A camera
+  // without it is never handed to the detector, so the zone catches nobody.
   const row = railRow({ m7: camera() }, ZONE);
   assert.equal(row.blocked.code, 'faces-only');
   assert.equal(row.blocked.label, FACES_ONLY_LABEL);
+});
+
+test('faces-only: it is a FAULT, not an advisory', () => {
+  // The load-bearing assertion of this change, and the whole of the defect:
+  // this shipped with `advisory: true`, which the rail reads to choose the
+  // ordinary icon over the wrench and to leave the green tick in place. A
+  // zone that catches nobody looked exactly like one that works.
+  const row = railRow({ m7: camera() }, ZONE);
+  assert.notEqual(row.blocked.advisory, true);
+});
+
+test('faces-only: the label names what the operator can act on, not the plumbing', () => {
+  // It names the FACE, not the detector. "The zone detector is not watching
+  // this camera" is true today and stops being the useful truth the moment
+  // the overlay decoder lands: armedMonitorIds() selects on `enabled` alone,
+  // so the face service is already told to post frames here, and once those
+  // carry boxes the zone fires -- for readable faces. What is left then is
+  // exactly this sentence.
+  const row = railRow({ m7: camera() }, ZONE);
   assert.match(row.blocked.label, /turned away/);
-  // ADVISORY: the zone works, it just cannot see everything. A wrench here
-  // would tell an operator their working zone is broken.
-  assert.equal(row.blocked.advisory, true);
 });
 
 test('faces-only: the link lands on the camera panel that holds the switch', () => {

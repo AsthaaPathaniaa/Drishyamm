@@ -202,19 +202,34 @@ export const COUNTING_ONLY_LABEL = 'Counting only — this zone will never raise
 export const FACES_ONLY_LABEL = 'Only catches a visible face — someone turned away will not set this off';
 
 /**
- * A zone that ALARMS but whose camera can only see faces.
+ * A zone that ALARMS on a camera that can only see faces.
  *
- * `blockedBy` already reports the camera with NO producer at all ('no-eyes').
- * This is the state one step better and still not what the operator thinks
- * they bought: the face pipeline is running, so the zone does fire -- but
- * only for a person whose face the camera can read. Turn away, pull a hood
- * up, or walk past at an angle and no box is produced, so the zone that was
- * drawn precisely to catch that person stays silent.
+ * THE SENTENCE WAS RIGHT AND ITS SEVERITY WAS WRONG. It shipped as an
+ * ADVISORY -- the row's ordinary icon, grey text, and its green tick left in
+ * place -- on the reasoning that the zone works and merely has a blind spot.
+ * For a STRICT LOCKOUT that reasoning does not hold. The mode exists to catch
+ * the person who is avoiding the camera, and a face-only camera is precisely
+ * blind to that person. A zone that cannot do the one thing its mode is for
+ * is not a working zone with a limitation.
  *
- * NOT A FAULT, which is why it is advisory. The zone works and catches real
- * intruders; what it has is a blind spot, and an operator who knows about it
- * can decide whether the extra GPU is worth it. A wrench here would say their
- * working zone is broken.
+ * It is also, today, worse than the sentence says. aiFeatureCameras.service.js
+ * `zoneGuardCameras()` hands the detector only the cameras carrying
+ * `zoneBodyDetection`, which is ABSENT by default -- so a face-only camera is
+ * never given to zone-guard at all. Verified on the testing server on
+ * 3 December 2026: zone-guard logged "no cameras to analyse" once a minute
+ * for days while two correctly armed lockout zones sat there showing green
+ * ticks.
+ *
+ * THE LABEL STILL NAMES THE FACE, NOT THE DETECTOR, and an earlier draft of
+ * this change had it the other way round. "The zone detector is not watching
+ * this camera" is true now and stops being the useful truth the moment the
+ * overlay decoder lands (backend utils/overlayFrame.js): `armedMonitorIds()`
+ * selects zones on `enabled` alone with no body filter, so the face service
+ * IS already told to post frames for this camera, and once those frames carry
+ * boxes the zone starts firing -- for readable faces. The operator's problem
+ * then is exactly the sentence below and nothing else. Wording a diagnosis
+ * around plumbing that is being repaired in the next commit would have made
+ * it wrong on arrival.
  *
  * It is only reachable with face recognition ON. With it off, body detection
  * is MANDATORY rather than optional (zoneBodyRequired / the backend's
@@ -230,7 +245,7 @@ export const FACES_ONLY_LABEL = 'Only catches a visible face — someone turned 
 function facesOnly(room, cams, byMon) {
   if (!room?.id || room.broken) return null;
   // ONLY A LOCKOUT, and this is a correctness guard rather than a narrowing.
-  // The fix this advisory points at is zone-body detection, and an allow-list
+  // The fix this points at is zone-body detection, and an allow-list
   // zone is BROKEN by it: the engine excuses a person whose box carries a
   // name on the list, and zone-guard's boxes carry none ever, so authorised
   // staff would raise a breach like an intruder (zoneProducer.service.js).
@@ -252,7 +267,12 @@ function facesOnly(room, cams, byMon) {
     label: FACES_ONLY_LABEL,
     cameraId: partial.id || null,
     zoneId: null,
-    advisory: true,
+    // NO `advisory` FLAG, and that absence is the whole change. The rail
+    // reads it to decide between the wrench and the ordinary icon, and
+    // between a fix link and a grey line -- so an advisory here left a zone
+    // that catches nobody wearing the same green tick as one that works.
+    // The link is unchanged: it lands on the camera's AI panel, which holds
+    // the switch that clears this (the rule from c6e41d4).
   };
 }
 

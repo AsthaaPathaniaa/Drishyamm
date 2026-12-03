@@ -261,13 +261,44 @@ const resolveName = (nameOf, row) => (typeof nameOf === 'function' ? nameOf(row)
  * @param nameOf  (row) => the name the operator knows it by. Falls back to the
  *                row's own name, so it is optional.
  */
-export function zoneEntry(input, nameOf = nameOfRow) {
+export function zoneEntry(input, nameOf = nameOfRow, { allowList = false } = {}) {
   const rows = Array.isArray(input) ? input : [input];
+
+  // WHAT COUNTS AS "ALREADY ANSWERED" IS NOT `hasProducer`, AND THAT WAS THE
+  // DEFECT.
+  //
+  // This filtered on `!hasProducer(row)` -- face OR body -- so a camera with
+  // face recognition on was treated as settled and never asked about. Face is
+  // not a sufficient producer for a zone that ALARMS, for two separate
+  // reasons, and this is the only door both of them pass through:
+  //
+  //   1. aiFeatureCameras.service.js `zoneGuardCameras()` hands the detector
+  //      only the cameras with `zoneBodyDetection` on. A face-only camera is
+  //      never given to zone-guard, so no person box is produced for it.
+  //   2. Even once face boxes reach the engine, a face-only camera cannot see
+  //      the person a no-entry zone exists for -- hooded, turned away, or too
+  //      far for a face. The body option's own copy says exactly this.
+  //
+  // Both callers of this function are restricted-zone doors, so the stricter
+  // test is right for every one of them. A counting zone never reaches here:
+  // ZoneSetup guards with `alarmsOnEntry`, and head counting is fed by its own
+  // detector which needs neither producer.
+  //
+  // AN ALLOW-LIST ZONE IS THE EXCEPTION, and it is a correctness guard rather
+  // than a narrowing. zone-guard's boxes carry no name, ever, so the engine
+  // cannot excuse an authorised person: body detection there makes approved
+  // staff raise breaches exactly like intruders. Face IS the right producer
+  // for that mode, so a face-only camera is already answered. The mode is not
+  // selectable today -- it is `unavailable` in access-data.js -- but a rule
+  // that is right only by accident of what the UI currently offers is a trap
+  // for whoever returns it.
+  const needed = allowList ? hasProducer : bodyProducing;
+
   // Only the cameras that cannot carry a zone yet. A four-camera zone with one
   // anonymous camera is one decision about that one, not four. An empty list is
   // nobody to ask about -- a zone with no cameras at all is the editor's own
   // problem, and it reports that itself.
-  const cameras = rows.filter((row) => !hasProducer(row));
+  const cameras = rows.filter((row) => !needed(row));
   if (!cameras.length) return null;
 
   const who = andList(cameras.map((row) => resolveName(nameOf, row)));
@@ -324,6 +355,68 @@ export function zoneEntry(input, nameOf = nameOfRow) {
     };
   }
 
+  // ALREADY RECOGNISING FACES, AND STILL NOT ABLE TO CARRY THIS ZONE.
+  //
+  // The case that used to be filtered out silently. Both options here ARM the
+  // zone -- neither is a no-op -- because an operator who has been asked a
+  // question and answers it must not end up with a zone that still catches
+  // nobody. What they are choosing is whether the face pipeline survives:
+  //
+  //   add     body on, face kept. Costs the GPU, keeps the face licence and
+  //           everything downstream of it -- the Activity history, the
+  //           unknown-face rows, the names on the breach itself.
+  //   swap    body on, face off. The right answer where the camera was only
+  //           recognising faces FOR this zone, and frees the licence.
+  //
+  // Dismissing the dialog is the third answer and is handled by the caller:
+  // nothing is changed and the zone is not saved. A cancel that fell through
+  // to saving would rebuild the exact defect this branch exists to end.
+  if (cameras.every(faceProducing)) {
+    return {
+      code: 'faces-only',
+      cameras,
+      options: [
+        {
+          id: USE_BODY,
+          label: 'Add body detection (keep faces)',
+          detail: 'Sets the zone off for any person who enters, including someone hooded, '
+            + 'turned away or far from the camera, and keeps face recognition running so '
+            + 'the breach can still say who it was when the face is readable.',
+          // A FUNCTION, because `faceRecognition` must be stated explicitly
+          // (buildEnablePayload throws on an absent value) and what it should
+          // be stated as differs per camera: whatever that camera has now.
+          // The guard's own message names this form.
+          overrides: (row) => ({
+            enabled: true,
+            zoneBodyDetection: true,
+            faceRecognition: row?.ai?.faceRecognition !== false,
+          }),
+          costsFaceLicence: false,
+          recommendedFor: 'lockout',
+        },
+        {
+          id: USE_FACE,
+          label: 'Switch to body only',
+          detail: 'Catches anyone who enters and stops recognising faces on this camera, '
+            + 'which frees its face recognition licence. The breach will say someone '
+            + 'entered, never who.',
+          overrides: { enabled: true, zoneBodyDetection: true, faceRecognition: false },
+          costsFaceLicence: false,
+        },
+      ],
+      title: many
+        ? `${count} of this zone's cameras only recognise faces`
+        : `${who} only recognises faces`,
+      body: many
+        ? `A no-entry zone needs to catch someone whose face the camera cannot read. ${who} `
+          + `detect faces and nothing else, so a person turned away sets nothing off — and the `
+          + `zone detector is not watching them at all. Choose one; it is applied to all ${count}.`
+        : 'A no-entry zone needs to catch someone whose face the camera cannot read. This '
+          + 'camera detects faces and nothing else, so a person turned away sets nothing off '
+          + '— and the zone detector is not watching it at all.',
+    };
+  }
+
   return {
     code: 'no-detector',
     cameras,
@@ -376,7 +469,14 @@ export async function applyZoneEntry({
       continue;
     }
     try {
-      const result = await enableCamera(row.id, buildPayload(row, option?.overrides || {}));
+      // `overrides` may be a FUNCTION of the row. `faceRecognition` has to be
+      // stated explicitly -- buildEnablePayload throws on an absent value --
+      // and the option that keeps faces has to state each camera's own
+      // current value, which only the row knows.
+      const chosen = typeof option?.overrides === 'function'
+        ? option.overrides(row)
+        : (option?.overrides || {});
+      const result = await enableCamera(row.id, buildPayload(row, chosen));
       applied.push({ row, name, result });
       // Saved, but the service did not start the camera. Not a reason to refuse
       // the zone -- the setting is right and it retries -- but it is said,
