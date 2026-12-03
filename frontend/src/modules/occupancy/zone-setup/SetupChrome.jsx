@@ -7,6 +7,7 @@
  */
 import { Loader2, MapPin, Users, X } from 'lucide-react';
 import { PageAction, PageHeader } from '@/core/layout/OperationsPage';
+import { keptText, stoppableText } from './counting-left-on';
 import { resultNote } from './result-note';
 
 /**
@@ -40,6 +41,46 @@ export function ResultNote({ result, flash, savedText }) {
     >
       {text}
     </p>
+  );
+}
+
+/**
+ * The cameras a converted zone left counting, and the switch that stops them.
+ *
+ * Separate from ResultNote on purpose. That one reports what the SAVE did and
+ * is one sentence under one button; this reports a state the save left behind
+ * and carries an action, so folding it in would make the note a stack and put
+ * a button inside a sentence about something else.
+ *
+ * Which cameras appear here, and which get a button, is decided in
+ * counting-left-on.js with its reasoning and its tests. Nothing is re-judged
+ * here -- a second, looser reading of "is this safe to switch off?" is how a
+ * button comes to stop somebody else's working zone.
+ */
+export function CountingLeftOnNote({ note, busyId, onStop }) {
+  if (!note) return null;
+  const { stoppable = [], kept = [] } = note;
+  if (!stoppable.length && !kept.length) return null;
+
+  return (
+    <div className="rounded-xl border border-warning-line bg-warning-soft px-3.5 py-2.5 text-body leading-relaxed text-warning-ink" role="status">
+      {stoppable.map((e) => (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5" key={e.monitorId}>
+          <span>{stoppableText(e)}</span>
+          <button
+            className="inline-flex items-center gap-1.5 rounded-lg border border-warning-line px-2.5 py-1 font-semibold
+                       hover:bg-warning-line/30 disabled:opacity-60"
+            disabled={busyId === e.cameraId}
+            onClick={() => onStop?.(e)}
+            type="button"
+          >
+            {busyId === e.cameraId ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+            Stop counting on {e.cameraName}
+          </button>
+        </div>
+      ))}
+      {kept.map((e) => <p key={e.monitorId}>{keptText(e)}</p>)}
+    </div>
   );
 }
 
