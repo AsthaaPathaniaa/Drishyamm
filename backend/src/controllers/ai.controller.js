@@ -46,6 +46,10 @@ const { getClient } = require('../config/redis');
 const {
   BREACH_EVENT_TYPES, IST_OFFSET_MS, SHIFT_LABELS, buildZoneBreachWhere, withZoneBreachCursor,
 } = require('../utils/aiEventFilters');
+// The zone write's validator. In its own module, with nothing behind it, so the
+// editor's side of the same write can load the real rule in a `node --test`
+// process -- see the note there.
+const { sanitiseZones } = require('../utils/zoneSanitise');
 
 // AI service base URL + service token (used to authenticate proxy calls)
 const AI_BASE  = config.aiServiceUrl;
@@ -1521,34 +1525,6 @@ const setCameraHeadcount = asyncHandler(async (req, res) => {
   });
 });
 
-/**
- * Validate operator-drawn zones before they reach the AI service.
- *
- * Points are normalised 0..1 so a zone drawn on a preview keeps its meaning at
- * any resolution. Anything with fewer than 3 points cannot enclose an area and
- * is dropped rather than stored — a malformed zone that reached the counter
- * would either count nobody or everybody, both silently.
- */
-function sanitiseZones(input) {
-  if (!Array.isArray(input)) return [];
-  const clamp = (n) => Math.min(1, Math.max(0, Number(n) || 0));
-  return input.slice(0, 8).map((z, i) => {
-    const pts = Array.isArray(z?.points) ? z.points : [];
-    const points = pts
-      .map((p) => (Array.isArray(p)
-        ? [clamp(p[0]), clamp(p[1])]
-        : [clamp(p?.x), clamp(p?.y)]))
-      .slice(0, 40);
-    if (points.length < 3) return null;
-    return {
-      id: String(z?.id || `zone-${i + 1}`).slice(0, 40),
-      name: String(z?.name || `Zone ${i + 1}`).slice(0, 60),
-      enabled: z?.enabled !== false,
-      points,
-    };
-  }).filter(Boolean);
-}
-
 // Turn one or more cameras ON (or OFF) for person tracking. ON = AI detection
 // enabled + journeyMapping on, so the camera produces appearances and is
 // included in person-tracker/journey search. OFF = journeyMapping cleared
@@ -2819,12 +2795,22 @@ const exportZoneBreaches = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
-  // Not a route. Exported so the contract between the zone editor and the
-  // head-count detector can be tested across the boundary: the editor builds
-  // the polygons, this validates them, the detector parses what survives.
-  // Every bug in this feature has lived in a boundary like that one, invisible
-  // to a green suite on either side -- see contracts/headcount-camera-row.json.
+  // Not a route, and no longer defined here -- it lives in utils/zoneSanitise,
+  // re-exported so the tests that reach for it through the controller keep
+  // reading the function this endpoint actually calls.
+  //
+  // Exported so the contract between the zone editor and the head-count
+  // detector can be tested across the boundary: the editor builds the
+  // polygons, this validates them, the detector parses what survives. Every
+  // bug in this feature has lived in a boundary like that one, invisible to a
+  // green suite on either side -- see contracts/headcount-camera-row.json.
   sanitiseZones,
+  // Not a route either. Exported so the OTHER half of a stored field can be
+  // tested: this is the shape every camera GET returns, and a field that
+  // survives the write and not the read is worse than one that never existed
+  // -- the editor would keep sending it and every screen would keep seeing a
+  // zone that has no kind.
+  serializeAiCamera,
   listEvents,
   listZoneBreaches,
   exportZoneBreaches,

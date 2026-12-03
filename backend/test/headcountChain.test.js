@@ -230,6 +230,19 @@ describe('the zones an operator draws reach the detector', () => {
       .toEqual(CONTRACT.expect.zoneNames);
     expect(row.settings.headcount.threshold).toBe(CONTRACT.expect.threshold);
   });
+
+  test('and each one says what it is FOR, not only where it is', () => {
+    // `kind` tells a no-entry zone from a counting area, so a reader does not
+    // have to look it up by id from another source. It is rebuilt by
+    // sanitiseZones from a named field list, which is where such a field dies
+    // if nobody names it -- the editor's half of this equality is pinned in
+    // frontend/src/modules/occupancy/zone-kind-contract.test.js.
+    //
+    // A DISPLAY COPY, with no authority: the intrusion engine reads
+    // `alertOnEntry` on the zone's own row and never this. Nothing here may
+    // start alarming because a camera row said so.
+    expect(sanitiseZones(DRAWN).map((z) => z.kind)).toEqual(CONTRACT.expect.zoneKinds);
+  });
 });
 
 describe('the shape the detector parses — the cross-language boundary', () => {

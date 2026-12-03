@@ -24,6 +24,18 @@
     "backend's sanitiseZones has validated it: normalised 0..1 points, >= 3 of",
     "them, so a shape drawn on a preview keeps its meaning at any resolution.",
     "",
+    "`kind` is what each zone is FOR -- 'counting' or 'guard' -- carried so a",
+    "reader does not have to look it up by id from another source. Both zones",
+    "here are counting areas, which is also the value an ABSENT kind takes: every",
+    "zone pushed before this field existed carries none, and defaulting the other",
+    "way would relabel every counting area in the product on deploy.",
+    "",
+    "IT IS A DISPLAY COPY. The authority on whether a zone alarms is the server's",
+    "own `alertOnEntry` row, which the intrusion engine reads; this copy is",
+    "written as a side effect of the editor's push and a half-landed save can",
+    "leave it stale. It may mislabel a row in a list. It may never change what",
+    "fires, and the detector ignores it.",
+    "",
     "`threshold` is 0 BECAUSE there are two zones. A camera-level limit only has",
     "a meaning when exactly one zone sits on exactly one camera -- then the zone",
     "IS the camera and cameraPayload pushes its capacity here. With two rooms in",
@@ -59,12 +71,14 @@
             "id": "zone-reception",
             "name": "Reception",
             "enabled": true,
+            "kind": "counting",
             "points": [[0.12, 0.30], [0.88, 0.30], [0.88, 0.95], [0.12, 0.95]]
           },
           {
             "id": "zone-waiting",
             "name": "Waiting area",
             "enabled": true,
+            "kind": "counting",
             "points": [[0.05, 0.10], [0.45, 0.10], [0.45, 0.28]]
           }
         ]
@@ -105,6 +119,7 @@
   "expect": {
     "rowKeys": ["id", "userId", "monitorId", "name", "status", "settings", "rtsp", "rtspSub"],
     "zoneNames": ["Reception", "Waiting area"],
+    "zoneKinds": ["counting", "counting"],
     "zoneCount": 2,
     "streamPreferred": "rtspSub",
     "threshold": 0,
