@@ -54,6 +54,20 @@ export const AT_CAPACITY = 'at-capacity';
  * stop reading warnings.
  */
 export const OUTSIDE_HOURS = 'outside-hours';
+/**
+ * The head-count service itself is not answering, so NOTHING is being counted.
+ *
+ * Without this the page told every ticked camera the same lie. With the
+ * detector unreachable there are no streams at all, so each camera fell
+ * through to WAITING -- "the detector has not started it yet" -- which reads
+ * as a camera that is seconds early and sends an operator to wait for
+ * something that is never coming. The cause is one service, not twenty
+ * cameras, and it is the one fact worth printing on each of them.
+ *
+ * Not fixable from this page, and deliberately not offered as one: the
+ * service is started on the server, not from a browser.
+ */
+export const DETECTOR_DOWN = 'detector-down';
 
 /** Does the operator want this camera counted? */
 export const wanted = (cam) => cam?.headcount?.enabled === true;
@@ -145,6 +159,21 @@ export function notCountingReason(cam, running = false, detector = {}) {
     };
   }
 
+  // BEFORE "not started yet", because it is the same observation with a known
+  // cause. Below OFFLINE and AT_CAPACITY on purpose: a camera with a problem
+  // of its own keeps reporting that problem, so a dead service cannot mask a
+  // camera the VMS has also lost. (AT_CAPACITY cannot fire here anyway -- the
+  // caps come from the /health call that just failed -- but the order is
+  // stated rather than relied on.)
+  if (detector?.reachable === false) {
+    return {
+      code: DETECTOR_DOWN,
+      line: 'the head-count service is not responding, so nothing is being counted',
+      fix: '',
+      fixable: false,
+    };
+  }
+
   return {
     code: WAITING,
     // Still deliberately not an error: the detector polls the registry every
@@ -166,11 +195,15 @@ export function atCapacity({ max = 0, counting = 0 } = {}) {
  * Absent means unknown, not unlimited: an older detector sends no caps, and
  * reporting "no limit" for one would be a worse answer than reporting none.
  */
-export function detectorCapacity(health, countingNow = 0) {
+export function detectorCapacity(health, countingNow = 0, reachable = true) {
   return {
     max: Number(health?.max_streams) || 0,
     perHost: Number(health?.max_streams_per_host) || 0,
     counting: Number(countingNow) || 0,
+    // Only `false` means unreachable. A caller that does not pass it (and
+    // every existing one) gets `true`, so an older call site cannot silently
+    // start reporting a dead detector on a healthy one.
+    reachable: reachable !== false,
   };
 }
 
@@ -436,4 +469,99 @@ export function consentCopy(input) {
       + 'it off again in Camera Setup.',
     confirmLabel: many ? `Switch AI on for ${cameras.length} and count` : 'Switch AI on and count',
   };
+}
+
+/* ── the wall itself ─────────────────────────────────────────────────────── */
+
+/**
+ * One row per camera the wall should show.
+ *
+ * THE WALL USED TO BE `streams.map(...)` AND NOTHING ELSE, which is the fault
+ * this function exists to fix. A tile existed for every stream the detector
+ * served, so a camera the operator had switched counting ON for, that the
+ * detector was not counting, had no tile: the header read "6/20 cameras", six
+ * were ticked, and four tiles were on screen. The page's own answer to "which
+ * cameras is head count on for?" silently left some of them out.
+ *
+ * The worst version is a detector that is down. Then there are no streams at
+ * all, every ticked camera drops out, and the page is EMPTY -- so the one
+ * question it exists to answer went unanswered precisely when something was
+ * wrong. That is what an operator reported it as: "it doesn't open anything".
+ *
+ * So the registry is the second source, not a decoration on the first:
+ *
+ *   streams   the cameras being counted right now, with their live numbers.
+ *             Unchanged, and still first, so the wall keeps the order it had.
+ *   camList   every camera `wanted` says counting is switched on for. Those
+ *             the detector is not serving are appended, each carrying the
+ *             REASON from notCountingReason rather than a blank tile.
+ *
+ * A row with no stream carries `heads: null` and `count_reliable: false`,
+ * never 0. "Nobody is in the room" and "nothing is counting this room" are
+ * opposite claims, and the tile prints the second as "—" (the rule the live
+ * tiles already follow for a count they cannot verify).
+ *
+ * `counting` is what the tile branches on. It is NOT derived from the reason:
+ * a camera outside its counting hours has a reason and is not counting, and a
+ * camera serving a stream has no reason at all -- so asking "is the detector
+ * serving this?" directly is the only reading that stays true for both.
+ *
+ * `unhappy` (the "Needs attention" filter) follows the two-strip rule the
+ * notes already use: a camera off duty by its own schedule is the system
+ * obeying the operator, so it is not flagged as a problem.
+ *
+ * Pure, so the merge is testable without the page.
+ *
+ * @param streams  GET {HC}/streams
+ * @param camList  GET /ai/cameras
+ * @param detector detectorCapacity(...) -- carries the caps and reachability
+ */
+export function wallRows({ streams = [], camList = [], detector = {} } = {}) {
+  const byMonitor = Object.fromEntries(
+    (camList || []).filter((c) => c?.monitorId).map((c) => [c.monitorId, c]),
+  );
+  const running = new Set((streams || []).map((s) => s?.id));
+
+  const live = (streams || []).map((s) => {
+    const cam = byMonitor[s.id];
+    const limit = Number(cam?.headcount?.threshold) || 0;
+    const heads = Number(s?.counts?.heads) || 0;
+    return {
+      ...s,
+      cam,
+      limit,
+      heads,
+      zones: cam?.headcount?.zones || [],
+      over: limit > 0 && heads >= limit,
+      unhappy: s.status !== 'online' || s.count_reliable === false,
+      counting: true,
+      reason: null,
+    };
+  });
+
+  const idle = (camList || [])
+    .filter((cam) => wanted(cam) && !running.has(cam?.monitorId))
+    .map((cam) => {
+      const reason = notCountingReason(cam, false, detector);
+      return {
+        id: cam.monitorId,
+        name: cam.name || cam.monitorId,
+        // Read by the tile's own badge. Not the camera's VMS status: what this
+        // row is about is the counting, and OFFLINE is already one of the
+        // reasons below when that is the cause.
+        status: 'not counting',
+        cam,
+        limit: Number(cam?.headcount?.threshold) || 0,
+        heads: null,
+        count_reliable: false,
+        zone_counts: {},
+        zones: cam?.headcount?.zones || [],
+        over: false,
+        unhappy: reason ? reason.normal !== true : true,
+        counting: false,
+        reason,
+      };
+    });
+
+  return [...live, ...idle];
 }
