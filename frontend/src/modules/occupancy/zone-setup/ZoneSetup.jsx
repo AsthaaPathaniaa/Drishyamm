@@ -112,8 +112,12 @@ import CleanFeed from './CleanFeed';
 import GateEditor from './GateEditor';
 import GateLineEditor from './GateLineEditor';
 import {
-  CanvasFrame, CanvasLoading, ResultNote, SetupGrid, SetupHeader, StepTitle,
+  CanvasFrame, CanvasLoading, CountingLeftOnNote, ResultNote, SetupGrid, SetupHeader, StepTitle,
 } from './SetupChrome';
+// Converting a counting area into a lockout leaves head counting ON, on
+// purpose (room-settings.js says why). What was missing is the sentence that
+// comment promised, and the switch beside it.
+import { countingLeftOn } from './counting-left-on';
 import { useZoneDetections } from './useZoneDetections';
 // The save sentence is DERIVED from the enforcement table rather than typed
 // here. Typed here, it had drifted into claiming the access mode and the
@@ -709,6 +713,12 @@ function ZoneEditorPage({
   const [baseline, setBaseline] = useState(() => JSON.stringify(draft));
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState(null);
+  // The cameras the last save left counting for nobody, and which of them is
+  // currently being switched off. Its own state rather than the result's,
+  // because it reports the state of a CAMERA rather than what the save did,
+  // and it outlives the save: it stays until the operator acts on it.
+  const [countingLeft, setCountingLeft] = useState(null);
+  const [stoppingCam, setStoppingCam] = useState(null);
   const [canvasMode, setCanvasMode] = useState('draw');
   // The inline "catch people with no visible face" action in the access step.
   // Its own state rather than the save's, because it is a change to the
@@ -956,12 +966,51 @@ function ZoneEditorPage({
       ? { ...res, error: [res.error, ...carried].filter(Boolean).join(' ') }
       : res);
     setBoundaryEdited(false);
+    // Read from the POST-save rooms, so a camera this save has just taken the
+    // last counting zone off is judged on what is true now rather than on
+    // what was true when the operator opened the page.
+    setCountingLeft(countingLeftOn({
+      zone: res.rooms?.[draft.id] || draft, rooms: res.rooms || saved, camByMonitor, nameOf,
+    }));
     // The server id comes back on the first save. Without it in the draft the
     // next save would create a second copy of this zone instead of updating it.
     const next = { ...draft, zoneId: res.rooms?.[draft.id]?.zoneId ?? draft.zoneId };
     setDraft(next);
     setBaseline(JSON.stringify(next));
     if (res.rooms) onSaved(res.rooms);
+  };
+
+  /**
+   * Switch head counting off on one camera the converted zone left running.
+   *
+   * `{ enabled: false }` ALONE. The endpoint spreads the camera's previous
+   * headcount block over what it is sent (ai.controller.js setCameraHeadcount
+   * says so at length), so omitting the zones and the threshold keeps them --
+   * and rebuilding them here would be a second copy of a payload that already
+   * has one owner in pushCameras.
+   *
+   * On failure the row stays, with the message. A button that reports success
+   * it did not have is worse than one that says it could not.
+   */
+  const stopCounting = async (entry) => {
+    setStoppingCam(entry.cameraId);
+    try {
+      await aiService.setHeadcount(entry.cameraId, { enabled: false });
+      setCountingLeft((prev) => {
+        if (!prev) return prev;
+        const stoppable = prev.stoppable.filter((e) => e.cameraId !== entry.cameraId);
+        return stoppable.length || prev.kept.length ? { ...prev, stoppable } : null;
+      });
+      setResult({ message: `${entry.cameraName} has stopped counting.` });
+      // So the rail and the access panel stop describing a camera that is no
+      // longer counting. Without it the page keeps the row it polled before
+      // the switch for up to one poll.
+      onRefreshRegistry?.();
+    } catch {
+      setResult({ error: `${entry.cameraName} could not be switched off. It is still counting.` });
+    } finally {
+      setStoppingCam(null);
+    }
   };
 
   const isSaved = Boolean(saved[draft.id]);
@@ -1037,6 +1086,12 @@ function ZoneEditorPage({
           flash={flash}
           result={result}
           savedText={savedSummary()}
+        />
+
+        <CountingLeftOnNote
+          busyId={stoppingCam}
+          note={countingLeft}
+          onStop={stopCounting}
         />
 
         <SetupGrid
