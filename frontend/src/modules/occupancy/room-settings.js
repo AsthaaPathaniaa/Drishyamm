@@ -40,6 +40,9 @@ import { FULL_PCT, PROFILE_BY_ID, ROOM_PROFILES } from './occupancy-data';
 import { cameraFailures, partialNote } from './room-messages';
 import { boundaryOn, cameraPayload, normalizeZone, normalizeZones } from './zone-model';
 import { alarmOnlyZone, defaultAccess } from './zone-setup/access-data';
+// The operator's answer to "what is this zone for", read here so a guard does
+// not start life wearing a counting area's numbers.
+import { roomSeedForKind } from './zone-setup/zone-kind';
 import { deleteZone, listZones, putZone } from './zone-setup/restricted-zones-api';
 
 const KEY = 'drishyam.occupancy.rooms.v1';
@@ -49,8 +52,28 @@ const KEY = 'drishyam.occupancy.rooms.v1';
  * `cameraIds` say which views feed it) or a bare `{ id, cameraIds }` for a zone
  * being created in Zone Setup.
  */
-export function defaultRoom(zone) {
-  const profile = ROOM_PROFILES[0];
+export function defaultRoom(zone, kind) {
+  // THE KIND PICKS THE PROFILE. It used to be ROOM_PROFILES[0] -- Workplace --
+  // for every zone whatever it was for, so a no-entry zone opened carrying a
+  // capacity of 60, a minimum staffing of 4 and working hours of 09:00-18:00.
+  // Four numbers an operator had to read past to reach the one that mattered,
+  // on a screen they had reached by clicking "Restricted zone".
+  //
+  // Worse than noise: `maxCapacity` is forced to 0 on save for a lockout
+  // (ZoneSetup's `lockedOut ? 0 : draft.maxCapacity`), so the 60 was shown,
+  // left editable, and then discarded without a word. A number the screen
+  // offers and the save throws away is the same defect as a mode the screen
+  // promises and the engine ignores -- this book's whole subject.
+  //
+  // A guard starts from the profile written for it, with the two counting
+  // fields cleared rather than seeded: a lockout's limit is zero by
+  // definition, and a minimum staffing alert on a room nobody may enter is a
+  // rule that fires on the room working correctly.
+  // The decision itself is in zone-kind.js with the other questions about a
+  // kind, and is tested there: this module reaches the AI service, so it
+  // cannot be loaded under `node --test`.
+  const seed = roomSeedForKind(kind);
+  const profile = (seed.profile && PROFILE_BY_ID[seed.profile]) || ROOM_PROFILES[0];
   const cameras = zone?.cameraIds?.length
     ? [...zone.cameraIds]
     : [zone?.monitorId || zone?.id].filter(Boolean);
@@ -65,6 +88,11 @@ export function defaultRoom(zone) {
     floor: zone?.floor || '',
     profile: profile.id,
     ...profile.defaults,
+    // The two counting fields, cleared for a guard AFTER the profile spreads
+    // so the profile stays one table rather than two. A limit of 0 is "no
+    // limit" everywhere downstream and is what the save would have written
+    // anyway, so the screen now shows the number it is going to keep.
+    ...seed.limits,
     // How bad an intrusion here is. One vocabulary with the breach log and the
     // congestion banner -- critical / warn / info -- rather than a second
     // four-level scale that has to be mentally converted every time.

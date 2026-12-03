@@ -675,7 +675,10 @@ function cameraZone(cam) {
  */
 function seedFrom(zone, saved, camByMonitor, kind) {
   const stored = saved[zone.id];
-  const base = { ...defaultRoom(zone), ...(stored || {}) };
+  // The kind seeds the NUMBERS as well as the access mode, and only for a
+  // zone with nothing stored -- the same rule the access line below states.
+  // A stored zone keeps the profile and limits it was saved with.
+  const base = { ...defaultRoom(zone, stored ? undefined : kind), ...(stored || {}) };
   const boundaries = { ...(base.boundaries || {}) };
   for (const m of base.cameras) {
     if (hasShape(boundaries[m])) continue;
@@ -1210,8 +1213,8 @@ function ZoneEditorPage({
                       to {draft.name || 'this zone'}; dashed outlines are the other zones on this view.
                       {draft.cameras.length > 1
                         ? ' This zone spans several cameras: draw its own slice on each, without overlapping, so nobody is counted twice.'
-                        : ' With no shape drawn, the whole view counts.'}
-                      {notCounting ? ` Head counting is not on for ${nameOf(activeCam)} yet: saving this zone turns it on.` : ''}
+                        : (lockedOut ? ' With no shape drawn, the whole view is the zone.' : ' With no shape drawn, the whole view counts.')}
+                      {notCounting && !lockedOut ? ` Head counting is not on for ${nameOf(activeCam)} yet: saving this zone turns it on.` : ''}
                     </>
                   ) : canvasMode === 'line' ? (
                     <>
@@ -1239,9 +1242,21 @@ function ZoneEditorPage({
                       <span>
                         {draft.cameras.length > 1
                           ? `Spans ${draft.cameras.length} cameras`
-                          : hasShape(points) ? `Boundary · ${points.length} corners` : 'No boundary — whole view counts'}
+                          : hasShape(points)
+                            ? `Boundary · ${points.length} corners`
+                            // A lockout over an empty boundary is the whole
+                            // view GUARDED, not counted. Same shape, opposite
+                            // sentence, and the counting one was printed for
+                            // both.
+                            : (lockedOut ? 'No boundary — the whole view is the zone' : 'No boundary — whole view counts')}
                       </span>
-                      {notCounting ? (
+                      {/* A LOCKOUT DOES NOT COUNT, so promising that counting
+                          starts on save is a promise about the wrong feature
+                          -- and saveRoom deliberately does NOT switch head
+                          counting on for an alarm-only zone, so the sentence
+                          was describing something that was never going to
+                          happen. */}
+                      {notCounting && !lockedOut ? (
                         <span className="inline-flex items-center gap-1">
                           <span className="h-1.5 w-1.5 rounded-full bg-info" />
                           Counting starts on save

@@ -32,6 +32,7 @@ import { readFileSync } from 'node:fs';
 import { defaultAccess } from './access-data.js';
 import {
   COUNTING, GUARD, KINDS, KIND_PARAM, accessForKind, kindFromParam, needsKindChoice,
+  roomSeedForKind,
 } from './zone-kind.js';
 
 const url = (qs) => new URLSearchParams(qs);
@@ -216,4 +217,38 @@ test('each call returns a fresh record', () => {
   assert.notEqual(a.roles, b.roles);
   a.roles.push('IT Dept');
   assert.deepEqual(b.roles, []);
+});
+
+/* ───────── what a zone of each kind starts with, beyond its mode ────────── */
+
+test('a guard starts from the profile written for it, not from Workplace', () => {
+  // ROOM_PROFILES[0] is Workplace and was applied to every zone whatever it
+  // was for, so a no-entry zone opened carrying desk-office numbers.
+  assert.equal(roomSeedForKind(GUARD).profile, 'restricted');
+});
+
+test('a guard starts with NO capacity and NO minimum staffing', () => {
+  // The capacity is the one that mattered: a lockout's limit is forced to 0
+  // on save, so a seeded 60 was shown, left editable, and then discarded
+  // without a word. Now the screen shows the number it is going to keep.
+  //
+  // `minCapacity` raises an alert when a room is UNDER-staffed. On a room
+  // nobody may enter that is a rule which fires when the zone is working.
+  assert.deepEqual(roomSeedForKind(GUARD).limits, { maxCapacity: 0, minCapacity: 0 });
+});
+
+test('a counting zone is left exactly as it was', () => {
+  // No profile override and nothing cleared, so the caller spreads an empty
+  // object and a counting area is byte-for-byte what it has always been.
+  assert.equal(roomSeedForKind(COUNTING).profile, null);
+  assert.deepEqual(roomSeedForKind(COUNTING).limits, {});
+});
+
+test('an unknown or absent kind counts, like every other answer here', () => {
+  // The same fallback accessForKind takes, and for the same reason: nothing
+  // in this module may turn a counting area into a locked room by accident.
+  for (const k of [undefined, null, '', 'nonsense']) {
+    assert.equal(roomSeedForKind(k).profile, null, String(k));
+    assert.deepEqual(roomSeedForKind(k).limits, {}, String(k));
+  }
 });

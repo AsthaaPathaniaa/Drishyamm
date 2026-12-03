@@ -132,3 +132,35 @@ export function accessForKind(kind) {
   const base = defaultAccess();
   return kind === GUARD ? { ...base, mode: 'lockout' } : base;
 }
+
+/**
+ * The profile and limits a zone of this kind starts with.
+ *
+ * `defaultRoom` applied ROOM_PROFILES[0] -- Workplace -- to every zone
+ * whatever it was for, so a zone drawn from the Restricted zone link opened
+ * carrying a capacity of 60, a minimum staffing of 4 and hours of 09:00-18:00.
+ * Four numbers to read past to reach the one that mattered, on a screen the
+ * operator had reached by saying what they wanted.
+ *
+ * The capacity was worse than noise. A lockout's limit is forced to 0 on save
+ * (ZoneSetup's `lockedOut ? 0 : draft.maxCapacity`), so the 60 was shown, left
+ * editable, and then discarded without a word -- the same defect as a mode the
+ * screen promises and the engine ignores, one field along.
+ *
+ * Returns `{ profile, limits }`: the profile id to seed from, and the fields
+ * to clear afterwards. `limits` is empty for a counting zone, so the caller
+ * spreads it unconditionally and a counting area is byte-for-byte what it was.
+ *
+ * WHY THE TWO CLEARED FIELDS. A lockout's capacity is zero by definition, and
+ * `minCapacity` raises an alert when a room is UNDER-staffed -- on a room
+ * nobody may enter, that is a rule which fires when the zone is working.
+ *
+ * Here rather than in room-settings.js because that module reaches the AI
+ * service and cannot be loaded under `node --test`. The decision is a pure
+ * question about a kind, so it lives with the other ones and is tested.
+ */
+export function roomSeedForKind(kind) {
+  return kind === GUARD
+    ? { profile: 'restricted', limits: { maxCapacity: 0, minCapacity: 0 } }
+    : { profile: null, limits: {} };
+}
