@@ -15,6 +15,7 @@ import {
   consentCopy, saveFailureSummary,
   AT_CAPACITY, atCapacity, detectorCapacity, capacityCopy,
   OUTSIDE_HOURS, faults, paused, capacityHolders,
+  DETECTOR_DOWN, wallRows,
 } from './counting-status.js';
 
 // A camera the way GET /ai/cameras serialises one. `ai.enabled` + mode are the
@@ -340,9 +341,26 @@ test('atCapacity needs a known cap — absent means unknown, not unlimited', () 
 test('detectorCapacity reads the health payload the page already polls', () => {
   assert.deepEqual(
     detectorCapacity({ max_streams: 8, max_streams_per_host: 4 }, 5),
-    { max: 8, perHost: 4, counting: 5 },
+    { max: 8, perHost: 4, counting: 5, reachable: true },
   );
-  assert.deepEqual(detectorCapacity(null, 0), { max: 0, perHost: 0, counting: 0 });
+  assert.deepEqual(
+    detectorCapacity(null, 0),
+    { max: 0, perHost: 0, counting: 0, reachable: true },
+  );
+});
+
+test('detectorCapacity: reachable defaults to TRUE, and only false means down', () => {
+  // THE DEFAULT IS THE GUARD. `reachable` was added for the wall, and every
+  // call site that predates it passes two arguments -- so an omitted third
+  // must never be read as "the detector is down". If it were, a healthy
+  // detector would have "the head-count service is not responding" printed on
+  // every one of its cameras.
+  assert.equal(detectorCapacity({ max_streams: 8 }, 1).reachable, true);
+  assert.equal(detectorCapacity({ max_streams: 8 }, 1, true).reachable, true);
+  assert.equal(detectorCapacity({ max_streams: 8 }, 1, false).reachable, false);
+  // Anything that is not the boolean false is up: `!err` is what the page
+  // passes, so only a real failure can turn this off.
+  assert.equal(detectorCapacity(null, 0, undefined).reachable, true);
 });
 
 test('a ticked camera the FULL detector cannot open says exactly that', () => {
@@ -585,4 +603,238 @@ test('a paused camera never reaches the fixable list', () => {
   // merely off duty would switch nothing on and explain nothing.
   const stranded = notCounting([paused_cam('09:00', '18:00')], new Set());
   assert.deepEqual(fixable(stranded), []);
+});
+
+/* ── the wall accounts for every camera counting is switched on for ───────── */
+//
+// THE DROP THESE PIN. The wall was `streams.map(...)`: one tile per stream the
+// detector served, and nothing at all for a camera the operator had switched
+// counting ON for that the detector was not counting. With the detector down
+// there are no streams, so the page went completely blank -- which is how it
+// was reported: "the headcount page of camera headcount, when clicked on,
+// doesn't open anything".
+
+// A detector stream, the way GET /streams serialises one.
+const stream = (over = {}) => ({
+  id: over.id || '1',
+  name: 'Camera 1',
+  status: 'online',
+  counts: { heads: 3 },
+  zone_counts: {},
+  fps: 12,
+  frames_processed: 900,
+  ...over,
+});
+
+const UP = detectorCapacity({ max_streams: 8, max_streams_per_host: 4 }, 1);
+const DOWN = detectorCapacity(null, 0, false);
+
+test('wallRows: a counted camera is unchanged -- live number, live flags', () => {
+  const rows = wallRows({
+    streams: [stream({ id: 'm1' })],
+    camList: [cam({ monitorId: 'm1', headcount: { enabled: true, threshold: 5, zones: [] } })],
+    detector: UP,
+  });
+  assert.equal(rows.length, 1);
+  const [r] = rows;
+  assert.equal(r.counting, true);
+  assert.equal(r.reason, null);
+  assert.equal(r.heads, 3);
+  assert.equal(r.limit, 5);
+  assert.equal(r.over, false);
+  assert.equal(r.unhappy, false);
+});
+
+test('wallRows: a camera switched ON that the detector is not serving GETS A ROW', () => {
+  // The whole point. Before this it was absent from the array, so the header
+  // could read "1/20" with nothing on screen under it.
+  const rows = wallRows({
+    streams: [],
+    camList: [cam({ monitorId: 'm1', name: 'Lobby' })],
+    detector: UP,
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, 'm1');
+  assert.equal(rows[0].name, 'Lobby');
+  assert.equal(rows[0].counting, false);
+});
+
+test('wallRows: a row with no stream has NO COUNT, not a count of zero', () => {
+  // "Nobody is in the room" and "nothing is counting this room" are opposite
+  // claims. A 0 here is the first one, and it would be a lie on every tile
+  // and in every exported spreadsheet.
+  const [r] = wallRows({ streams: [], camList: [cam({ monitorId: 'm1' })], detector: UP });
+  assert.equal(r.heads, null);
+  assert.notEqual(r.heads, 0);
+  // The flag the tile reads to print "—" rather than a number.
+  assert.equal(r.count_reliable, false);
+});
+
+test('wallRows: the row carries WHY, from the same function the strips use', () => {
+  const off = cam({ monitorId: 'm1', ai: { enabled: false, mode: 'continuous' } });
+  const [r] = wallRows({ streams: [], camList: [off], detector: UP });
+  assert.equal(r.reason.code, AI_OFF);
+  // Not re-derived here: the tile and the strip must never disagree about one
+  // camera, so both read notCountingReason.
+  assert.deepEqual(r.reason, notCountingReason(off, false, UP));
+});
+
+test('wallRows: a camera nobody asked to count is NOT on the wall', () => {
+  // The wall answers "which cameras is counting switched on for?". An unticked
+  // camera is not an omission, it is the answer.
+  const rows = wallRows({
+    streams: [],
+    camList: [cam({ monitorId: 'm1', headcount: { enabled: false, threshold: 0, zones: [] } })],
+    detector: UP,
+  });
+  assert.deepEqual(rows, []);
+});
+
+test('wallRows: a counted camera is never listed twice', () => {
+  // It is in BOTH sources -- a stream and a ticked registry row -- and the
+  // live row is the one that wins. Keyed on monitorId, which is what the
+  // detector uses as its stream id.
+  const rows = wallRows({
+    streams: [stream({ id: 'm1' })],
+    camList: [cam({ monitorId: 'm1' }), cam({ monitorId: 'm2', name: 'Store' })],
+    detector: UP,
+  });
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map((r) => r.id), ['m1', 'm2']);
+  assert.equal(rows[0].counting, true);
+  assert.equal(rows[1].counting, false);
+});
+
+test('wallRows: counted cameras keep their place, and the rest follow', () => {
+  // The wall is the page, so the live tiles must not be reordered by this
+  // change -- they are appended to, not shuffled.
+  const rows = wallRows({
+    streams: [stream({ id: 'm2' }), stream({ id: 'm3' })],
+    camList: [cam({ monitorId: 'm1' }), cam({ monitorId: 'm2' }), cam({ monitorId: 'm3' })],
+    detector: UP,
+  });
+  assert.deepEqual(rows.map((r) => r.id), ['m2', 'm3', 'm1']);
+});
+
+test('wallRows: a camera off duty by its own schedule is not a PROBLEM', () => {
+  // The two-strip rule, applied to the "Needs attention" filter: a camera
+  // obeying hours the operator set is not a fault, and an amber tile every
+  // night at ten is how someone learns to stop reading amber.
+  const paused_ = cam({
+    monitorId: 'm1',
+    headcount: {
+      enabled: true, threshold: 0, zones: [],
+      countingNow: false, countWindow: { from: '09:00', to: '18:00' },
+    },
+  });
+  const [r] = wallRows({ streams: [], camList: [paused_], detector: UP });
+  assert.equal(r.reason.code, OUTSIDE_HOURS);
+  assert.equal(r.reason.normal, true);
+  assert.equal(r.unhappy, false);
+
+  // Whereas a camera with its AI off IS one.
+  const [bad] = wallRows({
+    streams: [],
+    camList: [cam({ monitorId: 'm1', ai: { enabled: false, mode: 'continuous' } })],
+    detector: UP,
+  });
+  assert.equal(bad.unhappy, true);
+});
+
+test('wallRows: no shapes are claimed for a camera the detector is not running', () => {
+  // zone_counts is empty for every such row, and zonesPending reads an empty
+  // breakdown under a drawn outline as "the shape has not reached the
+  // detector · counting the whole view". On a camera counting NOTHING both
+  // halves of that sentence are false, so the row must not invite it.
+  const drawn = cam({
+    monitorId: 'm1',
+    headcount: { enabled: true, threshold: 0, zones: [{ id: 'z1', points: SHAPE }] },
+  });
+  const [r] = wallRows({ streams: [], camList: [drawn], detector: UP });
+  assert.equal(r.counting, false);
+  // The registry's shapes are still carried, because the "Zones set" filter
+  // and the Set-up-zones link are both about what is DRAWN, not what is running.
+  assert.equal(r.zones.length, 1);
+  // The premise of the guard: left to itself, zonesPending would say yes.
+  assert.equal(zonesPending(r), true);
+});
+
+/* ── a detector that is not answering says so, once per camera ────────────── */
+
+test('detector-down: a dead service stops claiming "not started yet"', () => {
+  // THE LIE THIS REPLACES. With /health and /streams both failing there are no
+  // streams at all, so every ticked camera fell through to WAITING -- "the
+  // detector has not started it yet" -- which reads as a camera that is
+  // seconds early. It sent operators to wait for something that was never
+  // coming, and it is the state the page was reported in.
+  const r = notCountingReason(cam(), false, DOWN);
+  assert.equal(r.code, DETECTOR_DOWN);
+  assert.notEqual(r.code, WAITING);
+  assert.match(r.line, /not responding/);
+  // Nothing to offer: the service is restarted on the server, not from a
+  // browser. A "fix" button here would be a dead control.
+  assert.equal(r.fixable, false);
+  assert.equal(r.fix, '');
+  // A fault, not a schedule -- it belongs in the amber strip.
+  assert.notEqual(r.normal, true);
+});
+
+test('detector-down: a reachable detector still says "not started yet"', () => {
+  // The guard against the reverse error: this must not fire on a healthy
+  // detector that simply has not picked the camera up yet.
+  assert.equal(notCountingReason(cam(), false, UP).code, WAITING);
+  // And a caller that passes no detector at all is unchanged.
+  assert.equal(notCountingReason(cam(), false).code, WAITING);
+  assert.equal(notCountingReason(cam(), false, {}).code, WAITING);
+});
+
+test('detector-down: a camera with a problem of its OWN still reports that', () => {
+  // Ranking. A dead service is true about every camera, so it must not mask
+  // the two faults that are about one camera and have their own remedies.
+  const down = { ...DOWN };
+  assert.equal(
+    notCountingReason(cam({ ai: { enabled: false, mode: 'continuous' } }), false, down).code,
+    AI_OFF,
+  );
+  assert.equal(notCountingReason(cam({ status: 'offline' }), false, down).code, OFFLINE);
+});
+
+test('detector-down: it is still null for a camera that IS being counted', () => {
+  // `running` outranks everything, including this. A camera with a stream is
+  // being counted whatever /health did.
+  assert.equal(notCountingReason(cam(), true, DOWN), null);
+});
+
+test('the wall is NOT empty when the detector is down -- the reported symptom', () => {
+  // The end-to-end claim. Detector unreachable, three cameras ticked: the page
+  // used to compute an empty wall and render "Cannot reach the detector" with
+  // nothing under it, so an operator could not see which cameras counting was
+  // even switched on for.
+  const rows = wallRows({
+    streams: [],
+    camList: [
+      cam({ monitorId: 'm1', name: 'Lobby' }),
+      cam({ monitorId: 'm2', name: 'Store' }),
+      cam({ monitorId: 'm3', name: 'Gate' }),
+    ],
+    detector: DOWN,
+  });
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map((r) => r.name), ['Lobby', 'Store', 'Gate']);
+  for (const r of rows) {
+    assert.equal(r.counting, false);
+    assert.equal(r.reason.code, DETECTOR_DOWN);
+    assert.equal(r.heads, null);
+  }
+});
+
+test('wallRows: survives the shapes the page can actually hold', () => {
+  // The page polls two services independently, so an empty or missing list on
+  // either side is a real state, not a defensive flourish.
+  assert.deepEqual(wallRows(), []);
+  assert.deepEqual(wallRows({}), []);
+  assert.deepEqual(wallRows({ streams: [], camList: [] }), []);
+  // A registry row with no monitorId cannot be matched to a stream or linked
+  // to, so it is not put on the wall as a nameless tile.
+  assert.deepEqual(wallRows({ camList: [cam({ monitorId: undefined })] }).length, 1);
 });
