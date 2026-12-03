@@ -32,9 +32,60 @@ const masterOff = () => cam({ enabled: false, mode: 'off', faceRecognition: fals
 
 // ── when nothing needs deciding ────────────────────────────────────────────
 
-test('a camera with face recognition on sails through — no dialog', () => {
-  assert.equal(zoneEntry(cam()), null);
+test('a camera with face recognition on IS asked — face is not enough to arm a zone', () => {
+  // THIS TEST USED TO ASSERT THE OPPOSITE, and that assertion was the defect.
+  // `hasProducer` is still true -- face really is a producer -- but it is not
+  // a producer this zone can use: zoneGuardCameras() hands the detector only
+  // the cameras with zoneBodyDetection on, so a face-only camera is never
+  // watched at all, and even once it is, a face-only camera cannot see the
+  // hooded or turned-away person a no-entry zone exists for.
   assert.equal(hasProducer(cam()), true);
+  const entry = zoneEntry(cam(), 'Server room');
+  assert.ok(entry, 'a face-only camera cannot carry an alarming zone, so it must ask');
+  assert.equal(entry.code, 'faces-only');
+});
+
+test('an ALLOW-LIST zone is excused the question — face is the right producer there', () => {
+  // A correctness guard, not a narrowing. zone-guard boxes carry no name, so
+  // the engine cannot excuse an authorised person from one, and approved
+  // staff would raise breaches exactly like intruders.
+  assert.equal(zoneEntry(cam(), 'Server room', { allowList: true }), null);
+});
+
+test('faces-only offers two options and BOTH arm the zone', () => {
+  // An operator who is asked a question and answers it must not end up with a
+  // zone that still catches nobody. The choice is whether faces survive, not
+  // whether the zone works.
+  const entry = zoneEntry(cam(), 'Server room');
+  assert.equal(entry.options.length, 2);
+  for (const opt of entry.options) {
+    const o = typeof opt.overrides === 'function' ? opt.overrides(cam()) : opt.overrides;
+    assert.equal(o.zoneBodyDetection, true, `${opt.label} must arm the zone`);
+  }
+});
+
+test('faces-only: the keep-faces option states THIS camera\'s current value', () => {
+  // buildEnablePayload throws on an absent `faceRecognition`, and what it
+  // should be stated as differs per camera -- so the overrides are a function
+  // of the row rather than one shared object.
+  const keep = zoneEntry(cam(), 'Server room').options.find((o) => /keep faces/i.test(o.label));
+  assert.equal(typeof keep.overrides, 'function');
+  assert.equal(keep.overrides(cam()).faceRecognition, true);
+  // A camera whose face flag is absent means ON, the same reading
+  // faceProducing uses -- never re-derived loosely here.
+  assert.equal(keep.overrides({ ai: { enabled: true } }).faceRecognition, true);
+});
+
+test('faces-only: the body-only option frees the licence, explicitly', () => {
+  const swap = zoneEntry(cam(), 'Server room').options.find((o) => /body only/i.test(o.label));
+  assert.equal(swap.overrides.faceRecognition, false);
+  assert.equal(swap.overrides.zoneBodyDetection, true);
+});
+
+test('faces-only says the zone detector is not watching, not merely that faces are limited', () => {
+  const entry = zoneEntry(cam(), 'Server room');
+  assert.match(entry.title, /only recognises faces/);
+  assert.match(entry.body, /not watching/);
 });
 
 test('a camera with body detection on sails through too', () => {
@@ -167,8 +218,13 @@ test('what each option promises matches what it sets', () => {
 // three-camera zone sail through the door and die at the save -- which is the
 // exact round trip this dialog exists to prevent, one camera along.
 
-test('a zone whose every camera has a producer asks nothing', () => {
-  assert.equal(zoneEntry([cam(), cam({ zoneBodyDetection: true })]), null);
+test('a zone whose every camera has BODY detection asks nothing', () => {
+  // Body on every camera is the answered state for an alarming zone. Face is
+  // not, which the first test in this file now pins.
+  assert.equal(zoneEntry([
+    cam({ zoneBodyDetection: true }),
+    cam({ faceRecognition: false, zoneBodyDetection: true }),
+  ]), null);
 });
 
 test('an empty camera list asks nothing — a zone with no cameras is not this question', () => {
@@ -179,9 +235,9 @@ test('an empty camera list asks nothing — a zone with no cameras is not this q
 
 test('one bad camera in a three-camera zone is caught, and only it is named', () => {
   const rows = [
-    cam({}),                                                   // fine
-    { id: 'c2', name: 'Vault', ai: { enabled: false } },        // master off
     cam({ zoneBodyDetection: true }),                           // fine
+    { id: 'c2', name: 'Vault', ai: { enabled: false } },        // master off
+    cam({ faceRecognition: false, zoneBodyDetection: true }),   // fine
   ];
   const entry = zoneEntry(rows);
   assert.ok(entry, 'the zone cannot be carried, so it must ask');

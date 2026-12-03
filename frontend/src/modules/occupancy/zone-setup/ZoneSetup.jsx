@@ -916,6 +916,12 @@ function ZoneEditorPage({
       const gate = zoneEntry(
         (draft.cameras || []).map((m) => camByMonitor[m]).filter(Boolean),
         (row) => nameOf(row.monitorId),
+        // An allow-list zone is excused the body-detection question, because
+        // zone-guard's boxes carry no name and the engine could not excuse an
+        // authorised person from one -- see zoneDetector for the whole of it.
+        // Read from the DRAFT, so switching the mode in the rules drawer
+        // changes which question the next save asks.
+        { allowList: draft.access?.mode === 'restricted' },
       );
       if (gate) {
         setZoneGate(gate);
