@@ -124,11 +124,22 @@ function init(httpServer) {
     // other than the face engine (the zone-guard's person boxes) keep posting
     // for the zone engine on the bus; nobody watching means nothing to send.
     if (frame && frame.monitorId && !_viewers.has(frame.monitorId)) return;
-    // Strip the (heavy) base64 person crops before fanning out to the browser —
-    // the on-video overlay only needs bboxes; the crops are for the zone engine.
-    const lean = frame && Array.isArray(frame.boxes)
-      ? { ...frame, boxes: frame.boxes.map(({ snap, ...b }) => b) }
-      : frame;
+    // THE COMPACT ROWS GO TO THE BROWSER, DECODED BOXES STAY FOR THE ENGINE.
+    //
+    // The ~3x saving compact frames were introduced for was measured on
+    // AI -> backend, which is two containers on one host. The hop that
+    // actually costs is this one: backend -> browser, over the internet, one
+    // copy per viewer. AIOverlay.jsx has read `b` since the format shipped and
+    // has never been sent one, because the route rebuilt the frame without it.
+    // Forwarding the rows puts the saving where it is worth having.
+    //
+    // `b` carries no crops, so the strip below is only needed on the legacy
+    // path -- zone-guard's boxes are where `snap` rides, and those are heavy.
+    const lean = frame && Array.isArray(frame.b)
+      ? { ...frame, b: frame.b, boxes: undefined }
+      : (frame && Array.isArray(frame.boxes)
+        ? { ...frame, boxes: frame.boxes.map(({ snap, ...b }) => b) }
+        : frame);
     toUser(userId, 'ai.live', lean);
   });
 
