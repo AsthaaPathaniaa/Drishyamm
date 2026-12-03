@@ -199,32 +199,37 @@ export const COUNTING_ONLY_LABEL = 'Counting only — this zone will never raise
  * @param room         the stored record, or null/undefined for a live-only row
  * @param guardIntent  the zone id the URL states a guard intent for, if any
  */
-export const NO_DETECTOR_LABEL = 'No body detection — the zone detector is not watching this camera';
+export const FACES_ONLY_LABEL = 'Only catches a visible face — someone turned away will not set this off';
 
 /**
- * A zone that ALARMS on a camera zone-guard was never given.
+ * A zone that ALARMS on a camera that can only see faces.
  *
- * THIS SHIPPED AS AN ADVISORY AND THAT WAS WRONG. It read "Only catches a
- * visible face -- someone turned away will not set this off", worded as a
- * blind spot on a working zone, and it kept the row's ordinary icon and its
- * green tick. The zone is not working. It catches nobody.
+ * THE SENTENCE WAS RIGHT AND ITS SEVERITY WAS WRONG. It shipped as an
+ * ADVISORY -- the row's ordinary icon, grey text, and its green tick left in
+ * place -- on the reasoning that the zone works and merely has a blind spot.
+ * For a STRICT LOCKOUT that reasoning does not hold. The mode exists to catch
+ * the person who is avoiding the camera, and a face-only camera is precisely
+ * blind to that person. A zone that cannot do the one thing its mode is for
+ * is not a working zone with a limitation.
  *
- * aiFeatureCameras.service.js `zoneGuardCameras()` filters the camera list it
- * hands the detector on `bodyProducerOn(c.settings?.ai)`, which
- * zoneProducer.service.js defines as `aiOn(ai) && flag(ai,
- * 'zoneBodyDetection')` -- and that flag is ABSENT by default, meaning off.
- * A camera without it is never given to zone-guard at all. Verified on the
- * testing server on 3 December 2026: zone-guard logged "no cameras to
- * analyse" once a minute for days, while two correctly armed lockout zones
- * sat on that account showing green ticks.
+ * It is also, today, worse than the sentence says. aiFeatureCameras.service.js
+ * `zoneGuardCameras()` hands the detector only the cameras carrying
+ * `zoneBodyDetection`, which is ABSENT by default -- so a face-only camera is
+ * never given to zone-guard at all. Verified on the testing server on
+ * 3 December 2026: zone-guard logged "no cameras to analyse" once a minute
+ * for days while two correctly armed lockout zones sat there showing green
+ * ticks.
  *
- * WHY THE LABEL NAMES THE DETECTOR AND NOT THE FACE. Whether the face
- * pipeline can substitute is a question about the BACKEND, not about this
- * camera: face boxes travel to the zone engine over the overlay channel, and
- * whether they arrive carrying anything depends on a wire format this screen
- * cannot see (utils/overlayFrame.js). What is true in every case, and stays
- * true whatever that decoder does, is the sentence above: the zone detector
- * is not watching this camera. A diagnosis should assert the part it can know.
+ * THE LABEL STILL NAMES THE FACE, NOT THE DETECTOR, and an earlier draft of
+ * this change had it the other way round. "The zone detector is not watching
+ * this camera" is true now and stops being the useful truth the moment the
+ * overlay decoder lands (backend utils/overlayFrame.js): `armedMonitorIds()`
+ * selects zones on `enabled` alone with no body filter, so the face service
+ * IS already told to post frames for this camera, and once those frames carry
+ * boxes the zone starts firing -- for readable faces. The operator's problem
+ * then is exactly the sentence below and nothing else. Wording a diagnosis
+ * around plumbing that is being repaired in the next commit would have made
+ * it wrong on arrival.
  *
  * It is only reachable with face recognition ON. With it off, body detection
  * is MANDATORY rather than optional (zoneBodyRequired / the backend's
@@ -237,7 +242,7 @@ export const NO_DETECTOR_LABEL = 'No body detection — the zone detector is not
  * a tally, for the reason blockedBy gives: a zone spans cameras and they are
  * fixed one at a time.
  */
-function noDetector(room, cams, byMon) {
+function facesOnly(room, cams, byMon) {
   if (!room?.id || room.broken) return null;
   // ONLY A LOCKOUT, and this is a correctness guard rather than a narrowing.
   // The fix this points at is zone-body detection, and an allow-list
@@ -258,8 +263,8 @@ function noDetector(room, cams, byMon) {
     .find((c) => aiOn(c) && faceProducing(c) && !bodyProducing(c));
   if (!partial) return null;
   return {
-    code: 'no-detector',
-    label: NO_DETECTOR_LABEL,
+    code: 'faces-only',
+    label: FACES_ONLY_LABEL,
     cameraId: partial.id || null,
     zoneId: null,
     // NO `advisory` FLAG, and that absence is the whole change. The rail
@@ -338,7 +343,7 @@ function row(id, live, room, at, byMon, plan, guardIntent) {
     // its detector cannot see. Neither question applies to the other mode, so
     // they share the slot rather than competing for it.
     blocked: blockedBy(cameras, byMon, plan, restricted ? 'restricted' : 'counting')
-      || (restricted ? noDetector(room, cameras, byMon) : countingOnly(room, guardIntent)),
+      || (restricted ? facesOnly(room, cameras, byMon) : countingOnly(room, guardIntent)),
     // Monitor ids, as the rail's row click, camera count and delete payload
     // all expect. (`live.cameras` is camera NAMES -- not this.)
     cameras,

@@ -39,7 +39,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  COUNTING_ONLY_LABEL, NO_DETECTOR_LABEL, accessStepPath, zoneRows,
+  COUNTING_ONLY_LABEL, FACES_ONLY_LABEL, accessStepPath, zoneRows,
 } from './zone-rows.js';
 import { ACCESS_MODE_BY_ID, SELECTABLE_ACCESS_MODES, alarmsOnEntry } from './access-data.js';
 import { GUARD, accessForKind } from './zone-kind.js';
@@ -257,7 +257,7 @@ test('ai-off: the link lands on Start AI, and the row clears', () => {
   // different claims, and only the first one is what Start AI promises.
   const after = railRow({ m7: fixed }).blocked;
   assert.notEqual(after?.code, 'ai-off');
-  assert.equal(after?.code, 'no-detector');
+  assert.equal(after?.code, 'faces-only');
 });
 
 test('ai-off on an anonymous camera: the panel carries the second half of the fix', () => {
@@ -361,11 +361,11 @@ test('counting-only: choosing an arming mode clears the row', () => {
   };
   const row = railRow({ m7: camera() }, fixed);
   // The counting-only line is gone, which is the fix being tested. The
-  // no-detector FAULT takes its place -- the zone has just been armed on a
+  // faces-only FAULT takes its place -- the zone has just been armed on a
   // camera zone-guard is not watching, so it is now a different and worse
   // problem rather than the same one.
   assert.notEqual(row.blocked?.code, 'counting-only');
-  assert.equal(row.blocked?.code, 'no-detector');
+  assert.equal(row.blocked?.code, 'faces-only');
   // And it reads as a no-entry zone everywhere else on the row too.
   assert.equal(row.restricted, true);
   assert.equal(row.subtitle, ACCESS_MODE_BY_ID.lockout.label);
@@ -555,19 +555,19 @@ test('a plan block is the one diagnosis with no link, on purpose', () => {
   assert.equal(gated.blocked.cameraId, null);
 });
 
-/* ─────────── no-detector: a lockout zone-guard was never given ──────────── */
+/* ─────────── faces-only: a lockout zone-guard was never given ──────────── */
 
-test('no-detector: a lockout on a camera zone-guard is not watching says so', () => {
+test('faces-only: a lockout on a camera zone-guard is not watching says so', () => {
   // THE STATE THAT COST THIS WHOLE CHAPTER. zoneGuardCameras() filters its
   // camera list on `bodyProducerOn`, which is `aiOn(ai) && flag(ai,
   // 'zoneBodyDetection')` -- and that flag is ABSENT by default. A camera
   // without it is never handed to the detector, so the zone catches nobody.
   const row = railRow({ m7: camera() }, ZONE);
-  assert.equal(row.blocked.code, 'no-detector');
-  assert.equal(row.blocked.label, NO_DETECTOR_LABEL);
+  assert.equal(row.blocked.code, 'faces-only');
+  assert.equal(row.blocked.label, FACES_ONLY_LABEL);
 });
 
-test('no-detector: it is a FAULT, not an advisory', () => {
+test('faces-only: it is a FAULT, not an advisory', () => {
   // The load-bearing assertion of this change, and the whole of the defect:
   // this shipped with `advisory: true`, which the rail reads to choose the
   // ordinary icon over the wrench and to leave the green tick in place. A
@@ -576,16 +576,18 @@ test('no-detector: it is a FAULT, not an advisory', () => {
   assert.notEqual(row.blocked.advisory, true);
 });
 
-test('no-detector: the label asserts only what this screen can know', () => {
-  // It names the DETECTOR, not the face. Whether face boxes can substitute
-  // depends on a wire format on the backend that this screen cannot see
-  // (utils/overlayFrame.js); that the zone detector is not watching this
-  // camera is true either way.
+test('faces-only: the label names what the operator can act on, not the plumbing', () => {
+  // It names the FACE, not the detector. "The zone detector is not watching
+  // this camera" is true today and stops being the useful truth the moment
+  // the overlay decoder lands: armedMonitorIds() selects on `enabled` alone,
+  // so the face service is already told to post frames here, and once those
+  // carry boxes the zone fires -- for readable faces. What is left then is
+  // exactly this sentence.
   const row = railRow({ m7: camera() }, ZONE);
-  assert.match(row.blocked.label, /not watching this camera/);
+  assert.match(row.blocked.label, /turned away/);
 });
 
-test('no-detector: the link lands on the camera panel that holds the switch', () => {
+test('faces-only: the link lands on the camera panel that holds the switch', () => {
   // The no-dead-links rule (c6e41d4): the diagnosis names the THING to fix,
   // and the page that link opens must contain the control that clears it.
   const row = railRow({ m7: camera() }, ZONE);
@@ -600,17 +602,17 @@ test('no-detector: the link lands on the camera panel that holds the switch', ()
   assert.equal(panel.bodyForced, false);
 });
 
-test('no-detector: switching body detection on clears it', () => {
+test('faces-only: switching body detection on clears it', () => {
   // The fix, applied. If this did not clear, the link would be advice
   // dressed as a fix -- the exact thing the rule above forbids.
   const withBody = camera({ ai: { zoneBodyDetection: true } });
   assert.equal(railRow({ m7: withBody }, ZONE).blocked, null);
 });
 
-test('no-detector: silent where it does not apply', () => {
+test('faces-only: silent where it does not apply', () => {
   // A COUNTING zone. It does not alarm at all, so what its detector can see
   // is not the thing worth saying -- the counting-only line is.
-  assert.notEqual(railRow({ m7: camera() }, COUNTS).blocked?.code, 'no-detector');
+  assert.notEqual(railRow({ m7: camera() }, COUNTS).blocked?.code, 'faces-only');
 
   // A camera with NO producer is a fault, and the fault outranks the advice.
   assert.equal(railRow({ m7: blind() }, ZONE).blocked.code, 'no-eyes');
@@ -634,5 +636,5 @@ test('faces-only: an allow-list zone is never advised to use zone-guard', () => 
   };
   const row = railRow({ m7: camera() }, allowList);
   assert.equal(alarmsOnEntry(allowList.vault), true, 'the premise: this zone does alarm');
-  assert.notEqual(row.blocked?.code, 'no-detector');
+  assert.notEqual(row.blocked?.code, 'faces-only');
 });
