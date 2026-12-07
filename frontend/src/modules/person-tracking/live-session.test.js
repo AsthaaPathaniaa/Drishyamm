@@ -146,3 +146,23 @@ test('formatAgo reads as minutes', () => {
   assert.equal(formatAgo(16 * 60 + 30), '16 min');
   assert.equal(formatAgo(125 * 60), '2h 5m');
 });
+
+// ── thinning follows the window the page actually uses ──────────────────────
+
+test('accumulate thins by the window it is given, not the 30 s default', () => {
+  // Records 60 s apart: one stop under a 300 s window, six stops under 30 s.
+  const batch = Array.from({ length: 6 }, (_, i) => cand(`r${i}`, i * 60));
+  const store = mergeCandidates(createStore(), batch);
+  assert.equal(groupStops([...store.values()], 300).length, 1);
+  assert.equal(groupStops([...store.values()], 30).length, 6);
+
+  // At 30 s every record is its own stop, so all six are first-and-last and
+  // protected — the store stays over the cap.
+  assert.equal(accumulate(createStore(), batch, 3).size, 6);
+  // At 300 s they are one stop, so the middle records can go and the cap holds.
+  const thinned = accumulate(createStore(), batch, 3, 300);
+  assert.equal(thinned.size, 3);
+  // Thinning must not change the stop count under the window it thinned by.
+  assert.equal(groupStops([...thinned.values()], 300).length, 1);
+  assert.ok(thinned.has('r0') && thinned.has('r5'), 'first and last kept');
+});

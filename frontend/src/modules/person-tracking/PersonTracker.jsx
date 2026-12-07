@@ -42,6 +42,12 @@ import { Link } from 'react-router-dom';
 import { DEMO_FACE, DEMO_SUBJECT_FULL_NAME } from '@/core/demo/demoIdentity';
 import { aiService } from '@/core/services/ai';
 import { accumulate, createStore, formatAgo, staleAgeSec } from './live-session';
+import { PRESENCE_GAP_SEC, buildPresence } from './presence/presence-model';
+import PresenceSummary from './presence/PresenceSummary';
+import LocationTimeline from './presence/LocationTimeline';
+import BlockDrawer from './presence/BlockDrawer';
+import RawRecords from './presence/RawRecords';
+import { formatTime, secondsToHuman, shortTime } from './time-format';
 
 // Drisyam brand orange used as primary accent across the app.
 const ORANGE = '#F7983A';
@@ -50,6 +56,12 @@ const POLL_INTERVAL_MS = 2500;
 
 // Default search window — matches SEARCH_DEFAULT_WINDOW=7d on the service.
 const DEFAULT_WINDOW_DAYS = 7;
+
+// The service's own result cap (journey.py, _DEFAULT_TOP_K). At this many
+// records the window was cut, best matches first, and the list has holes the
+// operator cannot see — so the page has to say so rather than imply the day is
+// complete.
+const SEARCH_RESULT_CAP = 5000;
 
 // ── Demo data ──────────────────────────────────────────────────────────
 // Lets the page tell the full Person-Tracker story (search → sightings →
@@ -89,6 +101,11 @@ function buildDemoSightings(now) {
       sighting_id: `demo-${i}`,
       camera_id: `demo-cam-${s.code}`,
       camera_code: s.name,
+      // Demo stops carry their own site: their codes are display names, not
+      // monitor IDs, so the camera-group lookup can never resolve them and the
+      // presence view would head every demo stop "Site not set" in front of
+      // an audience.
+      site: 'Demo campus',
       started_at: start.toISOString(),
       ended_at: end.toISOString(),
       best_similarity: s.sim,
@@ -275,6 +292,11 @@ export default function PersonTracker() {
             id: c.id,
             name: c.name || c.code || c.monitorId || c.id,
             code: c.monitorId || c.code || '',
+            // The camera's group IS the site label. A sighting comes back from
+            // the AI service, which has no notion of a site, so the page maps
+            // it back by camera code (= monitorId) — the same join the Alerts
+            // page uses.
+            groupName: c.groupName || null,
             // ON for person tracking unless journeyMapping is explicitly false.
             enabled: (c.ai?.journeyMapping ?? c.journeyMapping) !== false,
           }))
@@ -389,12 +411,14 @@ export default function PersonTracker() {
           minSimilarity,
         });
         if (cancelled || liveStoreRef.current.gen !== gen) return;
-        const store = accumulate(liveStoreRef.current.store, res.candidates);
+        // Same window the clustering uses, or thinning could drop a record
+        // that was holding a 300-second stop together.
+        const store = accumulate(liveStoreRef.current.store, res.candidates, undefined, PRESENCE_GAP_SEC);
         liveStoreRef.current = { gen, store };
         // Records kept from earlier polls were matched at whatever strictness
         // was set then; show only those that pass the current one.
         const session = [...store.values()].filter((c) => (c.similarity ?? 0) >= minSimilarity);
-        const clustered = await personTrackerService.clusterSightings(session);
+        const clustered = await personTrackerService.clusterSightings(session, PRESENCE_GAP_SEC);
         if (cancelled || liveStoreRef.current.gen !== gen) return;
         setSearchResult({ ...res, total_matched: session.length });
         setSightings(clustered);          // the whole session, not just the current window
@@ -533,7 +557,7 @@ export default function PersonTracker() {
       setSearchResult(result);
       // Immediately cluster candidates → sightings so the operator sees
       // both views without a second click.
-      const clustered = await personTrackerService.clusterSightings(result.candidates);
+      const clustered = await personTrackerService.clusterSightings(result.candidates, PRESENCE_GAP_SEC);
       setSightings(clustered);
       setPhase('reviewed');
     } catch (e) {
@@ -566,8 +590,11 @@ export default function PersonTracker() {
     }
   }, []);
 
-  const runStitch = useCallback(async () => {
-    if (!sightings.length) return;
+  // `subset` renders one stay's clip from the block drawer; with no argument
+  // it renders the whole journey, which is what the Generate button does.
+  const runStitch = useCallback(async (subset) => {
+    const chosen = subset?.length ? subset : sightings;
+    if (!chosen.length) return;
     setError(null);
     setMapData(null);
     setJob(null);
@@ -579,7 +606,7 @@ export default function PersonTracker() {
       return;
     }
     try {
-      const created = await personTrackerService.createStitchJob(sightings);
+      const created = await personTrackerService.createStitchJob(chosen);
       setJob({ ...created, progress: 0, message: 'queued…' });
     } catch (e) {
       const msg = e.response?.data?.detail || e.message;
@@ -593,6 +620,48 @@ export default function PersonTracker() {
     const set = new Set(sightings.map((s) => s.camera_id));
     return set.size;
   }, [sightings]);
+
+  // camera code (= monitorId) → the camera's group name, which is its site.
+  const siteByCode = useMemo(() => {
+    const m = new Map();
+    for (const c of cameras) if (c.code && c.groupName) m.set(String(c.code), c.groupName);
+    return m;
+  }, [cameras]);
+
+  // site > camera > day > stay. Built from the clusters the service returned
+  // and the raw records they were clustered from, so a stay can show its own
+  // frames without another request.
+  const presence = useMemo(
+    () => buildPresence(sightings, searchResult?.candidates ?? [], {
+      siteOf: (s) => s.site || siteByCode.get(String(s.camera_code)) || null,
+    }),
+    [sightings, searchResult, siteByCode],
+  );
+
+  const [openBlockId, setOpenBlockId] = useState(null);
+  const openBlock = useMemo(
+    () => presence?.blocks.find((b) => b.id === openBlockId) ?? null,
+    [presence, openBlockId],
+  );
+
+  // Demo crops are inline data URIs; real ones resolve through the backend's
+  // snapshot proxy.
+  const resolveCover = useCallback(
+    (block) => block.cover || personTrackerService.snapshotUrl(block.snapshotUri),
+    [],
+  );
+  const resolveFrame = useCallback(
+    (record) => personTrackerService.snapshotUrl(record.snapshot_uri),
+    [],
+  );
+
+  const playBlockClip = useCallback(
+    (block) => {
+      setOpenBlockId(null);        // close the drawer so the render progress is visible
+      runStitch([block.sighting]);
+    },
+    [runStitch],
+  );
 
   const videoUrl  = demoMode
     ? DEMO_VIDEO_URL
@@ -894,7 +963,7 @@ export default function PersonTracker() {
                 <ScanFace size={18} style={{ color: ORANGE }} /> Sightings
               </h2>
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                <Chip>{sightings.length} sighting{sightings.length === 1 ? '' : 's'}</Chip>
+                <Chip>{sightings.length} stay{sightings.length === 1 ? '' : 's'}</Chip>
                 <Chip>{cameraCount} camera{cameraCount === 1 ? '' : 's'}</Chip>
                 <Chip>{searchResult?.total_matched ?? 0} raw matches</Chip>
                 {searchResult?.query_face_quality != null && (
@@ -942,7 +1011,6 @@ export default function PersonTracker() {
           <JourneySummary
             sightings={sightings}
             demoMode={demoMode}
-            searchResult={searchResult}
             live={liveActive}
             liveWindowMs={liveMode ? liveWindowMin * 60 * 1000 : null}
             liveNowMs={liveMode ? liveLastUpdate?.getTime() ?? null : null}
@@ -969,15 +1037,36 @@ export default function PersonTracker() {
                 <PlayCircle size={14} /> Or load a demo investigation instead
               </button>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-              {sightings.map((s) => (
-                <SightingCard key={s.sighting_id} sighting={s} />
-              ))}
-            </div>
-          )}
+          ) : presence ? (
+            <>
+              {/* 1 — the whole search in five numbers */}
+              <PresenceSummary summary={presence.summary} demoMode={demoMode} />
+              {/* 2 and 3 — site > camera > day, each day a bar, each stay a card */}
+              <LocationTimeline
+                sites={presence.sites}
+                onOpen={(b) => setOpenBlockId(b.id)}
+                resolveCover={resolveCover}
+              />
+              {/* the raw matches, closed by default and paged */}
+              <RawRecords
+                records={presence.records}
+                capped={(searchResult?.total_matched ?? 0) >= SEARCH_RESULT_CAP}
+              />
+            </>
+          ) : null}
         </section>
       )}
+
+      {/* 4 — the frames behind one stay */}
+      <BlockDrawer
+        block={openBlock}
+        open={!!openBlock}
+        onClose={() => setOpenBlockId(null)}
+        resolveCover={resolveCover}
+        resolveFrame={resolveFrame}
+        onPlayClip={playBlockClip}
+        stitching={phase === 'stitching'}
+      />
 
       {/* Step 3 — render progress ----------------------------------- */}
       {phase === 'stitching' && job && (
@@ -1073,7 +1162,7 @@ export default function PersonTracker() {
 // `liveWindowMs` / `liveNowMs` are set during live tracking: a stop whose
 // newest record is older than the window (as of the last poll) is labelled
 // "last seen X ago" instead of looking live.
-function JourneySummary({ sightings, demoMode, searchResult, live = false, liveWindowMs = null, liveNowMs = null }) {
+function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null, liveNowMs = null }) {
   const [lightbox, setLightbox] = useState(null); // full-size snapshot viewer
   const summary = useMemo(() => {
     if (!sightings?.length) return null;
@@ -1247,14 +1336,6 @@ function JourneySummary({ sightings, demoMode, searchResult, live = false, liveW
         </div>
       )}
 
-      {/* compact stat strip */}
-      <div className="grid grid-cols-2 gap-px border-t border-line-subtle bg-surface-muted sm:grid-cols-4">
-        <MiniStat label="First seen" value={shortTime(first.started_at)} />
-        <MiniStat label="Last seen" value={shortTime(last.started_at)} />
-        <MiniStat label="Cameras" value={cams} />
-        <MiniStat label="Raw matches" value={searchResult?.total_matched ?? sightings.length} />
-      </div>
-
       {lightbox && <SnapshotLightbox src={lightbox} onClose={() => setLightbox(null)} />}
     </div>
   );
@@ -1309,86 +1390,6 @@ function SnapshotLightbox({ src, onClose }) {
       <span className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full bg-white/10 px-3 py-1 text-caption text-white/80">
         click image to zoom · Esc to close
       </span>
-    </div>
-  );
-}
-
-// Compact stat cell for the timeline footer strip (gap-px on a slate bg draws
-// the hairline dividers between cells).
-function MiniStat({ label, value }) {
-  return (
-    <div className="bg-surface px-3 py-2.5 text-center">
-      <div className="text-micro font-semibold uppercase tracking-wide text-fg-subtle">{label}</div>
-      <div className="mt-0.5 text-body font-bold text-fg tabular-nums">{value}</div>
-    </div>
-  );
-}
-
-// Color-code the match strength so strong hits read green at a glance.
-function matchTone(pct) {
-  if (pct >= 80) return 'bg-success';
-  if (pct >= 60) return 'bg-warning';
-  return 'bg-slate-500';
-}
-
-function SightingCard({ sighting }) {
-  const started = formatTime(sighting.started_at);
-  const dur = secondsToHuman(secondsBetween(sighting.started_at, sighting.ended_at));
-  const cam = sighting.camera_name || sighting.camera_code || sighting.camera_id?.slice(0, 8) || '?';
-  const pct = Math.round((sighting.best_similarity || 0) * 100);
-  // The real matched-face crop: a demo cover, else the backend snapshot
-  // proxy resolving `best_snapshot_uri`. null → graceful placeholder tile.
-  const cover = sighting.cover || personTrackerService.snapshotUrl(sighting.best_snapshot_uri);
-  const [imgState, setImgState] = useState(cover ? 'loading' : 'none'); // loading|ok|error|none
-  const [open, setOpen] = useState(false); // full-size lightbox
-
-  return (
-    <div className="group overflow-hidden rounded-xl border border-line bg-surface shadow-sm transition duration-200 hover:-translate-y-0.5 hover:border-brand-line hover:shadow-lg">
-      <div className="relative aspect-video overflow-hidden bg-slate-900">
-        {cover && imgState !== 'error' ? (
-          <>
-            <img
-              src={cover}
-              alt={`Match on ${cam}`}
-              loading="lazy"
-              onClick={() => setOpen(true)}
-              onLoad={() => setImgState('ok')}
-              onError={() => setImgState('error')}
-              className={`h-full w-full cursor-zoom-in object-cover transition duration-300 group-hover:scale-[1.03] ${
-                imgState === 'ok' ? 'opacity-100' : 'opacity-0'
-              }`}
-            />
-            {imgState === 'loading' && <div className="absolute inset-0 animate-pulse bg-slate-800" />}
-          </>
-        ) : (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-slate-800 to-slate-900 text-fg-muted">
-            <CameraIcon size={22} className="mb-1" />
-            <span className="text-small">No snapshot</span>
-          </div>
-        )}
-
-        {/* match-strength pill */}
-        <span
-          className={`absolute right-2 top-2 inline-flex items-center rounded-full ${matchTone(pct)} px-2 py-0.5 text-caption font-bold text-white shadow-md ring-1 ring-white/25`}
-        >
-          {pct}% match
-        </span>
-
-        {/* camera label over a readability gradient */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent px-2.5 pb-2 pt-6">
-          <span className="inline-flex items-center gap-1.5 text-small font-semibold text-white drop-shadow">
-            <CameraIcon size={12} /> {cam}
-          </span>
-        </div>
-      </div>
-      <div className="flex items-center justify-between px-3 py-2.5 text-small">
-        <span className="inline-flex items-center gap-1.5 text-fg-secondary">
-          <Clock3 size={12} className="text-fg-subtle" /> {started}
-        </span>
-        <span className="font-medium text-fg-subtle">{dur}</span>
-      </div>
-
-      {open && <SnapshotLightbox src={cover} onClose={() => setOpen(false)} />}
     </div>
   );
 }
@@ -1448,39 +1449,4 @@ function UncoordinatedList({ stops }) {
       {missing.map((s) => s.name || s.camera_name || s.camera_code || s.camera_id).join(', ')}
     </div>
   );
-}
-
-function formatTime(iso) {
-  if (!iso) return '—';
-  try {
-    return new Date(iso).toLocaleString();
-  } catch {
-    return iso;
-  }
-}
-
-// Compact clock time (e.g. "10:42 AM") for the at-a-glance summary tiles.
-function shortTime(iso) {
-  if (!iso) return '—';
-  try {
-    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  } catch {
-    return iso;
-  }
-}
-
-function secondsBetween(a, b) {
-  try {
-    return Math.max(0, (new Date(b) - new Date(a)) / 1000);
-  } catch {
-    return 0;
-  }
-}
-
-function secondsToHuman(s) {
-  if (!s) return '0s';
-  if (s < 60) return `${Math.round(s)}s`;
-  const m = Math.floor(s / 60);
-  const r = Math.round(s - m * 60);
-  return `${m}m ${r}s`;
 }
