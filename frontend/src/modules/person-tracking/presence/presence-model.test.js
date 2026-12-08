@@ -9,6 +9,7 @@ import { groupStops } from '../live-session.js';
 import {
   BREAK_GAP_SEC,
   NO_SITE,
+  SERIES_SLOTS,
   PRESENCE_GAP_SEC,
   buildPresence,
   countBreaks,
@@ -99,8 +100,8 @@ test('PRESENCE_GAP_SEC renders that same day as ten blocks or fewer, one snapsho
 
   assert.ok(model.summary.blockCount <= 10, `expected <= 10 blocks, got ${model.summary.blockCount}`);
   assert.equal(model.summary.locationCount, 1);
-  assert.equal(model.sites.length, 1);
-  assert.equal(model.sites[0].cameras[0].days.length, 1, 'one calendar day');
+  assert.equal(model.days.length, 1, 'one calendar day');
+  assert.equal(model.days[0].cameras.length, 1);
 
   for (const b of model.blocks) {
     assert.ok(b.snapshotUri, 'every block has exactly one cover snapshot');
@@ -178,7 +179,7 @@ test('a stay of one or two frames is its own filmstrip', () => {
 
 // ── grouping ────────────────────────────────────────────────────────────────
 
-test('blocks nest as site > camera > day', () => {
+test('blocks group by day, oldest first, with every camera on the same day', () => {
   const recs = [
     cand(DAY_START, { cam: 'cam-a' }),
     cand(DAY_START + 10_000, { cam: 'cam-a' }),
@@ -189,20 +190,51 @@ test('blocks nest as site > camera > day', () => {
   const model = buildPresence(sightings, recs, {
     siteOf: (s) => (s.camera_code === 'GATE-01' ? 'Head office' : 'Warehouse'),
   });
-  assert.deepEqual(model.sites.map((s) => s.site), ['Head office', 'Warehouse']);
-  const gate = model.sites[0].cameras[0];
-  assert.equal(gate.cameraLabel, 'Main Gate');
-  assert.equal(gate.days.length, 2);
-  assert.ok(gate.days[0].day < gate.days[1].day, 'days read oldest first');
+  assert.equal(model.days.length, 2);
+  assert.ok(model.days[0].day < model.days[1].day, 'days read oldest first');
+  // Day one holds both cameras: that is the whole point of grouping by day.
+  assert.deepEqual(model.days[0].cameras.map((c) => c.cameraLabel), ['Main Gate', 'Back Door']);
+  assert.deepEqual(model.days[1].cameras.map((c) => c.cameraLabel), ['Main Gate']);
   assert.equal(model.summary.locationCount, 2);
+  assert.equal(model.summary.dayCount, 2);
 });
 
-test('a camera with no site sinks below the real ones and says so', () => {
+test("a day's stays read in the order they happened, across cameras", () => {
+  const recs = [
+    cand(DAY_START, { cam: 'cam-a' }),                   // gate first
+    cand(DAY_START + 3_600_000, { cam: 'cam-b' }),       // back door an hour later
+    cand(DAY_START + 7_200_000, { cam: 'cam-a' }),       // back at the gate
+  ];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.deepEqual(
+    model.days[0].blocks.map((b) => b.cameraLabel),
+    ['Main Gate', 'Back Door', 'Main Gate'],
+  );
+  // A camera keeps one colour slot wherever it reappears in the day.
+  const slots = new Map(model.days[0].blocks.map((b) => [b.cameraLabel, b.colorIndex]));
+  assert.equal(slots.get('Main Gate'), 0);
+  assert.equal(slots.get('Back Door'), 1);
+});
+
+test('a camera with no site still names its stays, and the site count ignores it', () => {
   const recs = [cand(DAY_START, { cam: 'cam-a' }), cand(DAY_START, { cam: 'cam-b' })];
   const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {
     siteOf: (s) => (s.camera_code === 'DOOR-02' ? 'Warehouse' : null),
   });
-  assert.deepEqual(model.sites.map((s) => s.site), ['Warehouse', NO_SITE]);
+  assert.deepEqual(model.days[0].cameras.map((c) => c.site).sort(), [NO_SITE, 'Warehouse']);
+  // One real site: NO_SITE is a gap in setup, not a place to count.
+  assert.equal(model.summary.siteCount, 1);
+});
+
+test('colour slots run out rather than repeat: the fifth camera shares the neutral one', () => {
+  const recs = [];
+  for (let i = 0; i < 6; i += 1) recs.push(cand(DAY_START + i * 3_600_000, { cam: `cam-${i}` }));
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  const slots = model.days[0].blocks.map((b) => b.colorIndex);
+  assert.deepEqual(slots.slice(0, SERIES_SLOTS), [0, 1, 2, 3]);
+  // Not 0 again: cycling would show two different cameras in one colour and
+  // claim they were the same place.
+  assert.deepEqual(slots.slice(SERIES_SLOTS), [-1, -1]);
 });
 
 test('total time seen adds the stays up and does not count the hours away', () => {

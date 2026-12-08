@@ -44,7 +44,7 @@ import { aiService } from '@/core/services/ai';
 import { accumulate, createStore, formatAgo, staleAgeSec } from './live-session';
 import { PRESENCE_GAP_SEC, buildPresence } from './presence/presence-model';
 import PresenceSummary from './presence/PresenceSummary';
-import LocationTimeline from './presence/LocationTimeline';
+import DayTimeline from './presence/DayTimeline';
 import BlockDrawer from './presence/BlockDrawer';
 import RawRecords from './presence/RawRecords';
 import { formatTime, secondsToHuman, shortTime } from './time-format';
@@ -663,6 +663,16 @@ export default function PersonTracker() {
     [runStitch],
   );
 
+  // One day's stays, in the order they happened — the journey for that day
+  // rather than the whole search, which is what the top-level Play does.
+  const playDayClip = useCallback(
+    (day) => {
+      setOpenBlockId(null);
+      runStitch(day.blocks.map((b) => b.sighting));
+    },
+    [runStitch],
+  );
+
   const videoUrl  = demoMode
     ? DEMO_VIDEO_URL
     : (job?.job_id ? personTrackerService.videoUrl(job.job_id) : null);
@@ -1041,11 +1051,14 @@ export default function PersonTracker() {
             <>
               {/* 1 — the whole search in five numbers */}
               <PresenceSummary summary={presence.summary} demoMode={demoMode} />
-              {/* 2 and 3 — site > camera > day, each day a bar, each stay a card */}
-              <LocationTimeline
-                sites={presence.sites}
+              {/* 2 and 3 — a day at a time: one bar carrying every camera, then
+                  the stays in the order they happened */}
+              <DayTimeline
+                days={presence.days}
                 onOpen={(b) => setOpenBlockId(b.id)}
                 resolveCover={resolveCover}
+                onPlayDay={playDayClip}
+                stitching={phase === 'stitching'}
               />
               {/* the raw matches, closed by default and paged */}
               <RawRecords

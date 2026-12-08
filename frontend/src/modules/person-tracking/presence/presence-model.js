@@ -1,6 +1,6 @@
 /**
- * Presence model — turns sightings + their raw records into the nested view
- * the results step renders: site > camera > day > block.
+ * Presence model — turns sightings + their raw records into the view the
+ * results step renders: day > stays, in the order they happened.
  *
  * Why this exists: the service clusters candidates into sightings with a gap
  * window, and the page used to leave that window unset. The service default is
@@ -30,6 +30,12 @@ export const FILMSTRIP_SLICE_SEC = 600;
 
 // Raw records are shown a page at a time behind "Show all records".
 export const RECORDS_PAGE_SIZE = 100;
+
+// How many cameras on one day's bar can carry their own colour. Four is not a
+// taste decision: past it there is no fifth hue that stays apart from the other
+// four for a red/green-blind viewer at a lightness that also clears 3:1 on the
+// bar's own background. Cameras past the fourth share the neutral slot.
+export const SERIES_SLOTS = 4;
 
 // Label for a camera whose site we cannot resolve. A camera reaches this page
 // through the AI service, which carries no site; the page maps it back by
@@ -180,37 +186,64 @@ export function buildPresence(sightings, candidates = [], { siteOf } = {}) {
     };
   });
 
-  // site > camera > day, each level chronological so it reads the same way as
-  // the movement timeline above it.
-  const sites = new Map();
+  // Colour slots follow the camera, in the order the person first reached one —
+  // never by how long they stayed. Ranking by magnitude would repaint every
+  // camera whenever a filter changed the set, so the same door would be a
+  // different colour on two searches of the same week.
+  const cameraOrder = [];
+  for (const b of [...blocks].sort((x, y) => x.startMs - y.startMs)) {
+    if (!cameraOrder.includes(b.cameraKey)) cameraOrder.push(b.cameraKey);
+  }
   for (const b of blocks) {
-    if (!sites.has(b.site)) sites.set(b.site, new Map());
-    const cams = sites.get(b.site);
-    if (!cams.has(b.cameraKey)) cams.set(b.cameraKey, { cameraKey: b.cameraKey, cameraLabel: b.cameraLabel, days: new Map() });
-    const cam = cams.get(b.cameraKey);
-    const day = dayKey(b.startMs);
-    if (!cam.days.has(day)) cam.days.set(day, []);
-    cam.days.get(day).push(b);
+    const slot = cameraOrder.indexOf(b.cameraKey);
+    // -1 is the shared neutral slot. The legend still names the camera and
+    // every stay carries it as text, so nothing rests on telling two greys
+    // apart — the colour is a second channel here, not the only one.
+    b.colorIndex = slot < SERIES_SLOTS ? slot : -1;
   }
 
-  const siteList = [...sites.entries()]
-    .map(([site, cams]) => ({
-      site,
-      cameras: [...cams.values()]
-        .map((cam) => ({
-          cameraKey: cam.cameraKey,
-          cameraLabel: cam.cameraLabel,
-          days: [...cam.days.entries()]
-            .sort(([a], [b]) => (a < b ? -1 : 1))
-            .map(([day, dayBlocks]) => {
-              const ordered = [...dayBlocks].sort((a, b) => a.startMs - b.startMs);
-              return { day, blocks: ordered, axis: dayAxis(ordered), seenSec: ordered.reduce((n, b) => n + b.durationSec, 0) };
-            }),
-        }))
-        .sort((a, b) => a.cameraLabel.localeCompare(b.cameraLabel)),
-    }))
-    // A camera with no site sinks to the bottom: it is a gap in setup, not a place.
-    .sort((a, b) => (a.site === NO_SITE ? 1 : b.site === NO_SITE ? -1 : a.site.localeCompare(b.site)));
+  // day > stays, every camera on the same bar, in the order they happened.
+  // The question an operator actually asks is "where did they go after the
+  // gate", and that is a sentence about one day across cameras — not a
+  // separate history per door, which is what grouping by camera produced.
+  const dayMap = new Map();
+  for (const b of blocks) {
+    const k = dayKey(b.startMs);
+    if (!dayMap.has(k)) dayMap.set(k, []);
+    dayMap.get(k).push(b);
+  }
+
+  const days = [...dayMap.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([day, dayBlocks]) => {
+      const ordered = [...dayBlocks].sort((a, b) => a.startMs - b.startMs);
+      // Legend entries in the order the cameras appear, so reading down the
+      // legend walks the day in the same direction as the bar.
+      const cams = new Map();
+      for (const b of ordered) {
+        if (!cams.has(b.cameraKey)) {
+          cams.set(b.cameraKey, {
+            cameraKey: b.cameraKey,
+            cameraLabel: b.cameraLabel,
+            site: b.site,
+            colorIndex: b.colorIndex,
+            stays: 0,
+            seenSec: 0,
+          });
+        }
+        const cam = cams.get(b.cameraKey);
+        cam.stays += 1;
+        cam.seenSec += b.durationSec;
+      }
+      return {
+        day,
+        startMs: ordered[0].startMs,
+        blocks: ordered,
+        axis: dayAxis(ordered),
+        seenSec: ordered.reduce((n, b) => n + b.durationSec, 0),
+        cameras: [...cams.values()],
+      };
+    });
 
   const allRecords = [...byCamera.values()].flat().sort((a, b) => a.t - b.t).map((x) => x.c);
 
@@ -219,14 +252,15 @@ export function buildPresence(sightings, candidates = [], { siteOf } = {}) {
       firstSeenMs: Math.min(...blocks.map((b) => b.startMs)),
       lastSeenMs: Math.max(...blocks.map((b) => b.endMs)),
       locationCount: new Set(blocks.map((b) => b.cameraKey)).size,
-      siteCount: siteList.filter((s) => s.site !== NO_SITE).length,
+      siteCount: new Set(blocks.filter((b) => b.site !== NO_SITE).map((b) => b.site)).size,
+      dayCount: days.length,
       // Time the person was actually in view: the stays added up, NOT the span
       // from first to last, which would also count the hours they were away.
       totalSeenSec: blocks.reduce((n, b) => n + b.durationSec, 0),
       blockCount: blocks.length,
       recordCount: allRecords.length,
     },
-    sites: siteList,
+    days,
     blocks,
     records: allRecords,
   };
