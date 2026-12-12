@@ -15,6 +15,7 @@ router.use(requireAiCapability);   // PersonTracker is an AI+VMS feature (Basic 
 // ...and one of the search/track pages must be switched on for the account.
 router.use(requireFeature('person_search', 'person_tracker', 'journey_map'));
 
+router.post  ('/query',                    pt.createQuery);
 router.post  ('/search',                   pt.search);
 router.post  ('/sightings/cluster',        pt.clusterSightings);
 router.post  ('/stitch',                   pt.createStitchJob);

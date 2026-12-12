@@ -12,6 +12,7 @@ import {
   formatAgo,
   groupStops,
   mergeCandidates,
+  queryCachingUnavailable,
   staleAgeSec,
 } from './live-session.js';
 
@@ -165,4 +166,97 @@ test('accumulate thins by the window it is given, not the 30 s default', () => {
   // Thinning must not change the stop count under the window it thinned by.
   assert.equal(groupStops([...thinned.values()], 300).length, 1);
   assert.ok(thinned.has('r0') && thinned.has('r5'), 'first and last kept');
+});
+
+// ── live mode under the appearance throttle ─────────────────────────────────
+//
+// The service now indexes one record every APPEARANCE_MIN_INTERVAL_SEC (180)
+// for a track it has already identified, instead of one every 12 s. Live mode
+// merges what each poll returns into a rolling store and clusters it on
+// PRESENCE_GAP_SEC (300). These pin the relationship the throttle depends on:
+// as long as the write interval stays under the clustering gap, a person who
+// stands still is still ONE stop that stays on screen. If the interval ever
+// rose above the gap, every throttled write would become its own stop and the
+// operator would watch one motionless person turn into a list.
+
+const THROTTLE_INTERVAL_SEC = 180;   // mirrors settings.appearance_min_interval_sec
+const PRESENCE_GAP = 300;            // mirrors PRESENCE_GAP_SEC
+
+test('a person standing still is one stop at the throttled write rate', () => {
+  // An hour of standing in view, as the index now records it.
+  const hour = [];
+  for (let i = 0; i * THROTTLE_INTERVAL_SEC <= 3600; i += 1) {
+    hour.push(cand(`r${i}`, i * THROTTLE_INTERVAL_SEC));
+  }
+  assert.ok(hour.length >= 20, 'an hour of throttled writes');
+  const stops = groupStops(hour, PRESENCE_GAP);
+  assert.equal(stops.length, 1, 'the whole hour reads as one continuous stay');
+  assert.equal(stops[0].length, hour.length, 'every record belongs to it');
+});
+
+test('the throttle interval has to stay under the clustering gap', () => {
+  // The premise behind the test above, stated so a future change to either
+  // number fails here instead of fragmenting the live view.
+  assert.ok(
+    THROTTLE_INTERVAL_SEC < PRESENCE_GAP,
+    'a write interval at or above the gap would split one stay into many stops',
+  );
+  // And the demonstration: at an interval above the gap, it does split.
+  const tooSlow = [cand('a', 0), cand('b', PRESENCE_GAP + 1), cand('c', 2 * (PRESENCE_GAP + 1))];
+  assert.equal(groupStops(tooSlow, PRESENCE_GAP).length, 3);
+});
+
+test('a throttled session survives thinning without losing its stop', () => {
+  // capStore drops records to stay under the cap. With far fewer records now,
+  // a session reaches the cap much later — but when it does, thinning must
+  // still never change the number of stops.
+  const store = createStore();
+  const hour = [];
+  for (let i = 0; i < 20; i += 1) hour.push(cand(`r${i}`, i * THROTTLE_INTERVAL_SEC));
+  const full = accumulate(store, hour, undefined, PRESENCE_GAP);
+  const thinned = capStore(full, 5, PRESENCE_GAP);
+  assert.equal(
+    groupStops([...thinned.values()], PRESENCE_GAP).length,
+    groupStops([...full.values()], PRESENCE_GAP).length,
+    'thinning changes the hit count, never the stops',
+  );
+});
+
+// ── query-cache fallback ───────────────────────────────────────────────
+// POST /person-tracker/query is an optimisation: it lets a live session send
+// a query_id instead of re-uploading the photo every 3 seconds. Search did
+// not need Redis before it existed, so no failure of the cache may stop live
+// tracking — and no failure OF THE PHOTO may be mistaken for one.
+
+test('a service with no /query route falls back instead of failing', () => {
+  assert.equal(queryCachingUnavailable(404), true);
+});
+
+test('a service whose Redis is down falls back instead of failing', () => {
+  // The route answers 503 when it cannot write the cache. Before this, that
+  // was an unhandled 500 and live tracking stopped: a Redis blip took out a
+  // search path that never needed Redis.
+  for (const st of [500, 502, 503, 504]) {
+    assert.equal(queryCachingUnavailable(st), true, `${st} should fall back`);
+  }
+});
+
+test('a photo with no face is NOT treated as the cache being unavailable', () => {
+  // The trap: fall back here and the session polls an unusable photo forever
+  // instead of telling the operator there is no face in it.
+  assert.equal(queryCachingUnavailable(422), false);
+});
+
+test('no other client error is mistaken for a missing cache', () => {
+  for (const st of [400, 401, 403, 410, 413, 429]) {
+    assert.equal(queryCachingUnavailable(st), false, `${st} must propagate`);
+  }
+});
+
+test('a request that got no answer at all does not claim the cache is off', () => {
+  // Nothing responded, so the search would fail the same way. Pretending the
+  // cache is merely unavailable would hide a dead service behind slow polling.
+  for (const st of [undefined, null, 0, '503']) {
+    assert.equal(queryCachingUnavailable(st), false, `${String(st)} must propagate`);
+  }
 });

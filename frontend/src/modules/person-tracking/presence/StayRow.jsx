@@ -9,7 +9,7 @@ import { useState } from 'react';
 import { Camera as CameraIcon, ChevronRight, Images, PauseCircle } from 'lucide-react';
 
 import { seriesClass } from './series-color';
-import { NO_SITE } from './presence-model';
+import { NO_SITE, placeLabel, saveDelaySec } from './presence-model';
 import { secondsToHuman, shortTime } from '../time-format';
 
 export default function StayRow({ block, cover, onOpen }) {
@@ -20,12 +20,21 @@ export default function StayRow({ block, cover, onOpen }) {
   // A stay built from one frame has no measurable length. Saying "0s" invites
   // the reader to think the camera recorded nothing; saying what it is does not.
   const length = block.durationSec > 0 ? secondsToHuman(block.durationSec) : 'single frame';
+  // Shown only when the index lagged the camera enough to matter: a stay the
+  // operator could not have found at the time it happened. Silent otherwise, so
+  // the common case stays one time rather than two identical ones.
+  const delaySec = saveDelaySec(block);
+  const savedIso = delaySec != null ? new Date(block.savedAtMs).toISOString() : null;
 
   return (
     <button
       type="button"
       onClick={() => onOpen(block)}
-      aria-label={`${block.cameraLabel}, ${shortTime(startIso)} to ${shortTime(endIso)}, ${length}. Open the frames for this stay.`}
+      aria-label={
+        `${placeLabel(block.site, block.cameraLabel)}, ${shortTime(startIso)} to ${shortTime(endIso)}, ${length}.`
+        + (savedIso ? ` Captured ${shortTime(startIso)}, searchable from ${shortTime(savedIso)}.` : '')
+        + ' Open the frames for this stay.'
+      }
       className="group flex w-full items-center gap-4 rounded-xl border border-line bg-surface px-3.5 py-3 text-left transition hover:border-brand-line hover:bg-brand-soft/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
     >
       {/* when */}
@@ -66,6 +75,15 @@ export default function StayRow({ block, cover, onOpen }) {
         <span className="mt-0.5 block truncate text-caption text-fg-muted">
           {block.site === NO_SITE ? 'not in a camera group' : block.site} · {pct}% match
         </span>
+        {savedIso && (
+          <span
+            className="mt-0.5 block truncate text-caption text-warning-ink"
+            title={`This stay reached the search index ${secondsToHuman(delaySec)} after the camera saw it, `
+                 + 'so a search run in between could not have found it.'}
+          >
+            captured {shortTime(startIso)} · appeared {shortTime(savedIso)}
+          </span>
+        )}
       </span>
 
       {/* how long, and what is hidden inside it */}

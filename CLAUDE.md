@@ -22,3 +22,12 @@ frontend = React/Vite (`frontend/`), AI = FastAPI (`ai/face-service`, plus
   CI/CD setup status and open decisions: skill `drishyam-cicd-setup`.
   Human docs: `docs/DEPLOYMENT.md`.
 - Never rename compose **service** names; code and env depend on them.
+
+## Backend validation
+
+- A **new** Express route that takes a body or query gets a Joi schema in
+  `backend/src/validations/<domain>.validation.js`, wired as `validate(schema)` in the
+  route (see `auth.routes.js`). State the allowed values — `.valid('low','high')` — not
+  just the types: a value nothing rejects gets stored and read as wrong behaviour later.
+  Do **not** retrofit existing routes; a schema stricter than what the frontend already
+  sends turns a working request into a 400.

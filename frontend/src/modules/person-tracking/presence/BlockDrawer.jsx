@@ -13,7 +13,7 @@ import { useState } from 'react';
 import { Camera as CameraIcon, PauseCircle, PlayCircle } from 'lucide-react';
 
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/core/ui/sheet';
-import { sampleFilmstrip } from './presence-model';
+import { sampleFilmstrip, saveDelaySec } from './presence-model';
 import { formatTime, secondsToHuman, shortDay, shortTime } from '../time-format';
 
 function Frame({ record, src, label, onZoom }) {
@@ -72,6 +72,16 @@ export default function BlockDrawer({ block, open, onClose, resolveFrame, resolv
               ? `${shortTime(new Date(block.startMs).toISOString())} → ${shortTime(new Date(block.endMs).toISOString())} · ${secondsToHuman(block.durationSec)}`
               : `${shortTime(new Date(block.startMs).toISOString())} · a single frame`}
           </SheetDescription>
+          {saveDelaySec(block) != null && (
+            // The drawer has room to say why two times are shown, where the row
+            // only has room to show them.
+            <p className="mt-2 rounded-md border border-warning-line bg-warning-soft px-2.5 py-1.5 text-caption text-warning-ink">
+              captured {shortTime(new Date(block.startMs).toISOString())} ·
+              {' '}appeared {shortTime(new Date(block.savedAtMs).toISOString())} — the index was
+              {' '}{secondsToHuman(saveDelaySec(block))} behind the camera, so a search run in
+              {' '}between would not have found this stay.
+            </p>
+          )}
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-fg-muted">
             <span>{block.site}</span>
             <span>·</span>

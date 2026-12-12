@@ -40,8 +40,8 @@ export default function RawRecords({ records, capped }) {
         <div className="border-t border-line-subtle">
           {capped && (
             <p className="border-b border-warning-line bg-warning-soft px-4 py-2 text-small text-warning-ink">
-              The search returned its maximum of {records.length} records, best matches first. Lower-scoring
-              sightings were left out, so this list is not the whole window.
+              The search hit its limit, so these {records.length} records are the best matches it
+              reached — not every record in the window. Lower-scoring sightings were left out.
             </p>
           )}
           <div className="max-h-96 overflow-auto">

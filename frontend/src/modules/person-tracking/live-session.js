@@ -145,3 +145,23 @@ export function formatAgo(sec) {
   const h = Math.floor(m / 60);
   return `${h}h ${m - h * 60}m`;
 }
+
+
+/**
+ * Whether a failed POST /person-tracker/query means "stop asking for ids and
+ * send the photo on every search instead".
+ *
+ * True for a service that cannot hand out ids at all: 404 (an older
+ * smart-cam-ai with no such route) or any 5xx (its Redis is down, so there is
+ * nowhere to cache). Both are failures of an OPTIMISATION — search worked
+ * without Redis before this cache existed — so neither may take live tracking
+ * down with it.
+ *
+ * False for every other 4xx, which is about the photo that was sent: 422 is
+ * "no face in it". Falling back there would poll an unusable photo forever
+ * instead of telling the operator. False with no status too: nothing answered,
+ * so the search itself would fail the same way and the session should stop.
+ */
+export function queryCachingUnavailable(status) {
+  return status === 404 || (typeof status === 'number' && status >= 500);
+}

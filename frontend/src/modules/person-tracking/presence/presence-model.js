@@ -22,7 +22,43 @@ export const PRESENCE_GAP_SEC = 300;
 // Inside one stay, a quiet spell this long is worth telling the operator about:
 // it is where a stay could hide a short absence. Shown as "n breaks", never
 // used to split the stay.
-export const BREAK_GAP_SEC = 60;
+// A gap inside one stay wide enough to mean something happened — the person
+// stood out of sight, or the camera lost them — rather than the index simply
+// not having written for a while.
+//
+// This was 60 s, which was right when every re-check of an identified track
+// wrote a record. The service now writes one every APPEARANCE_MIN_INTERVAL_SEC
+// (180) for a track it has already identified, so at 60 s a person standing
+// perfectly still reported a break every three minutes. Above that interval,
+// the regular writes are invisible and only a real absence counts.
+//
+// Must stay below PRESENCE_GAP_SEC (300): a gap wider than that ends the stay
+// instead of marking a break in it. Mirrors journey_block_break_gap_sec.
+export const BREAK_GAP_SEC = 240;
+
+// A record is captured, then written to the search index a moment later. Past
+// this much lag the two are different facts worth showing separately: a search
+// run at 14:03 cannot return a 14:02 sighting that lands at 14:06, and an
+// operator reading only the capture time sees that absence as the person not
+// being there. Below it, the gap is pipeline noise and one time is clearer.
+// Mirrors the service's journey_save_delay_notice_sec.
+export const SAVE_DELAY_NOTICE_SEC = 30;
+
+/**
+ * Seconds between a stay being captured and becoming searchable, or null when
+ * there is nothing worth saying: no save time recorded (older records), or a
+ * lag inside SAVE_DELAY_NOTICE_SEC.
+ *
+ * A negative delay means a camera clock ahead of ours, not a record saved
+ * before it happened — reported as null rather than as a time going backwards.
+ */
+export function saveDelaySec(block, thresholdSec = SAVE_DELAY_NOTICE_SEC) {
+  const saved = block?.savedAtMs;
+  const captured = block?.startMs;
+  if (saved == null || captured == null) return null;
+  const delay = Math.round((saved - captured) / 1000);
+  return delay > thresholdSec ? delay : null;
+}
 
 // The filmstrip takes one frame per slice, so a long stay is a readable strip
 // rather than a thousand near-identical crops.
@@ -43,16 +79,55 @@ export const SERIES_SLOTS = 4;
 // tenant's) gets this rather than a guessed site.
 export const NO_SITE = 'Site not set';
 
+/**
+ * "Site > Camera" on one line — the place first, so a reader going down a list
+ * of stays sees where before which lens. One formatter for every surface that
+ * names a stop (stay rows, timeline bars, the printable report), so the shape
+ * cannot drift between them. A camera whose site never resolved reads as its
+ * own name rather than carrying a placeholder.
+ */
+export const placeLabel = (site, camera) => (
+  site && site !== NO_SITE ? `${site} > ${camera}` : camera
+);
+
 const ms = (iso) => {
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : null;
 };
 
+/**
+ * The local hour a "day" starts at. 0 = midnight, which is what a calendar
+ * means by a day and what an operator asking "what did they do on Tuesday"
+ * means too.
+ *
+ * It is a named constant rather than an implied midnight because the boundary
+ * is a real decision with a cost: a stay that runs across it belongs to two
+ * days, and a site whose shift runs 22:00-06:00 has every night cut in half by
+ * it. Nothing here moves the boundary to hide that — a crossing stay is kept
+ * whole and flagged (continuesIntoNextDay / continuesFromPreviousDay) so the
+ * row says what happened instead of reading as two shorter visits. Changing
+ * this to 6 would group a night shift onto one row; dayKey, the day anchor and
+ * the crossing flags all follow from here, so they cannot disagree about where
+ * the line is.
+ */
+export const DAY_STARTS_AT_HOUR = 0;
+
 /** Local calendar day of a timestamp, as a sortable key. */
 export function dayKey(msValue) {
   const d = new Date(msValue);
+  // Before the boundary hour, the timestamp belongs to the previous date. At
+  // DAY_STARTS_AT_HOUR = 0 this never fires and the key is the plain local date.
+  if (d.getHours() < DAY_STARTS_AT_HOUR) d.setDate(d.getDate() - 1);
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** The start of the day a timestamp belongs to, by the same boundary. */
+export function dayStartMs(msValue) {
+  const d = new Date(msValue);
+  if (d.getHours() < DAY_STARTS_AT_HOUR) d.setDate(d.getDate() - 1);
+  d.setHours(DAY_STARTS_AT_HOUR, 0, 0, 0);
+  return d.getTime();
 }
 
 /**
@@ -130,6 +205,94 @@ export function dayAxis(blocks) {
   return { startMs, endMs };
 }
 
+/**
+ * `hours` hour-marks after `fromMs`, walking the local clock one hour at a time.
+ *
+ * One `setHours(getHours() + n)` would be shorter and is wrong on the day a
+ * zone springs forward: 02:00 does not exist, so counting 1-by-1 from midnight
+ * reaches 13:00 on the twelfth step while `setHours(+12)` names 12:00. Walking
+ * is what makes this the exact inverse of hoursIntoDay below, which is the only
+ * property the axis needs: every mark it produces is a real local hour, and no
+ * block can land outside the range built from its own offsets. India has no DST,
+ * so this costs nothing there and stops being a trap the day a tenant elsewhere
+ * is added.
+ */
+export function addLocalHours(fromMs, hours) {
+  const d = new Date(fromMs);
+  const step = hours < 0 ? -1 : 1;
+  for (let i = 0; i < Math.abs(hours); i += 1) d.setHours(d.getHours() + step);
+  return d.getTime();
+}
+
+/**
+ * Whole hour-marks from a day's start to `t`.
+ *
+ * Written as the walk back from addLocalHours so the two are inverse by
+ * construction rather than by argument. Dividing the elapsed ms by an hour
+ * happens to agree with it from a local-midnight anchor, DST days included, but
+ * only while addLocalHours walks too — and a reader cannot see that from the
+ * division. Can exceed 24: a stay running past midnight is 24-something hours
+ * into its own day, not back at zero.
+ */
+export function hoursIntoDay(dayStart, t) {
+  const d = new Date(dayStart);
+  let h = 0;
+  while (d.getTime() <= t) {
+    d.setHours(d.getHours() + 1);
+    h += 1;
+  }
+  return h - 1;
+}
+
+/** As above, rounded up: the first hour mark at or after `t`. */
+function hoursIntoDayCeil(dayStart, t) {
+  const floor = hoursIntoDay(dayStart, t);
+  return addLocalHours(dayStart, floor) === t ? floor : floor + 1;
+}
+
+/**
+ * One axis shared by every day in the result, as hours from a day's own start.
+ *
+ * dayAxis() gives each day its own range, so every bar fills its whole row and
+ * a two-hour day draws the same size as a nine-hour one. At one day that is
+ * harmless. At seven it makes the shortest day look like the longest, which is
+ * the opposite of what a bar is for — so collapsed days, the ones being
+ * compared, are drawn on this instead.
+ *
+ * It spans only the hours the result actually uses. Padding to 00:00-24:00
+ * would be simpler and would waste most of a 9-to-6 site's bar on empty night,
+ * squeezing the working day into the middle third.
+ *
+ * Returned as hour offsets, not timestamps, because the comparison is between
+ * times of day on different dates: 09:00 Monday and 09:00 Wednesday have to
+ * land in the same place. `endHour` may exceed 24 where a stay crosses
+ * midnight, which widens the window rather than wrapping the stay around.
+ */
+export function resultAxis(days) {
+  let startHour = Infinity;
+  let endHour = -Infinity;
+  for (const day of days || []) {
+    for (const b of day.blocks) {
+      startHour = Math.min(startHour, hoursIntoDay(day.dayStartMs, b.startMs));
+      endHour = Math.max(endHour, hoursIntoDayCeil(day.dayStartMs, b.endMs));
+    }
+  }
+  if (!Number.isFinite(startHour)) return { startHour: 0, endHour: 1, hours: 1 };
+  if (endHour <= startHour) endHour = startHour + 1;      // an instant still needs an hour to be drawn in
+  return { startHour, endHour, hours: endHour - startHour };
+}
+
+/**
+ * The shared axis as real timestamps for one day, so a block's geometry is the
+ * same arithmetic whichever axis it is drawn on.
+ */
+export function axisForDay(day, axis) {
+  return {
+    startMs: addLocalHours(day.dayStartMs, axis.startHour),
+    endMs: addLocalHours(day.dayStartMs, axis.endHour),
+  };
+}
+
 const cameraLabelOf = (s) => s.camera_name || s.camera_code || 'Unnamed camera';
 
 /**
@@ -141,10 +304,26 @@ const cameraLabelOf = (s) => s.camera_name || s.camera_code || 'Unnamed camera';
  * camera the spans cannot overlap and the owner is unambiguous.
  *
  * `siteOf(sighting)` resolves a site label; anything it cannot answer becomes
- * NO_SITE. Returns null when there is nothing to show, so a caller can render
- * its own empty state.
+ * NO_SITE. `cameraNameOf(sighting)` resolves the camera's configured name —
+ * a sighting arrives from the AI service carrying a camera code, not a name,
+ * so without it a stay is headed by a monitor ID. Both are optional; the
+ * sighting's own fields are the fallback. Returns null when there is nothing
+ * to show, so a caller can render its own empty state.
  */
-export function buildPresence(sightings, candidates = [], { siteOf } = {}) {
+export function buildPresence(
+  sightings,
+  candidates = [],
+  { siteOf, cameraNameOf, breakGapSec } = {},
+) {
+  // The server sends the gap it counted breaks at (SearchBlocksResponse
+  // .break_gap_sec). Following it is the point: BREAK_GAP_SEC below is this
+  // module's own copy of a service setting, and the moment someone retunes the
+  // service the two disagree about the same stay. The constant stays as the
+  // fallback for live mode, which groups in the browser and has no server
+  // answer to follow.
+  const breakGap = Number.isFinite(breakGapSec) && breakGapSec > 0
+    ? breakGapSec
+    : BREAK_GAP_SEC;
   const usable = (sightings || [])
     .map((s) => ({ s, startMs: ms(s.started_at), endMs: ms(s.ended_at ?? s.started_at) }))
     .filter((x) => x.startMs != null);
@@ -170,9 +349,13 @@ export function buildPresence(sightings, candidates = [], { siteOf } = {}) {
       sighting: s,
       site: (siteOf ? siteOf(s) : null) || NO_SITE,
       cameraKey: String(s.camera_id),
-      cameraLabel: cameraLabelOf(s),
+      cameraLabel: (cameraNameOf ? cameraNameOf(s) : null) || cameraLabelOf(s),
       startMs,
       endMs,
+      // When the stay's opening record became searchable. null on records
+      // written before the service logged it, which is not the same as "no
+      // delay" — saveDelaySec() keeps the two apart.
+      savedAtMs: ms(s.saved_at),
       durationSec: Math.round((endMs - startMs) / 1000),
       bestSimilarity: s.best_similarity || 0,
       snapshotUri: s.best_snapshot_uri || null,
@@ -182,9 +365,42 @@ export function buildPresence(sightings, candidates = [], { siteOf } = {}) {
       // the tail, so keep both rather than implying the page has them all.
       candidateCount: s.candidate_count ?? records.length,
       records,
-      breaks: countBreaks(records),
+      breaks: countBreaks(records, breakGap),
+      // A stay that runs past the day boundary. Set below, because the second
+      // half of the pair is only recognisable from its neighbour.
+      continuesIntoNextDay: dayKey(endMs) !== dayKey(startMs),
+      continuesFromPreviousDay: false,
     };
   });
+
+  // The other way a visit meets the boundary: it arrives already split. A query
+  // bounded at midnight, or a service that clusters a day at a time, hands back
+  // two stays at one camera — one ending just before the line, one starting
+  // just after. Listed under two dates with nothing said, that reads as two
+  // visits, and the second one's start time reads as an arrival.
+  //
+  // The test is the gap, not the clock: two stays closer together than
+  // PRESENCE_GAP_SEC would have been one stay if a date had not come between
+  // them. Only the labels change — the stays, their spans and every total stay
+  // exactly as they were, because which of the two days the time belongs to is
+  // not ours to decide.
+  const byCameraBlocks = new Map();
+  for (const b of blocks) {
+    if (!byCameraBlocks.has(b.cameraKey)) byCameraBlocks.set(b.cameraKey, []);
+    byCameraBlocks.get(b.cameraKey).push(b);
+  }
+  for (const list of byCameraBlocks.values()) {
+    list.sort((a, b) => a.startMs - b.startMs);
+    for (let i = 1; i < list.length; i += 1) {
+      const prev = list[i - 1];
+      const next = list[i];
+      const gapSec = (next.startMs - prev.endMs) / 1000;
+      if (gapSec >= 0 && gapSec < PRESENCE_GAP_SEC && dayKey(prev.endMs) !== dayKey(next.startMs)) {
+        prev.continuesIntoNextDay = true;
+        next.continuesFromPreviousDay = true;
+      }
+    }
+  }
 
   // Colour slots follow the camera, in the order the person first reached one —
   // never by how long they stayed. Ranking by magnitude would repaint every
@@ -238,8 +454,14 @@ export function buildPresence(sightings, candidates = [], { siteOf } = {}) {
       return {
         day,
         startMs: ordered[0].startMs,
+        // The day's own start, by DAY_STARTS_AT_HOUR — the origin the shared
+        // axis is measured from. Taken from the first stay rather than parsed
+        // back out of `day`, so one rule decides which day a time is on.
+        dayStartMs: dayStartMs(ordered[0].startMs),
         blocks: ordered,
         axis: dayAxis(ordered),
+        continuesIntoNextDay: ordered.some((b) => b.continuesIntoNextDay),
+        continuesFromPreviousDay: ordered.some((b) => b.continuesFromPreviousDay),
         seenSec: ordered.reduce((n, b) => n + b.durationSec, 0),
         cameras: [...cams.values()],
       };
@@ -251,6 +473,14 @@ export function buildPresence(sightings, candidates = [], { siteOf } = {}) {
     summary: {
       firstSeenMs: Math.min(...blocks.map((b) => b.startMs)),
       lastSeenMs: Math.max(...blocks.map((b) => b.endMs)),
+      // First sighting to last, gaps included — NOT time on camera. Kept
+      // beside totalSeenSec rather than instead of it: they answer different
+      // questions ("how long were they around" against "how long did a camera
+      // actually see them"), and the two were showing up in different places
+      // on the page, each unlabelled, reading as a contradiction.
+      spanSec: Math.round(
+        (Math.max(...blocks.map((b) => b.endMs)) - Math.min(...blocks.map((b) => b.startMs))) / 1000,
+      ),
       locationCount: new Set(blocks.map((b) => b.cameraKey)).size,
       siteCount: new Set(blocks.filter((b) => b.site !== NO_SITE).map((b) => b.site)).size,
       dayCount: days.length,
@@ -259,8 +489,12 @@ export function buildPresence(sightings, candidates = [], { siteOf } = {}) {
       totalSeenSec: blocks.reduce((n, b) => n + b.durationSec, 0),
       blockCount: blocks.length,
       recordCount: allRecords.length,
+      breakGapSec: breakGap,
     },
     days,
+    // One scale for every day, so collapsed rows can be compared. Days are
+    // already built, so this is measured off their real blocks and anchors.
+    resultAxis: resultAxis(days),
     blocks,
     records: allRecords,
   };
