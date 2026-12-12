@@ -44,6 +44,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from vms_face.config import settings
 from vms_face.core.logging import configure_logging, get_logger
 from vms_face.core.metrics import (
+    APPEARANCE_SAVE_DELAY,
+    APPEARANCE_WRITE_DECISIONS,
     DLQ_DEPTH,
     MATCH_WORKER_AUTOCLAIM,
     MATCH_WORKER_INFLIGHT,
@@ -67,6 +69,7 @@ from vms_face.infra.postgres import session_scope
 from vms_face.infra.qdrant import get_qdrant_appearance, get_qdrant_enrolled
 from vms_face.infra.recognizers import get_recognizer
 from vms_face.infra.redis_bus import get_bus
+from vms_face.services import appearance_throttle
 from vms_face.services import audit as audit_log
 from vms_face.services.face_matcher import FaceMatcher
 from vms_face.services.face_learning import maybe_queue_sample
@@ -289,6 +292,11 @@ async def _process_one(
 
     # Appearance-log upsert (forensic search) — outside the SQL transaction
     # so a Qdrant hiccup doesn't roll back the event.
+    #
+    # Throttled per track for an identified person: the latch re-verifies every
+    # identity_latch_reverify_sec, and indexing each re-check filled the search
+    # index with thousands of rows describing one stay. The DetectionEvent above
+    # and the verdict published earlier are NOT affected — only this write is.
     if event_id is not None:
         ex = candidate.extra or {}
         # Forward the forensic-fusion signals into the appearance payload so the
@@ -302,16 +310,61 @@ async def _process_one(
                 appearance_extra[k] = v
         if candidate.quality_score is not None:
             appearance_extra["quality_score"] = float(candidate.quality_score)
-        await matcher.log_appearance(
+        # When this record becomes searchable, as against candidate.occurred_at
+        # (when the camera saw it). The gap is queue wait + recognition, and on a
+        # backlogged worker it is minutes: a journey search run at 14:03 cannot
+        # return a 14:02 sighting that lands at 14:06, and without both times the
+        # page shows that absence as the person not being there.
+        saved_at = dt.datetime.now(dt.timezone.utc)
+        appearance_extra["saved_at"] = saved_at.isoformat()
+        appearance_extra["saved_at_ts"] = int(saved_at.timestamp())
+        delay_sec = (saved_at - candidate.occurred_at).total_seconds()
+
+        occurred_ts = candidate.occurred_at.timestamp()
+        decision = await appearance_throttle.decide(
+            bus.client,
             tenant_id=candidate.tenant_id,
             camera_id=candidate.camera_id,
-            embedding=candidate.embedding,
-            occurred_at=candidate.occurred_at,
-            event_id=event_id,
-            person_id=result.person_id,
             track_id=candidate.track_id,
-            extra=appearance_extra,
+            quality_score=candidate.quality_score,
+            occurred_at_ts=occurred_ts,
+            # An identity is what makes the extra rows redundant. Without one
+            # this is an unknown face and every sighting of it is kept.
+            identified=result.person_id is not None,
+            # Passed so the throttle can never drop the record where this
+            # track's identity changed — the evidence of a mis-latch.
+            person_id=result.person_id,
         )
+        APPEARANCE_WRITE_DECISIONS.labels(reason=decision.reason).inc()
+        if decision.write:
+            if delay_sec >= 0:
+                # Negative means a camera clock ahead of ours, not a fast
+                # pipeline; recording it would quietly pull the histogram down.
+                # Observed only for rows that exist — a throttled candidate has
+                # no save delay, and counting zero for it would flatten this.
+                APPEARANCE_SAVE_DELAY.observe(delay_sec)
+            point_id = await matcher.log_appearance(
+                tenant_id=candidate.tenant_id,
+                camera_id=candidate.camera_id,
+                embedding=candidate.embedding,
+                occurred_at=candidate.occurred_at,
+                event_id=event_id,
+                person_id=result.person_id,
+                track_id=candidate.track_id,
+                extra=appearance_extra,
+            )
+            # Only a row that actually landed counts as this track's last
+            # write, so a failed upsert does not start the interval over.
+            if point_id is not None:
+                await appearance_throttle.mark_written(
+                    bus.client,
+                    tenant_id=candidate.tenant_id,
+                    camera_id=candidate.camera_id,
+                    track_id=candidate.track_id,
+                    quality_score=candidate.quality_score,
+                    occurred_at_ts=occurred_ts,
+                    person_id=result.person_id,
+                )
 
     # Watchlist-hit auto-enhance. For ALERT events only — these are rare
     # (only fire when someone on the watchlist is seen), so a 1-2 s
