@@ -231,7 +231,12 @@ class QdrantStore:
         top_k: int = 5,
         score_threshold: float | None = None,
         extra_must: list[FieldCondition] | None = None,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
+        # `offset` skips the first N hits of the same ranked result set, so a
+        # caller can walk a window in pages instead of asking for one huge
+        # top_k. Default 0 keeps every existing call byte-identical.
+
         # qdrant-client ≥ 1.12 removed the legacy `.search()` method in favour
         # of `.query_points()`. Same contract: vector + filter + limit, results
         # have `id`/`score`/`payload`.
@@ -246,6 +251,7 @@ class QdrantStore:
                 query=vector,
                 query_filter=flt,
                 limit=top_k,
+                offset=offset,
                 score_threshold=score_threshold,
                 with_payload=True,
             )

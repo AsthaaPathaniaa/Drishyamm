@@ -79,6 +79,30 @@ x-ai-env: &id001
   OMP_NUM_THREADS: '1'
   OPENBLAS_NUM_THREADS: '1'
   WATCHFILES_FORCE_POLLING: 'true'
+  # --- Journey search and the appearance index ---------------------------
+  # Exposed as env, not left as code defaults, so each can be tuned or turned
+  # off from .env plus a restart. The throttle is the reason this matters: it
+  # drops search-index rows and a row not written cannot be recovered, so it
+  # has to be stoppable in seconds rather than through a deploy.
+  #
+  # Ships OFF. Turn it on, watch vms_appearance_write_decisions_total by
+  # reason for a day, then decide.
+  APPEARANCE_THROTTLE_ENABLED: ${APPEARANCE_THROTTLE_ENABLED:-false}
+  APPEARANCE_MIN_INTERVAL_SEC: ${APPEARANCE_MIN_INTERVAL_SEC:-180}
+  APPEARANCE_QUALITY_JUMP: ${APPEARANCE_QUALITY_JUMP:-0.10}
+  # Server-side grouping of a journey search. The browser asks for it per
+  # request; this refuses it service-wide, so grouping can be backed out
+  # without a frontend deploy.
+  JOURNEY_SERVER_GROUPING_ENABLED: ${JOURNEY_SERVER_GROUPING_ENABLED:-true}
+  # A quiet spell this long inside one stay is reported as a break. Keep it
+  # above APPEARANCE_MIN_INTERVAL_SEC when the throttle is on, or a stationary
+  # track's regular writes get counted as breaks; /healthz warns if it is not.
+  JOURNEY_BLOCK_BREAK_GAP_SEC: ${JOURNEY_BLOCK_BREAK_GAP_SEC:-240}
+  # How far a grouped search walks the window, and in what size pages.
+  JOURNEY_SEARCH_PAGE_SIZE: ${JOURNEY_SEARCH_PAGE_SIZE:-1000}
+  JOURNEY_SEARCH_HARD_CAP: ${JOURNEY_SEARCH_HARD_CAP:-50000}
+  # How long a cached query photo stays usable (POST /journey/query).
+  JOURNEY_QUERY_TTL_SEC: ${JOURNEY_QUERY_TTL_SEC:-1800}
 x-ai-volumes: &id002
 - ./ai/face-service/vms_face:/srv/app/face_detection/vms_face
 - ./models/insightface:/root/.insightface
