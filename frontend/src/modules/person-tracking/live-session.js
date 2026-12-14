@@ -15,9 +15,11 @@
 // Cap on the session store. Past this the oldest records are thinned out.
 export const MAX_LIVE_CANDIDATES = 5000;
 
-// Mirrors the journey service's default cluster window (journey/cluster.py,
-// _DEFAULT_CLUSTER_WINDOW_SEC). Thinning uses it to find stops the same way
-// the server will, so a thinned store clusters into the same stops.
+// The journey service's own default cluster window (journey/cluster.py,
+// _DEFAULT_CLUSTER_WINDOW_SEC) — the fallback when no window is passed.
+// Thinning uses the window it is given to find stops the same way the server
+// will, so a thinned store clusters into the same stops. The page sends
+// PRESENCE_GAP_SEC, not this.
 export const CLUSTER_WINDOW_SEC = 30;
 
 export function createStore() {
@@ -112,9 +114,16 @@ export function capStore(store, max = MAX_LIVE_CANDIDATES, windowSec = CLUSTER_W
   return next;
 }
 
-/** Merge + cap in one step — what each live poll does. */
-export function accumulate(store, incoming, max = MAX_LIVE_CANDIDATES) {
-  return capStore(mergeCandidates(store, incoming), max);
+/**
+ * Merge + cap in one step — what each live poll does.
+ *
+ * `windowSec` must be the window the page actually clusters by, not this
+ * module's default: thinning protects the first, last and best record of every
+ * stop *as it finds them*, so grouping by 30 s while the service groups by 300
+ * would let it drop a record that was holding a 300-second stop together.
+ */
+export function accumulate(store, incoming, max = MAX_LIVE_CANDIDATES, windowSec = CLUSTER_WINDOW_SEC) {
+  return capStore(mergeCandidates(store, incoming), max, windowSec);
 }
 
 /**
@@ -135,4 +144,24 @@ export function formatAgo(sec) {
   if (m < 60) return `${m} min`;
   const h = Math.floor(m / 60);
   return `${h}h ${m - h * 60}m`;
+}
+
+
+/**
+ * Whether a failed POST /person-tracker/query means "stop asking for ids and
+ * send the photo on every search instead".
+ *
+ * True for a service that cannot hand out ids at all: 404 (an older
+ * smart-cam-ai with no such route) or any 5xx (its Redis is down, so there is
+ * nowhere to cache). Both are failures of an OPTIMISATION — search worked
+ * without Redis before this cache existed — so neither may take live tracking
+ * down with it.
+ *
+ * False for every other 4xx, which is about the photo that was sent: 422 is
+ * "no face in it". Falling back there would poll an unusable photo forever
+ * instead of telling the operator. False with no status too: nothing answered,
+ * so the search itself would fail the same way and the session should stop.
+ */
+export function queryCachingUnavailable(status) {
+  return status === 404 || (typeof status === 'number' && status >= 500);
 }

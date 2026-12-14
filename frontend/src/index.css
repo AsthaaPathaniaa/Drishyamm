@@ -427,6 +427,25 @@ html { zoom: var(--app-zoom); }
   --heat-3: #F7B678;
   --heat-4: #EF963C;
   --heat-5: #C9761C;
+
+  /* Series ramp — identity, not magnitude. Four cameras on one timeline bar
+   * have to be told apart by a viewer with any kind of colour vision, so these
+   * are NOT the --chart-* aliases above: those alias --success and --info, and
+   * a status colour reused as "series 3" means a green block on a bar says
+   * nothing about health. Every pair here clears deuteranopia, protanopia and
+   * tritanopia separation (OKLab dE >= 8) AND 3:1 against --surface-sunken,
+   * checked as a whole set rather than only neighbours, because every camera
+   * of a day is on the bar at once.
+   *
+   * Four is the honest ceiling: a fifth distinguishable hue does not exist at
+   * this lightness without failing red/green. Cameras past the fourth take
+   * --series-other, and the legend names them, so colour is never the only
+   * thing carrying identity. */
+  --series-1:     #1E40AF;
+  --series-2:     #0891B2;
+  --series-3:     #B96A15;
+  --series-4:     #BE185D;
+  --series-other: #94A3B8;
 }
 
 /* ── Drishyam icon styles ───────────────────────────────────────────────────
@@ -548,6 +567,15 @@ html { zoom: var(--app-zoom); }
   --neutral-soft: rgba(255, 255, 255, 0.06);
   --neutral-ink:  #98A1B1;
   --neutral-line: rgba(255, 255, 255, 0.10);
+
+  /* Series ramp, chosen for the dark ground rather than flipped: the light
+   * steps sit outside the band that reads on near-black, so each hue is
+   * re-stepped and the whole set re-checked against --surface-sunken. */
+  --series-1:     #2563EB;
+  --series-2:     #0E9BBC;
+  --series-3:     #C9741F;
+  --series-4:     #DB2777;
+  --series-other: #64748B;
 }
 
 /* Dropdowns in dark mode: a gradient panel instead of a flat fill, so a menu
@@ -707,6 +735,11 @@ html { zoom: var(--app-zoom); }
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
+  --color-series-1:     var(--series-1);
+  --color-series-2:     var(--series-2);
+  --color-series-3:     var(--series-3);
+  --color-series-4:     var(--series-4);
+  --color-series-other: var(--series-other);
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-muted: var(--sidebar-muted);

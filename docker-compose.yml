@@ -80,6 +80,39 @@ x-ai-env: &id001
   OMP_NUM_THREADS: '1'
   OPENBLAS_NUM_THREADS: '1'
   WATCHFILES_FORCE_POLLING: 'true'
+  # --- Journey search and the appearance index ---------------------------
+  # Exposed as env, not left as code defaults, so each can be tuned or turned
+  # off from .env plus a restart. The throttle is the reason this matters: it
+  # drops search-index rows and a row not written cannot be recovered, so it
+  # has to be stoppable in seconds rather than through a deploy.
+  #
+  # Ships OFF. Turn it on, watch vms_appearance_write_decisions_total by
+  # reason for a day, then decide.
+  APPEARANCE_THROTTLE_ENABLED: ${APPEARANCE_THROTTLE_ENABLED:-false}
+  APPEARANCE_MIN_INTERVAL_SEC: ${APPEARANCE_MIN_INTERVAL_SEC:-180}
+  APPEARANCE_QUALITY_JUMP: ${APPEARANCE_QUALITY_JUMP:-0.10}
+  # Server-side grouping of a journey search. The browser asks for it per
+  # request; this refuses it service-wide, so grouping can be backed out
+  # without a frontend deploy.
+  JOURNEY_SERVER_GROUPING_ENABLED: ${JOURNEY_SERVER_GROUPING_ENABLED:-true}
+  # A quiet spell this long inside one stay is reported as a break. 60 suits a
+  # disabled throttle, where rows arrive every second or two. Turn the throttle
+  # on and raise this above APPEARANCE_MIN_INTERVAL_SEC in the same change, or a
+  # stationary track's regular writes get counted as breaks; /healthz warns if
+  # the pair clashes, but it is used exactly as set either way.
+  JOURNEY_BLOCK_BREAK_GAP_SEC: ${JOURNEY_BLOCK_BREAK_GAP_SEC:-60}
+  # How far a grouped search walks the window, and in what size pages. The cap
+  # over the page size is the number of round trips to Qdrant, and each trip
+  # pays again for every record it was told to skip.
+  JOURNEY_SEARCH_PAGE_SIZE: ${JOURNEY_SEARCH_PAGE_SIZE:-5000}
+  JOURNEY_SEARCH_HARD_CAP: ${JOURNEY_SEARCH_HARD_CAP:-50000}
+  # What bounds the reply rather than the walk: raw records per grouped reply,
+  # sampled across time. The stays themselves are never thinned. Raise it for a
+  # forensic deployment that wants the whole raw table; past ~39000 records the
+  # reply outgrows the gateway's ceiling and the operator gets a 502.
+  JOURNEY_SEARCH_MAX_WIRE_CANDIDATES: ${JOURNEY_SEARCH_MAX_WIRE_CANDIDATES:-500}
+  # How long a cached query photo stays usable (POST /journey/query).
+  JOURNEY_QUERY_TTL_SEC: ${JOURNEY_QUERY_TTL_SEC:-1800}
 x-ai-volumes: &id002
 - ./ai/face-service/vms_face:/srv/app/face_detection/vms_face
 - ./models/insightface:/root/.insightface

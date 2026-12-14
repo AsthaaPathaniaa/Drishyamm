@@ -1,0 +1,885 @@
+/**
+ * Tests for the presence model. Node's built-in runner:
+ *   node --test src/modules/person-tracking/presence/presence-model.test.js
+ */
+import { execFileSync } from 'node:child_process';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { groupStops } from '../live-session.js';
+import {
+  BREAK_GAP_SEC,
+  DAY_STARTS_AT_HOUR,
+  NO_SITE,
+  SAVE_DELAY_NOTICE_SEC,
+  SERIES_SLOTS,
+  PRESENCE_GAP_SEC,
+  buildPresence,
+  countBreaks,
+  axisForDay,
+  dayAxis,
+  dayKey,
+  dayStartMs,
+  hoursIntoDay,
+  sampleFilmstrip,
+  saveDelaySec,
+  windowEdge,
+  WINDOW_EDGE_FRESH_SEC,
+} from './presence-model.js';
+
+// A local 9am so the generated day is one calendar day in every time zone.
+const DAY_START = new Date(2026, 10, 5, 9, 0, 0).getTime();
+
+let seq = 0;
+function cand(tMs, { cam = 'cam-a', sim = 0.5, track = null } = {}) {
+  seq += 1;
+  return {
+    appearance_id: `a${seq}`,
+    camera_id: cam,
+    camera_code: cam === 'cam-a' ? 'GATE-01' : 'DOOR-02',
+    camera_name: cam === 'cam-a' ? 'Main Gate' : 'Back Door',
+    track_id: track,
+    occurred_at: new Date(tMs).toISOString(),
+    similarity: sim,
+    snapshot_uri: `s3://crop/${seq}.jpg`,
+  };
+}
+
+// Mirrors the service's cluster.collapse() / _finalise() so a test can turn
+// records into sightings the same way the API would. groupStops() is the rule
+// the live store already shares with journey/cluster.py.
+function collapse(candidates, windowSec) {
+  return groupStops(candidates, windowSec).map((stop, i) => {
+    const best = stop.reduce((a, c) => ((c.similarity || 0) > (a.similarity || 0) ? c : a), stop[0]);
+    const times = stop.map((c) => Date.parse(c.occurred_at));
+    return {
+      sighting_id: `s${i}`,
+      camera_id: best.camera_id,
+      camera_code: best.camera_code,
+      camera_name: best.camera_name,
+      started_at: new Date(Math.min(...times)).toISOString(),
+      ended_at: new Date(Math.max(...times)).toISOString(),
+      best_snapshot_uri: best.snapshot_uri,
+      best_similarity: best.similarity,
+      candidate_count: stop.length,
+    };
+  });
+}
+
+/**
+ * One person at one camera for a working day: the face is matchable every few
+ * seconds, drops out for about a minute whenever they turn away, and is gone
+ * for twenty minutes four times (the real breaks).
+ */
+function workingDay(target = 5000) {
+  const RECORD_EVERY = 5;
+  const RUN_SEC = 120;        // matchable spell
+  const AWAY_SEC = 60;        // turned away: longer than the 30 s default, shorter than 300
+  const LONG_BREAK_SEC = 1200;
+  const longBreakAfterRun = [40, 80, 120, 160];   // four real absences
+  const out = [];
+  let t = DAY_START;
+  let run = 0;
+  while (out.length < target) {
+    for (let s = 0; s < RUN_SEC && out.length < target; s += RECORD_EVERY) {
+      out.push(cand(t + s * 1000, { sim: s === 60 ? 0.9 : 0.5 }));
+    }
+    t += RUN_SEC * 1000;
+    run += 1;
+    t += (longBreakAfterRun.includes(run) ? LONG_BREAK_SEC : AWAY_SEC) * 1000;
+  }
+  return out;
+}
+
+// ── the premise, and the fix ─────────────────────────────────────────────────
+
+test('the premise: the service default splits one day at one camera into hundreds of stops', () => {
+  const day = workingDay();
+  assert.ok(day.length >= 4900, `about 5,000 records, got ${day.length}`);
+  // 30 s is journey/cluster.py's _DEFAULT_CLUSTER_WINDOW_SEC — what the page
+  // used to get by sending no window at all.
+  const stops = collapse(day, 30);
+  assert.ok(stops.length > 100, `expected hundreds of stops at 30 s, got ${stops.length}`);
+});
+
+test('PRESENCE_GAP_SEC renders that same day as ten blocks or fewer, one snapshot each', () => {
+  const day = workingDay();
+  const sightings = collapse(day, PRESENCE_GAP_SEC);
+  const model = buildPresence(sightings, day, { siteOf: () => 'Head office' });
+
+  assert.ok(model.summary.blockCount <= 10, `expected <= 10 blocks, got ${model.summary.blockCount}`);
+  assert.equal(model.summary.locationCount, 1);
+  assert.equal(model.days.length, 1, 'one calendar day');
+  assert.equal(model.days[0].cameras.length, 1);
+
+  for (const b of model.blocks) {
+    assert.ok(b.snapshotUri, 'every block has exactly one cover snapshot');
+    // The whole point: a block stands for many records but shows one picture.
+    assert.ok(b.records.length > 1);
+    assert.ok(sampleFilmstrip(b.records).length < b.records.length);
+  }
+  // Every record reached a block — none silently dropped on the way in.
+  assert.equal(model.blocks.reduce((n, b) => n + b.records.length, 0), day.length);
+});
+
+test('a minute-long turn-away is reported as a break', () => {
+  // This assertion has been reversed twice, and the round trip is the point.
+  //
+  // Originally these ~60 s turn-aways WERE breaks. Then BREAK_GAP_SEC rose to
+  // 240 to clear the cadence of a THROTTLED track -- one row every
+  // APPEARANCE_MIN_INTERVAL_SEC (180) for a track already identified, whose
+  // regular gaps would otherwise read as breaks for someone standing perfectly
+  // still -- and this test was flipped to assert zero, recording that loss.
+  //
+  // The throttle then shipped disabled, and the raised threshold stayed. So the
+  // loss was being paid with nothing bought: rows arrive every few seconds, a
+  // quiet minute is a genuine absence, and the page said nothing about it.
+  // BREAK_GAP_SEC is 60 again and the absences are visible again.
+  //
+  // What makes going back safe is that the pairing is now warned rather than
+  // assumed: enabling the throttle without raising this is reported by
+  // config_notes() and on /healthz. See test_settings_consistency.py.
+  const day = workingDay();
+  const model = buildPresence(collapse(day, PRESENCE_GAP_SEC), day, {});
+  const totalBreaks = model.blocks.reduce((n, b) => n + b.breaks, 0);
+  assert.ok(totalBreaks > 100,
+    `the day's turn-aways are absences and must be reported: got ${totalBreaks}`);
+  // The twenty-minute absences are NOT in that count: wider than
+  // PRESENCE_GAP_SEC, they end the stay rather than marking a break inside it.
+  assert.equal(model.blocks.length, 5, 'four real absences split the day into five stays');
+});
+
+test('an absence wider than the threshold is still a break, not a new stay', () => {
+  // The other half: a gap in (BREAK_GAP_SEC, PRESENCE_GAP_SEC] is reported
+  // inside one stay rather than splitting it -- 61-300 s with the threshold at
+  // 60. A wider gap ends the stay, which is why the band has an upper edge.
+  const day = [cand(DAY_START), cand(DAY_START + 250_000), cand(DAY_START + 255_000)];
+  const model = buildPresence(collapse(day, PRESENCE_GAP_SEC), day, {});
+  assert.equal(model.blocks.length, 1, 'a 250 s gap does not end the stay');
+  assert.equal(model.blocks[0].breaks, 1);
+});
+
+// ── countBreaks ─────────────────────────────────────────────────────────────
+
+test('a break is a gap longer than the threshold, not merely equal to it', () => {
+  const at = (sec) => cand(DAY_START + sec * 1000);
+  assert.equal(countBreaks([at(0), at(BREAK_GAP_SEC)]), 0);
+  assert.equal(countBreaks([at(0), at(BREAK_GAP_SEC + 1)]), 1);
+  // Sized off the threshold rather than hard-coded, so moving it does not
+  // silently turn this into an assertion about nothing.
+  const g = BREAK_GAP_SEC + 1;
+  assert.equal(countBreaks([at(0), at(g), at(2 * g), at(2 * g + 1)]), 2);
+});
+
+test('fewer than two records cannot show a gap', () => {
+  assert.equal(countBreaks([]), 0);
+  assert.equal(countBreaks([cand(DAY_START)]), 0);
+  assert.equal(countBreaks(undefined), 0);
+});
+
+test('breaks are counted in time order even when the records arrive unsorted', () => {
+  const a = cand(DAY_START);
+  const b = cand(DAY_START + 300_000);
+  assert.equal(countBreaks([b, a]), 1);
+});
+
+// ── sampleFilmstrip ─────────────────────────────────────────────────────────
+
+test('the filmstrip keeps the first and last frame whatever their match score', () => {
+  const records = [
+    cand(DAY_START, { sim: 0.31 }),
+    cand(DAY_START + 300_000, { sim: 0.99 }),
+    cand(DAY_START + 1_800_000, { sim: 0.32 }),
+  ];
+  const strip = sampleFilmstrip(records);
+  assert.equal(strip[0].appearance_id, records[0].appearance_id);
+  assert.equal(strip[strip.length - 1].appearance_id, records[2].appearance_id);
+});
+
+test('the filmstrip takes the best frame of each slice and repeats none', () => {
+  // 30 minutes, a record a minute → 3 slices of 10 minutes.
+  const records = Array.from({ length: 31 }, (_, i) =>
+    cand(DAY_START + i * 60_000, { sim: i % 10 === 4 ? 0.9 : 0.4 }));
+  const strip = sampleFilmstrip(records);
+  const ids = strip.map((r) => r.appearance_id);
+  assert.equal(new Set(ids).size, ids.length, 'no frame appears twice');
+  assert.ok(strip.length <= 6, `a 30-minute stay is a short strip, got ${strip.length}`);
+  assert.deepEqual(ids, [...ids].sort((a, b) =>
+    Date.parse(records.find((r) => r.appearance_id === a).occurred_at)
+    - Date.parse(records.find((r) => r.appearance_id === b).occurred_at)), 'time order');
+  // 0.9 scorers sit at minutes 4, 14, 24 — the pick of their slice.
+  assert.ok(ids.includes(records[4].appearance_id));
+  assert.ok(ids.includes(records[14].appearance_id));
+});
+
+test('a stay of one or two frames is its own filmstrip', () => {
+  const one = [cand(DAY_START)];
+  assert.equal(sampleFilmstrip(one).length, 1);
+  assert.equal(sampleFilmstrip([]).length, 0);
+});
+
+// ── save delay ──────────────────────────────────────────────────────────────
+
+test('a stay carries the time it became searchable', () => {
+  const recs = [cand(DAY_START, { cam: 'cam-a' })];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC);
+  sightings[0].saved_at = new Date(DAY_START + 4 * 60_000).toISOString();
+  const block = buildPresence(sightings, recs).days[0].blocks[0];
+  assert.equal(block.savedAtMs, DAY_START + 4 * 60_000);
+  assert.equal(saveDelaySec(block), 240);
+});
+
+test('a lag within the notice threshold is not worth two times', () => {
+  // The common case: the index is a few seconds behind. Showing "captured
+  // 14:02 · appeared 14:02" would be noise on every card.
+  const block = { startMs: DAY_START, savedAtMs: DAY_START + SAVE_DELAY_NOTICE_SEC * 1000 };
+  assert.equal(saveDelaySec(block), null, 'exactly on the threshold stays quiet');
+  assert.equal(saveDelaySec({ startMs: DAY_START, savedAtMs: DAY_START + 31_000 }), 31);
+});
+
+test('no recorded save time reads as nothing to report, not as no delay', () => {
+  // Records written before the service logged save times. Treating a missing
+  // value as zero would claim a delay of none, which is a different claim.
+  const recs = [cand(DAY_START, { cam: 'cam-a' })];
+  const block = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs).days[0].blocks[0];
+  assert.equal(block.savedAtMs, null);
+  assert.equal(saveDelaySec(block), null);
+});
+
+test('a camera clock ahead of ours is not reported as a negative delay', () => {
+  assert.equal(saveDelaySec({ startMs: DAY_START, savedAtMs: DAY_START - 600_000 }), null);
+});
+
+// ── camera names ────────────────────────────────────────────────────────────
+
+test('cameraNameOf names the camera, and its absence falls back to the sighting', () => {
+  const recs = [cand(DAY_START, { cam: 'cam-a' }), cand(DAY_START + 10_000, { cam: 'cam-b' })];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC);
+  // The premise: these sightings DO carry a camera_name, so a passing test
+  // has to show the mapping overriding it rather than agreeing with it.
+  assert.deepEqual(sightings.map((x) => x.camera_name), ['Main Gate', 'Back Door']);
+
+  // Only GATE-01 is in the camera list; DOOR-02 was deleted or belongs to
+  // another tenant, so it keeps the name the sighting arrived with.
+  const model = buildPresence(sightings, recs, {
+    cameraNameOf: (x) => (x.camera_code === 'GATE-01' ? 'Gate 2 (renamed)' : null),
+  });
+  assert.deepEqual(
+    model.days[0].blocks.map((b) => b.cameraLabel),
+    ['Gate 2 (renamed)', 'Back Door'],
+  );
+});
+
+test('with no resolvers a stay still names its camera and reads as site-less', () => {
+  const recs = [cand(DAY_START, { cam: 'cam-a' })];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs);
+  assert.equal(model.days[0].blocks[0].cameraLabel, 'Main Gate');
+  assert.equal(model.days[0].blocks[0].site, NO_SITE);
+});
+
+// ── grouping ────────────────────────────────────────────────────────────────
+
+test('blocks group by day, oldest first, with every camera on the same day', () => {
+  const recs = [
+    cand(DAY_START, { cam: 'cam-a' }),
+    cand(DAY_START + 10_000, { cam: 'cam-a' }),
+    cand(DAY_START + 86_400_000, { cam: 'cam-a' }),      // next day, same camera
+    cand(DAY_START + 20_000, { cam: 'cam-b' }),
+  ];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC);
+  const model = buildPresence(sightings, recs, {
+    siteOf: (s) => (s.camera_code === 'GATE-01' ? 'Head office' : 'Warehouse'),
+  });
+  assert.equal(model.days.length, 2);
+  assert.ok(model.days[0].day < model.days[1].day, 'days read oldest first');
+  // Day one holds both cameras: that is the whole point of grouping by day.
+  assert.deepEqual(model.days[0].cameras.map((c) => c.cameraLabel), ['Main Gate', 'Back Door']);
+  assert.deepEqual(model.days[1].cameras.map((c) => c.cameraLabel), ['Main Gate']);
+  assert.equal(model.summary.locationCount, 2);
+  assert.equal(model.summary.dayCount, 2);
+});
+
+test('a two-day result puts first seen and last seen on different calendar days', () => {
+  // PresenceSummary decides whether to print a date above the clock time with
+  // exactly this comparison. firstSeenMs and lastSeenMs are the min and max of
+  // the WHOLE result, so on a multi-day search a bare "09:02 ... 18:37" reads as
+  // one day. If this ever came back same-day, the tiles would silently go back
+  // to showing two naked clock times across three days.
+  const recs = [
+    cand(DAY_START, { cam: 'cam-a' }),                   // Thu 09:00
+    cand(DAY_START + 10_000, { cam: 'cam-a' }),
+    cand(DAY_START + 2 * 86_400_000, { cam: 'cam-b' }),  // Sat 09:00, two days later
+  ];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  const { firstSeenMs, lastSeenMs } = model.summary;
+
+  assert.equal(firstSeenMs, DAY_START, 'first seen is the earliest record in the result');
+  assert.equal(lastSeenMs, DAY_START + 2 * 86_400_000, 'last seen is the latest, not the end of day one');
+  assert.notEqual(dayKey(firstSeenMs), dayKey(lastSeenMs));
+  // The component's own test, character for character.
+  assert.notEqual(
+    new Date(firstSeenMs).toDateString(),
+    new Date(lastSeenMs).toDateString(),
+    'the tile would print a bare clock time for a three-day span',
+  );
+  // dayCount is days the person was SEEN, not calendar days spanned: the
+  // Friday in between has no sighting and gets no row. That is why the span
+  // cannot be read off dayCount and the tiles need the dates themselves.
+  assert.equal(model.summary.dayCount, 2);
+  assert.equal(model.days.length, 2);
+});
+
+test('a single-day result is same-day, so the tiles stay bare clock times', () => {
+  // The other half of the condition: adding a date to every result would put a
+  // redundant "Thu 5 Nov" over both tiles of an ordinary one-day search.
+  const recs = [cand(DAY_START), cand(DAY_START + 3_600_000)];
+  const { firstSeenMs, lastSeenMs } = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {}).summary;
+  assert.equal(dayKey(firstSeenMs), dayKey(lastSeenMs));
+  assert.equal(new Date(firstSeenMs).toDateString(), new Date(lastSeenMs).toDateString());
+});
+
+test("a day's stays read in the order they happened, across cameras", () => {
+  const recs = [
+    cand(DAY_START, { cam: 'cam-a' }),                   // gate first
+    cand(DAY_START + 3_600_000, { cam: 'cam-b' }),       // back door an hour later
+    cand(DAY_START + 7_200_000, { cam: 'cam-a' }),       // back at the gate
+  ];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.deepEqual(
+    model.days[0].blocks.map((b) => b.cameraLabel),
+    ['Main Gate', 'Back Door', 'Main Gate'],
+  );
+  // A camera keeps one colour slot wherever it reappears in the day.
+  const slots = new Map(model.days[0].blocks.map((b) => [b.cameraLabel, b.colorIndex]));
+  assert.equal(slots.get('Main Gate'), 0);
+  assert.equal(slots.get('Back Door'), 1);
+});
+
+test('a camera with no site still names its stays, and the site count ignores it', () => {
+  const recs = [cand(DAY_START, { cam: 'cam-a' }), cand(DAY_START, { cam: 'cam-b' })];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {
+    siteOf: (s) => (s.camera_code === 'DOOR-02' ? 'Warehouse' : null),
+  });
+  assert.deepEqual(model.days[0].cameras.map((c) => c.site).sort(), [NO_SITE, 'Warehouse']);
+  // One real site: NO_SITE is a gap in setup, not a place to count.
+  assert.equal(model.summary.siteCount, 1);
+});
+
+test('colour slots run out rather than repeat: the fifth camera shares the neutral one', () => {
+  const recs = [];
+  for (let i = 0; i < 6; i += 1) recs.push(cand(DAY_START + i * 3_600_000, { cam: `cam-${i}` }));
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  const slots = model.days[0].blocks.map((b) => b.colorIndex);
+  assert.deepEqual(slots.slice(0, SERIES_SLOTS), [0, 1, 2, 3]);
+  // Not 0 again: cycling would show two different cameras in one colour and
+  // claim they were the same place.
+  assert.deepEqual(slots.slice(SERIES_SLOTS), [-1, -1]);
+});
+
+test('total time seen adds the stays up and does not count the hours away', () => {
+  const recs = [
+    cand(DAY_START), cand(DAY_START + 60_000),                       // 60 s stay
+    cand(DAY_START + 7_200_000), cand(DAY_START + 7_230_000),        // 30 s stay, 2 h later
+  ];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.equal(model.summary.blockCount, 2);
+  assert.equal(model.summary.totalSeenSec, 90);
+  // The span is two hours; reporting that as "time seen" would be a lie.
+  assert.equal(model.summary.lastSeenMs - model.summary.firstSeenMs, 7_230_000);
+});
+
+test('a record is assigned to the block whose span contains it', () => {
+  const recs = [cand(DAY_START), cand(DAY_START + 10_000), cand(DAY_START + 7_200_000)];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  const [early, late] = model.blocks.sort((a, b) => a.startMs - b.startMs);
+  assert.equal(early.records.length, 2);
+  assert.equal(late.records.length, 1);
+  assert.equal(late.breaks, 0);
+  assert.equal(late.durationSec, 0, 'a single-frame stay has no measurable length');
+});
+
+test('demo sightings carry their own crop and survive with no raw records', () => {
+  const model = buildPresence([{
+    sighting_id: 'demo-0',
+    camera_id: 'demo-cam',
+    camera_code: 'Main Gate',
+    started_at: new Date(DAY_START).toISOString(),
+    ended_at: new Date(DAY_START + 41_000).toISOString(),
+    best_similarity: 0.94,
+    cover: 'data:image/png;base64,xx',
+  }], [], {});
+  const block = model.blocks[0];
+  assert.equal(block.cover, 'data:image/png;base64,xx');
+  assert.equal(block.records.length, 0);
+  assert.equal(block.breaks, 0);
+  assert.equal(block.durationSec, 41);
+  assert.equal(model.summary.recordCount, 0);
+  assert.equal(sampleFilmstrip(block.records).length, 0);
+});
+
+test('nothing to show returns null rather than an empty shell', () => {
+  assert.equal(buildPresence([], []), null);
+  assert.equal(buildPresence(null, null), null);
+  // A sighting with an unparseable time is not a block.
+  assert.equal(buildPresence([{ sighting_id: 'x', camera_id: 'c', started_at: 'never' }], []), null);
+});
+
+test('a sighting that ends before it starts is treated as a single instant', () => {
+  const model = buildPresence([{
+    sighting_id: 'x', camera_id: 'c',
+    started_at: new Date(DAY_START).toISOString(),
+    ended_at: new Date(DAY_START - 5000).toISOString(),
+    best_similarity: 0.5,
+  }], []);
+  assert.equal(model.blocks[0].durationSec, 0);
+  assert.equal(model.summary.totalSeenSec, 0);
+});
+
+// ── the two durations, and whose break rule applies ────────────────────────
+
+/**
+ * A continuous stay: a record a minute, so consecutive gaps stay well under
+ * PRESENCE_GAP_SEC and the whole run groups as ONE stay. Records 30 minutes
+ * apart would be thirty-minute-apart *stays* of zero length each, which is
+ * how the first draft of these tests measured nothing.
+ */
+function stayOf(startMs, minutes, cam = 'cam-a') {
+  const out = [];
+  for (let m = 0; m <= minutes; m += 1) out.push(cand(startMs + m * 60_000, { cam }));
+  return out;
+}
+
+test('the span and the time seen are both reported, and they differ', () => {
+  // The pair that used to appear in two places on the page, unlabelled, one
+  // above the other: "9h across the journey" over "Total time seen 1h".
+  // Both correct, read as a contradiction. They are now adjacent and named.
+  const recs = [
+    ...stayOf(at(1, 9, 0), 30),        // 09:00-09:30 on camera
+    ...stayOf(at(1, 17, 30), 30),      // 17:30-18:00 on camera
+  ];
+  const { summary, blocks } = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+
+  assert.equal(blocks.length, 2, 'premise: two stays, eight hours apart');
+  assert.equal(summary.spanSec, 9 * 3600, 'first sighting to last, gaps included');
+  assert.equal(summary.totalSeenSec, 2 * 30 * 60, 'the stays added up');
+  assert.ok(summary.spanSec > summary.totalSeenSec,
+    'the span must exceed the time seen whenever the person was ever out of view');
+  // The eight hours nothing was watching are the difference, and the reason
+  // one number cannot stand in for the other.
+  assert.equal(summary.spanSec - summary.totalSeenSec, 8 * 3600);
+});
+
+test('one unbroken stay makes the two numbers equal', () => {
+  // The only case where they agree, and the reason they cannot be collapsed
+  // into one number: it is a special case, not the rule.
+  const recs = stayOf(at(1, 9, 0), 20);
+  const { summary, blocks } = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.equal(blocks.length, 1);
+  assert.equal(summary.spanSec, 20 * 60);
+  assert.equal(summary.spanSec, summary.totalSeenSec);
+});
+
+test('the span is never negative and survives a single instant', () => {
+  const recs = [cand(at(1, 9, 0))];
+  const { summary } = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.equal(summary.spanSec, 0);
+  assert.equal(summary.totalSeenSec, 0);
+});
+
+test('breaks are counted at the gap the SERVER sends, not the local constant', () => {
+  // The divergence this closes: BREAK_GAP_SEC is this module's copy of a
+  // service setting. Retune the service and the same stay reports one count
+  // from the server's grouping and another from the browser's.
+  const recs = [
+    cand(at(1, 9, 0)),
+    cand(at(1, 9, 2)),         // 120 s gap: a break at 60, not at 240
+    cand(at(1, 9, 4)),         // another
+  ];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC);
+
+  const strict = buildPresence(sightings, recs, { breakGapSec: 60 });
+  const lenient = buildPresence(sightings, recs, { breakGapSec: 240 });
+
+  assert.equal(strict.blocks[0].breaks, 2, 'at 60 s both gaps are breaks');
+  assert.equal(lenient.blocks[0].breaks, 0, 'at 240 s neither is');
+  assert.notEqual(strict.blocks[0].breaks, lenient.blocks[0].breaks,
+    'the fixture must be sensitive to the gap or this proves nothing');
+  assert.equal(strict.summary.breakGapSec, 60, 'the rule used is reported');
+  assert.equal(lenient.summary.breakGapSec, 240);
+});
+
+test('with no gap from the server the local constant is used', () => {
+  // Live mode groups in the browser and has no server response to follow.
+  const recs = [cand(at(1, 9, 0)), cand(at(1, 9, 2))];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC);
+  for (const opts of [{}, { breakGapSec: undefined }, { breakGapSec: null }]) {
+    assert.equal(buildPresence(sightings, recs, opts).summary.breakGapSec, BREAK_GAP_SEC);
+  }
+});
+
+test('a nonsense gap from the server falls back rather than counting nothing', () => {
+  // A zero or negative gap would make every gap a break; a non-number would
+  // make countBreaks compare against NaN and report none. Neither is a rule.
+  const recs = [cand(at(1, 9, 0)), cand(at(1, 9, 2))];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC);
+  for (const bad of [0, -1, NaN, 'soon']) {
+    assert.equal(buildPresence(sightings, recs, { breakGapSec: bad }).summary.breakGapSec,
+      BREAK_GAP_SEC, `a gap of ${String(bad)} must not be used as a rule`);
+  }
+});
+
+// ── the shared axis ─────────────────────────────────────────────────────────
+
+// Local times so the generated days are those calendar days in every zone.
+const at = (dayOfMonth, h, m = 0) => new Date(2026, 11, dayOfMonth, h, m, 0).getTime();
+const stay = (id, cam, fromMs, toMs) => ({
+  sighting_id: id,
+  camera_id: cam,
+  camera_name: cam === 'cam-a' ? 'Main Gate' : 'Back Door',
+  started_at: new Date(fromMs).toISOString(),
+  ended_at: new Date(toMs).toISOString(),
+  best_similarity: 0.5,
+});
+
+/** What fraction of a day's row the day's stays actually cover, as the bar draws it. */
+function barWidthPct(day, axis) {
+  const bounds = axisForDay(day, axis);
+  const span = bounds.endMs - bounds.startMs;
+  const first = Math.min(...day.blocks.map((b) => b.startMs));
+  const last = Math.max(...day.blocks.map((b) => b.endMs));
+  return ((last - first) / span) * 100;
+}
+
+test('the premise: dayAxis draws a two-hour day as wide as a nine-hour one', () => {
+  // Each day scaled to its own range means every bar fills its whole row. This
+  // is the defect, stated as a test so the fix below has something to be a fix to.
+  const long = buildPresence([stay('s1', 'cam-a', at(1, 9), at(1, 18))], []).days[0];
+  const short = buildPresence([stay('s2', 'cam-a', at(2, 10), at(2, 12))], []).days[0];
+  // On its own axis each one covers the whole row, whatever its real length.
+  for (const day of [long, short]) {
+    const span = day.axis.endMs - day.axis.startMs;
+    const covered = ((day.blocks[0].endMs - day.blocks[0].startMs) / span) * 100;
+    assert.ok(covered === 100, `expected a full row on dayAxis, got ${covered}%`);
+  }
+});
+
+test('resultAxis spans every day in the result', () => {
+  const model = buildPresence([
+    stay('s1', 'cam-a', at(1, 9), at(1, 18)),          // 09:00-18:00
+    stay('s2', 'cam-a', at(2, 10), at(2, 12)),         // 10:00-12:00
+    stay('s3', 'cam-b', at(3, 7, 20), at(3, 19, 40)),  // 07:20-19:40 — the widest day
+  ], []);
+  const axis = model.resultAxis;
+  assert.equal(axis.startHour, 7, 'floor of the earliest local hour, across all days');
+  assert.equal(axis.endHour, 20, 'ceiling of the latest local hour, across all days');
+  assert.equal(axis.hours, 13);
+
+  // Every block of every day falls inside the shared range — a bar can only be
+  // drawn on an axis that contains it.
+  for (const day of model.days) {
+    const bounds = axisForDay(day, axis);
+    for (const b of day.blocks) {
+      assert.ok(b.startMs >= bounds.startMs && b.endMs <= bounds.endMs,
+        `${day.day} block outside the shared axis`);
+    }
+  }
+});
+
+test('on the shared axis three days of different lengths look different', () => {
+  // The whole point, and the stated done-when.
+  const model = buildPresence([
+    stay('s1', 'cam-a', at(1, 9), at(1, 18)),       // 9h
+    stay('s2', 'cam-a', at(2, 10), at(2, 12)),      // 2h
+    stay('s3', 'cam-a', at(3, 14), at(3, 14, 30)),  // 30m
+  ], []);
+  const widths = model.days.map((d) => barWidthPct(d, model.resultAxis));
+  assert.ok(widths[0] > widths[1] * 2, `9h should dwarf 2h, got ${widths}`);
+  assert.ok(widths[1] > widths[2] * 2, `2h should dwarf 30m, got ${widths}`);
+  // and the longest day still fills its row, so no space is wasted
+  assert.equal(Math.round(widths[0]), 100);
+});
+
+test('the shared axis spans only the hours used, never a padded 00:00-24:00', () => {
+  // A 9-to-6 site padded to a full day would spend two thirds of every bar on
+  // empty night, squeezing the working day into the middle.
+  const model = buildPresence([
+    stay('s1', 'cam-a', at(1, 9), at(1, 17)),
+    stay('s2', 'cam-a', at(2, 10), at(2, 18)),
+  ], []);
+  assert.equal(model.resultAxis.startHour, 9);
+  assert.equal(model.resultAxis.endHour, 18);
+  assert.notEqual(model.resultAxis.hours, 24);
+});
+
+test('a single-day result leaves the bar unchanged', () => {
+  // One day has nothing to be compared against, so the shared axis must come
+  // out as that day's own axis — not as a narrower or wider range that would
+  // move its blocks.
+  const model = buildPresence([
+    stay('s1', 'cam-a', at(1, 9), at(1, 12)),
+    stay('s2', 'cam-b', at(1, 14), at(1, 17, 30)),
+  ], []);
+  assert.equal(model.days.length, 1);
+  const day = model.days[0];
+  assert.deepEqual(axisForDay(day, model.resultAxis), day.axis);
+});
+
+test('an instant still gets an hour of shared axis to be drawn in', () => {
+  const model = buildPresence([stay('s1', 'cam-a', at(1, 9), at(1, 9))], []);
+  assert.equal(model.resultAxis.hours, 1);
+  const bounds = axisForDay(model.days[0], model.resultAxis);
+  assert.equal(bounds.endMs - bounds.startMs, 3600_000);
+});
+
+/**
+ * Every zone-dependent promise this module makes, checked in zones that break
+ * the assumptions India lets us get away with.
+ *
+ * Why a child process per zone: a timestamp's local hour is fixed when the
+ * process starts, so TZ cannot be changed from inside a test. Why these four:
+ *
+ *   Asia/Kolkata        +05:30, no DST — where this actually runs, and proof
+ *                       the test is not passing only because of a lucky zone.
+ *   America/New_York    the ordinary one-hour spring forward and fall back.
+ *   Australia/Lord_Howe DST of THIRTY minutes. Any code that assumes a shift
+ *                       is a whole hour is wrong here and nowhere else.
+ *   Pacific/Chatham     +12:45. A zone whose offset is not even a half hour.
+ *
+ * The four invariants are the ones the bar rests on. The axis one is the
+ * visible bug: a block outside the axis built from its own offsets is a bar
+ * drawn past the end of its row.
+ */
+const ZONES = ['Asia/Kolkata', 'America/New_York', 'Australia/Lord_Howe', 'Pacific/Chatham'];
+
+const SWEEP = `
+  const m = await import(${JSON.stringify(new URL('./presence-model.js', import.meta.url).href)});
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const sight = (id, a, b) => ({ sighting_id: id, camera_id: 'c', camera_name: 'c',
+    started_at: new Date(a).toISOString(), ended_at: new Date(b).toISOString() });
+  let roundtrip = 0, axis = 0, dayKeyMiss = 0, monotonic = 0, worst = null;
+  // Oct 2025 to Dec 2026 covers both hemispheres' transitions in every zone above.
+  for (const d = new Date(2025, 9, 1); d < new Date(2026, 11, 31); d.setDate(d.getDate() + 1)) {
+    const noon = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 12, 0, 0).getTime();
+    const dayStart = m.dayStartMs(noon);
+    if (m.dayKey(dayStart) !== m.dayKey(noon)) { dayKeyMiss += 1; worst = worst || ['dayKey', new Date(noon).toString()]; }
+    let prev = -Infinity;
+    for (let min = 0; min < 26 * 60; min += 13) {
+      const t = dayStart + min * 60000;
+      const h = m.hoursIntoDay(dayStart, t);
+      const lo = m.addLocalHours(dayStart, h);
+      const hi = m.addLocalHours(dayStart, h + 1);
+      if (!(lo <= t && t < hi)) { roundtrip += 1; worst = worst || ['roundtrip', new Date(t).toString(), h]; }
+      if (h < prev) { monotonic += 1; worst = worst || ['monotonic', new Date(t).toString()]; }
+      prev = h;
+    }
+    const model = m.buildPresence([
+      sight('a', dayStart + 3600e3, dayStart + 4 * 3600e3),
+      sight('b', dayStart + 9.5 * 3600e3, dayStart + 18.25 * 3600e3),
+      sight('c', dayStart + 23.6 * 3600e3, dayStart + 24.4 * 3600e3),
+    ], []);
+    for (const day of model.days) {
+      const ax = m.axisForDay(day, model.resultAxis);
+      for (const b of day.blocks) {
+        if (b.startMs < ax.startMs || b.endMs > ax.endMs) { axis += 1; worst = worst || ['axis', day.day]; }
+      }
+    }
+  }
+  console.log(JSON.stringify({ zone, roundtrip, axis, dayKeyMiss, monotonic, worst }));
+`;
+
+for (const tz of ZONES) {
+  test(`the day axis holds in ${tz}`, () => {
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', SWEEP], {
+      env: { ...process.env, TZ: tz },
+      encoding: 'utf8',
+    });
+    const r = JSON.parse(out.match(/\{.*\}/s)[0]);
+    // Never pass by accident: a child that ignored TZ proves nothing. Node
+    // reports some zones under an older name (Asia/Kolkata as Asia/Calcutta).
+    assert.notEqual(r.zone, undefined, 'the child did not report its zone');
+    assert.equal(
+      r.zone === tz || (tz === 'Asia/Kolkata' && r.zone === 'Asia/Calcutta'),
+      true,
+      `the child ran in ${r.zone}, not ${tz} — this proved nothing`,
+    );
+    assert.equal(r.roundtrip, 0, `an hour offset named a mark that does not contain it: ${JSON.stringify(r.worst)}`);
+    assert.equal(r.axis, 0, `a block fell outside the axis built from its own offsets: ${JSON.stringify(r.worst)}`);
+    assert.equal(r.dayKeyMiss, 0, `a day's start landed on a different day: ${JSON.stringify(r.worst)}`);
+    assert.equal(r.monotonic, 0, `an hour offset went backwards as time advanced: ${JSON.stringify(r.worst)}`);
+  });
+}
+
+test('hour offsets are counted on the local clock, not by dividing the epoch', () => {
+  // The reason floorLocalHour exists: in UTC+05:30 dividing a timestamp by an
+  // hour puts every boundary on the half hour.
+  const start = dayStartMs(at(1, 13, 37));
+  assert.equal(hoursIntoDay(start, at(1, 0)), 0);
+  assert.equal(hoursIntoDay(start, at(1, 9, 59)), 9);
+  assert.equal(hoursIntoDay(start, at(1, 10, 0)), 10);
+  // Past midnight keeps counting rather than wrapping to zero.
+  assert.equal(hoursIntoDay(start, at(2, 0, 20)), 24);
+});
+
+// ── the day boundary ────────────────────────────────────────────────────────
+
+test('the day boundary is one exported constant, and dayKey follows it', () => {
+  assert.equal(DAY_STARTS_AT_HOUR, 0, 'a day means a calendar day');
+  // At hour 0 the key is the plain local date, which is what it always was.
+  assert.equal(dayKey(at(5, 23, 30)), '2026-12-05');
+  assert.equal(dayKey(at(5, 0, 1)), '2026-12-05');
+  assert.equal(dayStartMs(at(5, 23, 30)), at(5, 0, 0));
+  assert.equal(dayStartMs(at(5, 0, 1)), at(5, 0, 0));
+});
+
+test('a 23:40-00:20 stay is flagged as crossing, not counted as two visits', () => {
+  const model = buildPresence([stay('s1', 'cam-a', at(1, 23, 40), at(2, 0, 20))], []);
+  assert.equal(model.blocks.length, 1, 'one visit stays one visit');
+  assert.equal(model.days.length, 1, 'listed under the day it began');
+  assert.equal(model.blocks[0].continuesIntoNextDay, true);
+  assert.equal(model.days[0].continuesIntoNextDay, true);
+  assert.equal(model.summary.blockCount, 1);
+  assert.equal(model.summary.totalSeenSec, 40 * 60, 'forty minutes, counted once');
+  // The axis has to reach past midnight or the tail would be drawn outside it.
+  assert.equal(model.resultAxis.endHour, 25);
+  const bounds = axisForDay(model.days[0], model.resultAxis);
+  assert.ok(model.blocks[0].endMs <= bounds.endMs);
+});
+
+test('a visit handed over already split at midnight is re-read as one', () => {
+  // A query bounded at midnight returns two stays at one camera, 23:50-23:59
+  // and 00:00-00:15. Nothing may merge them — which minutes belong to which
+  // date is not ours to decide — but the rows must not read as two arrivals.
+  const model = buildPresence([
+    stay('s1', 'cam-a', at(1, 23, 50), at(1, 23, 59, 59)),
+    stay('s2', 'cam-a', at(2, 0, 0), at(2, 0, 15)),
+  ], []);
+  assert.equal(model.blocks.length, 2, 'the stays themselves are untouched');
+  assert.equal(model.days.length, 2);
+  const [first, second] = model.blocks.sort((a, b) => a.startMs - b.startMs);
+  assert.equal(first.continuesIntoNextDay, true);
+  assert.equal(second.continuesFromPreviousDay, true);
+  assert.equal(model.days[1].continuesFromPreviousDay, true);
+});
+
+test('two stays either side of midnight further apart than the gap stay separate', () => {
+  // The counter-case: more than PRESENCE_GAP_SEC apart means they would have
+  // been two stays with or without a date between them, so neither is flagged.
+  const model = buildPresence([
+    stay('s1', 'cam-a', at(1, 22, 0), at(1, 23, 0)),
+    stay('s2', 'cam-a', at(2, 1, 0), at(2, 2, 0)),      // two hours later
+  ], []);
+  for (const b of model.blocks) {
+    assert.equal(b.continuesIntoNextDay, false);
+    assert.equal(b.continuesFromPreviousDay, false);
+  }
+});
+
+test('a midnight-adjacent pair on DIFFERENT cameras is not one visit', () => {
+  // Same camera is the premise: leaving the gate at 23:59 and appearing at the
+  // back door at 00:01 is two stops, which is the thing the journey is for.
+  const model = buildPresence([
+    stay('s1', 'cam-a', at(1, 23, 55), at(1, 23, 59)),
+    stay('s2', 'cam-b', at(2, 0, 1), at(2, 0, 5)),
+  ], []);
+  for (const b of model.blocks) {
+    assert.equal(b.continuesIntoNextDay, false);
+    assert.equal(b.continuesFromPreviousDay, false);
+  }
+});
+
+// ── axis and day key ────────────────────────────────────────────────────────
+
+test('the day axis is hour-aligned and at least an hour wide', () => {
+  const block = { startMs: new Date(2026, 10, 5, 9, 20).getTime(), endMs: new Date(2026, 10, 5, 9, 25).getTime() };
+  const axis = dayAxis([block]);
+  assert.equal(axis.startMs, new Date(2026, 10, 5, 9, 0).getTime());
+  assert.equal(axis.endMs, new Date(2026, 10, 5, 10, 0).getTime());
+  assert.ok(axis.endMs - axis.startMs >= 3600_000);
+});
+
+test('an instant on the hour still gets an hour of axis to be drawn on', () => {
+  const t = new Date(2026, 10, 5, 9, 0).getTime();
+  const axis = dayAxis([{ startMs: t, endMs: t }]);
+  assert.equal(axis.endMs - axis.startMs, 3600_000);
+});
+
+test('the day key is the local calendar day', () => {
+  assert.equal(dayKey(new Date(2026, 10, 5, 23, 30).getTime()), '2026-11-05');
+  assert.equal(dayKey(new Date(2026, 0, 1, 0, 1).getTime()), '2026-01-01');
+});
+
+
+// ── windowEdge: the page stops claiming a day it has not finished reading ────
+//
+// A search at 14:30 cannot see a 14:29:40 sighting whose row lands in the index
+// at 14:30:10, and would report "last seen 09:51" as though nothing came after.
+// The fix is not to search less -- that trades real records for a guess about
+// the pipeline -- but to stop the page over-claiming.
+
+const EDGE_SUMMARY = (worstSaveDelaySec = null) => ({ worstSaveDelaySec });
+
+test('a window that ended minutes ago is flagged as still settling', () => {
+  const now = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const edge = windowEdge(EDGE_SUMMARY(130), { windowEndMs: now, nowMs: now });
+  assert.ok(edge, 'a window ending now must be flagged');
+  assert.equal(edge.worstDelaySec, 130);
+  assert.equal(edge.unsettledFromMs, now - 130_000, 'back by the worst observed delay');
+});
+
+test('an older window says nothing at all', () => {
+  const now = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const lastWeek = now - 7 * 24 * 3600 * 1000;
+  assert.equal(windowEdge(EDGE_SUMMARY(130), { windowEndMs: lastWeek, nowMs: now }), null);
+});
+
+test('the boundary is the freshness window, not an arbitrary minute', () => {
+  const now = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const justInside = now - (WINDOW_EDGE_FRESH_SEC - 60) * 1000;
+  const justOutside = now - (WINDOW_EDGE_FRESH_SEC + 60) * 1000;
+  assert.ok(windowEdge(EDGE_SUMMARY(30), { windowEndMs: justInside, nowMs: now }));
+  assert.equal(windowEdge(EDGE_SUMMARY(30), { windowEndMs: justOutside, nowMs: now }), null);
+});
+
+test('with no save times recorded the notice stays general instead of inventing one', () => {
+  const now = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const edge = windowEdge(EDGE_SUMMARY(null), { windowEndMs: now, nowMs: now });
+  assert.ok(edge, 'still worth saying the window is fresh');
+  assert.equal(edge.worstDelaySec, null);
+  assert.equal(edge.unsettledFromMs, null, 'no measured delay means no claimed cutoff');
+});
+
+test('the notice is pinned to the window, not to how long the page has been open', () => {
+  // The same result, read ten minutes later. The edge it describes has not
+  // moved: a result left on screen must not start claiming a staler cutoff.
+  const end = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const a = windowEdge(EDGE_SUMMARY(130), { windowEndMs: end, nowMs: end });
+  const b = windowEdge(EDGE_SUMMARY(130), { windowEndMs: end, nowMs: end + 60_000 });
+  assert.deepEqual(a, b);
+});
+
+test('a missing window end is not guessed at', () => {
+  assert.equal(windowEdge(EDGE_SUMMARY(130), { windowEndMs: null }), null);
+  assert.equal(windowEdge(null, { windowEndMs: Date.now() }), null);
+});
+
+test('the worst save delay in a result is what the summary carries, not the average', () => {
+  // One slow camera is the whole point: an average would hide it, and the
+  // question the notice answers is how far back the page can still be wrong.
+  const t0 = DAY_START;
+  const recs = [
+    { ...cand(t0), saved_at: new Date(t0 + 5_000).toISOString() },
+    { ...cand(t0 + 3600_000, { cam: 'cam-b' }), saved_at: new Date(t0 + 3600_000 + 240_000).toISOString() },
+  ];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC).map((s, i) => ({
+    ...s, saved_at: recs[i].saved_at,
+  }));
+  const { worstSaveDelaySec } = buildPresence(sightings, recs, {}).summary;
+  assert.equal(worstSaveDelaySec, 240, 'the slow camera, not the mean of the two');
+});
+
+test('a result where nothing recorded a save time reports no delay rather than zero', () => {
+  const recs = [cand(DAY_START), cand(DAY_START + 10_000)];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.equal(model.summary.worstSaveDelaySec, null,
+    'absent is not the same as instant');
+});

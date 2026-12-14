@@ -16,6 +16,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 # ─── search ──────────────────────────────────────────────────────────────
+class QueryCreateResponse(BaseModel):
+    """A photo processed once, ready to be searched with repeatedly."""
+    query_id: uuid.UUID
+    query_face_quality: float | None        # SCRFD/ArcFace det_score on the photo
+    expires_in_sec: int
+    body_ready: bool = False                # body signals cached too, so fusion
+                                            # works on a query_id search
+
+
 class SearchRequest(BaseModel):
     window_start: dt.datetime | None = None
     window_end: dt.datetime | None = None
@@ -31,8 +40,18 @@ class Candidate(BaseModel):
     camera_name: str | None = None          # human label ("office 13 - Camera 03")
     event_id: uuid.UUID | None = None       # → detection_events row (snapshot source)
     track_id: str | None = None
-    occurred_at: dt.datetime
+    occurred_at: dt.datetime                # when the camera saw it
+    # When the record reached the searchable index. Later than occurred_at by
+    # however long the pipeline took; None on records written before this was
+    # logged, which is why the UI treats absent as "no delay to report" rather
+    # than as zero delay.
+    saved_at: dt.datetime | None = None
     similarity: float = Field(ge=0.0, le=1.0)
+    # How good the crop is, as the pipeline scored it. Carried so a stay can
+    # pick a cover that is both a strong match AND legible: the highest-scoring
+    # match is often a tiny or motion-blurred face that happens to embed well.
+    # None on records written before it was indexed.
+    quality_score: float | None = None
     snapshot_uri: str | None = None
     # Fusion breakdown (P1b). face is always present; body when available.
     face_similarity: float | None = None
@@ -57,10 +76,75 @@ class Sighting(BaseModel):
     camera_name: str | None = None
     started_at: dt.datetime
     ended_at: dt.datetime
+    # When the record that opens this stay became searchable. Paired with
+    # started_at, which is the time the card shows as "captured", so the two
+    # describe the same record rather than two different ones.
+    saved_at: dt.datetime | None = None
     best_snapshot_uri: str | None = None
     best_similarity: float
     candidate_count: int
     location: dict[str, float] | None = None   # {"lat": ..., "lng": ...} when configured
+
+
+class Block(Sighting):
+    """A Sighting with what a UI needs to draw it without the raw records.
+
+    Subclasses Sighting rather than replacing it so a block can be handed
+    straight back to POST /journey/stitch, which takes `list[Sighting]`.
+
+    The browser used to build these itself from the full candidate list. It can
+    only count breaks and pick first/last frames for the candidates that
+    actually reached it, so a capped search quietly produced a block whose
+    numbers described the sample rather than the stay. Counted here, they
+    describe the stay.
+    """
+    first_snapshot_uri: str | None = None   # earliest frame of the stay
+    last_snapshot_uri: str | None = None    # latest frame of the stay
+    # Gaps inside the stay wider than the break gap: the person stood out of
+    # view, or the camera lost them, without the stay ending.
+    breaks: int = 0
+
+
+class SearchBlocksResponse(BaseModel):
+    """Response for POST /journey/search with group=true.
+
+    Deliberately a separate model from SearchResponse: the ungrouped response is
+    a contract the SPA's live mode already speaks, and adding fields to it (or
+    making `candidates` mean something new) would change that path. A caller
+    that does not ask for grouping gets SearchResponse, unchanged.
+
+    `candidates` holds the raw records of the blocks ON THIS PAGE only, and is
+    additionally capped at journey_search_max_wire_candidates and sampled across
+    time, so the frame-by-frame drawer still works while the reply stays inside
+    the gateway's size ceiling. `blocks` is never capped: the stays have to
+    describe the whole window or the page would claim a day the person was not
+    seen on.
+    """
+    query_face_quality: float | None
+    blocks: list[Block]
+    candidates: list[Candidate]
+    window_start: dt.datetime
+    window_end: dt.datetime
+    total_matched: int                     # raw records fetched across the window
+    total_blocks: int                      # blocks in the whole window, not this page
+    page: int                              # 1-based
+    page_size: int
+    capped: bool                           # a hard limit cut the window short
+    # The raw record list was sampled down to fit the wire. Separate from
+    # `capped` because they mean different things to an investigator: `capped`
+    # says the window was not fully walked and a stay may be missing, while this
+    # says every stay is here and only the frame-level rows behind them were
+    # thinned. Conflating the two would have the page warn about a missing day
+    # when nothing is missing.
+    candidates_trimmed: bool = False
+    body_used: bool = False
+    gap_sec: int                           # the gap the blocks were grouped on
+    # The gap this response's `breaks` counts were taken at. Sent because the
+    # browser used to keep its own hand-typed copy of this number: retune the
+    # service and the two silently disagree, so one stay reports "0 breaks" in
+    # a block the server grouped and "2 breaks" in the browser's own count of
+    # the same records. A number the client needs travels with the data.
+    break_gap_sec: int
 
 
 class ClusterRequest(BaseModel):

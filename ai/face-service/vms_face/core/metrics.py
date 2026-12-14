@@ -72,6 +72,33 @@ APPEARANCE_UPSERT_LATENCY = Histogram(
     "Latency of appearance-log Qdrant upsert",
     buckets=(0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.5),
 )
+# Appearance rows the search index took, and the ones the throttle kept out, by
+# reason. The point of the throttle is that "throttled" dominates for a person
+# standing still, so this is how you see it working — and how you notice it
+# working too well, if "first"/"interval" ever fall to nothing.
+APPEARANCE_WRITE_DECISIONS = Counter(
+    "vms_appearance_write_decisions_total",
+    # Every reason appearance_throttle.decide() can return. identity_changed was
+    # missing: a help line that omits a value it emits is worse than no list,
+    # because the absent one reads as impossible. It is also the reason that
+    # matters most here — an identity flip is the audit-trail record, and this
+    # is the metric the throttle's own comment says to watch for a day before
+    # switching it on.
+    "Appearance-log write decisions by reason (first, quality_jump, interval, "
+    "identity_changed, unidentified, throttle_off, no_track, throttled)",
+    ["reason"],
+)
+# How long after a camera saw someone the record became searchable: queue wait
+# + recognition + the Qdrant write, not just the write (that is
+# APPEARANCE_UPSERT_LATENCY). A journey search can only find what has been
+# saved, so this is the lag between something happening and being findable —
+# the number behind "captured 14:02 · appeared 14:06" on a card. Buckets run to
+# an hour because a backlogged worker is exactly what this is here to show.
+APPEARANCE_SAVE_DELAY = Histogram(
+    "vms_appearance_save_delay_seconds",
+    "Seconds from capture (occurred_at) to the appearance being searchable",
+    buckets=(0.5, 1, 2, 5, 10, 30, 60, 300, 900, 3600),
+)
 PIPELINE_FRAME_LATENCY = Histogram(
     "vms_pipeline_frame_latency_seconds",
     "Frame-loop period INCLUDING the wait for the next frame; see vms_pipeline_stage_seconds for the work",

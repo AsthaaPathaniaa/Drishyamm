@@ -13,6 +13,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import {
   AlertTriangle,
   BookOpen,
+  CalendarRange,
   Camera as CameraIcon,
   Check,
   ChevronDown,
@@ -41,15 +42,59 @@ import { PageIcon } from '@/core/layout/OperationsPage';
 import { Link } from 'react-router-dom';
 import { DEMO_FACE, DEMO_SUBJECT_FULL_NAME } from '@/core/demo/demoIdentity';
 import { aiService } from '@/core/services/ai';
-import { accumulate, createStore, formatAgo, staleAgeSec } from './live-session';
+import { siteService } from '@/core/services/site';
+import { useGroups } from '@/core/hooks/useQueries';
+import {
+  accumulate, createStore, formatAgo, queryCachingUnavailable, staleAgeSec,
+} from './live-session';
+import { PRESENCE_GAP_SEC, buildPresence, placeLabel, windowEdge } from './presence/presence-model';
+import {
+  CLEARED_RESULT,
+  LIVE_WAITING,
+  needsDiscardConfirm,
+  resultView,
+  showsCircles,
+  showsDayView,
+} from './view-mode';
+import { ConfirmDialog } from '@/core/ui/confirm-dialog';
+import PresenceSummary from './presence/PresenceSummary';
+import DayTimeline from './presence/DayTimeline';
+import BlockDrawer from './presence/BlockDrawer';
+import RawRecords from './presence/RawRecords';
+import { formatTime, secondsToHuman, shortTime } from './time-format';
 
 // Drisyam brand orange used as primary accent across the app.
 const ORANGE = '#F7983A';
 
 const POLL_INTERVAL_MS = 2500;
 
+// Reviewing a live session searches a little before its first stop, so the
+// opening stay is not flush against the window edge — where it reads as having
+// been clipped by the search rather than being where the person arrived.
+const SESSION_REVIEW_PAD_SEC = 120;
+
 // Default search window — matches SEARCH_DEFAULT_WINDOW=7d on the service.
 const DEFAULT_WINDOW_DAYS = 7;
+
+// The service's own result cap (journey.py, _DEFAULT_TOP_K). At this many
+// records the window was cut, best matches first, and the list has holes the
+// operator cannot see — so the page has to say so rather than imply the day is
+// complete.
+const SEARCH_RESULT_CAP = 5000;
+
+// How many stays a search found, whichever shape it answered in. A grouped
+// response counts its blocks; a flat one has only raw records, where one stay
+// can account for hundreds. Used to decide "nothing found, widen the window",
+// so counting records there would be wrong only in the direction of not
+// widening — and a flat response is the fallback path anyway.
+const hitCount = (result) => (
+  Array.isArray(result?.blocks) ? result.blocks.length : (result?.candidates?.length ?? 0)
+);
+
+// The service groups at most this many stays per response (its own ceiling is
+// 1000). A day with more than this is a page, not the day — said out loud
+// rather than shown as if it were complete.
+const BLOCK_PAGE_SIZE = 1000;
 
 // ── Demo data ──────────────────────────────────────────────────────────
 // Lets the page tell the full Person-Tracker story (search → sightings →
@@ -89,6 +134,11 @@ function buildDemoSightings(now) {
       sighting_id: `demo-${i}`,
       camera_id: `demo-cam-${s.code}`,
       camera_code: s.name,
+      // Demo stops carry their own site: their codes are display names, not
+      // monitor IDs, so the camera-group lookup can never resolve them and the
+      // presence view would head every demo stop "Site not set" in front of
+      // an audience.
+      site: 'Demo campus',
       started_at: start.toISOString(),
       ended_at: end.toISOString(),
       best_similarity: s.sim,
@@ -110,14 +160,23 @@ function buildDemoMap(now) {
   return { stops, path: stops.map((s) => [s.lat, s.lng]) };
 }
 
+// Camera and site names are operator-entered, and this report is written into
+// a new window with document.write — so anything from the database is escaped
+// on the way in rather than trusted to be tag-free.
+const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (ch) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+));
+
 // Client-side printable report for the demo — opens a styled window the
 // presenter can "Save as PDF". Keeps the demo self-contained (no backend).
-function openDemoReport(sightings, searchResult) {
+// `locationOf` names the place a sighting happened; the sighting itself only
+// carries a camera code, which is a monitor ID and means nothing to a reader.
+function openDemoReport(sightings, searchResult, locationOf = () => '') {
   const cams = new Set(sightings.map((s) => s.camera_id)).size;
   const rows = sightings
     .map(
       (s) => `<tr>
-        <td>${s.camera_code}</td>
+        <td>${escHtml(locationOf(s) || s.camera_name || s.camera_code)}</td>
         <td>${new Date(s.started_at).toLocaleString()}</td>
         <td>${Math.max(1, Math.round((new Date(s.ended_at) - new Date(s.started_at)) / 1000))}s</td>
         <td style="text-align:right">${Math.round(s.best_similarity * 100)}%</td>
@@ -139,14 +198,14 @@ function openDemoReport(sightings, searchResult) {
     </style></head><body>
     <span class="tag">Demo report · sample data</span>
     <h1>Person Tracker — investigation summary</h1>
-    <p class="sub">${DEMO_SUBJECT_NAME} · generated for presentation</p>
+    <p class="sub">${escHtml(DEMO_SUBJECT_NAME)} · generated for presentation</p>
     <div class="cards">
       <div class="card"><div class="n">${sightings.length}</div><div class="l">sightings</div></div>
       <div class="card"><div class="n">${cams}</div><div class="l">cameras</div></div>
       <div class="card"><div class="n">${searchResult.total_matched}</div><div class="l">raw matches</div></div>
       <div class="card"><div class="n">${Math.round(searchResult.query_face_quality * 100)}%</div><div class="l">face quality</div></div>
     </div>
-    <table><thead><tr><th>Camera</th><th>First seen</th><th>Duration</th><th style="text-align:right">Match</th></tr></thead>
+    <table><thead><tr><th>Location</th><th>First seen</th><th>Duration</th><th style="text-align:right">Match</th></tr></thead>
     <tbody>${rows}</tbody></table>
     <p class="ft">Drishyam VMS · Person Tracker · This is synthetic demo data and does not represent a real person or event.</p>
     </body></html>`;
@@ -263,6 +322,23 @@ export default function PersonTracker() {
   // Demo live-replay: reveal the demo journey stop-by-stop in real time.
   const [replayState, setReplayState] = useState(null);  // null | { all: [...], step: n }
 
+  // Camera groups carry the camera's name and its group; sites turn a group's
+  // siteId into a name. Both are read-only lists open to every signed-in role,
+  // and a failure only costs the location label, so neither blocks a search.
+  const { data: groups = [] } = useGroups();
+  const [sites, setSites] = useState([]);
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const res = await siteService.list();
+        const list = Array.isArray(res) ? res : (res?.data ?? []);
+        if (alive) setSites(Array.isArray(list) ? list : []);
+      } catch { /* non-fatal: the group name stands in for the site */ }
+    })();
+    return () => { alive = false; };
+  }, []);
+
   // ── load cameras for the scope dropdown (non-fatal if it fails) ────
   useEffect(() => {
     let alive = true;
@@ -376,6 +452,47 @@ export default function PersonTracker() {
     let cancelled = false;
     let inFlight = false;                 // overlap guard: never stack searches
     const LIVE_POLL_MS = 3000;           // refresh cadence (rolling window below)
+    // One query per session, not one per poll: the service detects, embeds and
+    // body-analyses the photo once and every poll quotes the id. The id expires
+    // (30 min) and a watch can outlast that, so a 410 means make a new one —
+    // which is a step in the loop, not an error for the operator.
+    let queryId = null;
+    // A service without /journey/query answers 404, and one whose Redis is
+    // down answers 503. Either way the session uploads the photo per poll, as
+    // it always did — slower, but live tracking keeps working instead of going
+    // dark over an optimisation. Search never needed Redis before this cache
+    // existed and must not start needing it now.
+    let caching = true;
+    const ensureQuery = async () => {
+      if (!queryId) {
+        try {
+          queryId = (await personTrackerService.createQuery(file)).query_id;
+        } catch (e) {
+          // A 4xx other than 404 is about this photo — 422 means no face in
+          // it — and must reach the handler below, which stops the session
+          // and says so rather than silently polling a bad photo forever.
+          if (!queryCachingUnavailable(e?.response?.status)) throw e;
+          caching = false;
+          return null;
+        }
+      }
+      return queryId;
+    };
+    const poll = async (window) => {
+      if (!caching) return personTrackerService.search(file, window);
+      const id = await ensureQuery();
+      if (!id) return personTrackerService.search(file, window);
+      try {
+        return await personTrackerService.search(null, { ...window, queryId: id });
+      } catch (e) {
+        if (e?.response?.status !== 410) throw e;
+        queryId = null;                   // expired mid-session: re-upload once
+        const fresh = await ensureQuery();
+        return fresh
+          ? personTrackerService.search(null, { ...window, queryId: fresh })
+          : personTrackerService.search(file, window);
+      }
+    };
     const tick = async () => {
       if (inFlight) return;               // previous poll still running — skip this tick
       inFlight = true;
@@ -383,18 +500,20 @@ export default function PersonTracker() {
         const { gen } = liveStoreRef.current;
         const end = new Date();
         const start = new Date(end.getTime() - liveWindowMin * 60 * 1000);
-        const res = await personTrackerService.search(file, {
+        const res = await poll({
           windowStart: start.toISOString(),
           windowEnd: end.toISOString(),
           minSimilarity,
         });
         if (cancelled || liveStoreRef.current.gen !== gen) return;
-        const store = accumulate(liveStoreRef.current.store, res.candidates);
+        // Same window the clustering uses, or thinning could drop a record
+        // that was holding a 300-second stop together.
+        const store = accumulate(liveStoreRef.current.store, res.candidates, undefined, PRESENCE_GAP_SEC);
         liveStoreRef.current = { gen, store };
         // Records kept from earlier polls were matched at whatever strictness
         // was set then; show only those that pass the current one.
         const session = [...store.values()].filter((c) => (c.similarity ?? 0) >= minSimilarity);
-        const clustered = await personTrackerService.clusterSightings(session);
+        const clustered = await personTrackerService.clusterSightings(session, PRESENCE_GAP_SEC);
         if (cancelled || liveStoreRef.current.gen !== gen) return;
         setSearchResult({ ...res, total_matched: session.length });
         setSightings(clustered);          // the whole session, not just the current window
@@ -495,6 +614,37 @@ export default function PersonTracker() {
     setPhase('idle');
   }, []);
 
+  // A grouped response already holds the stays. Fall back to the round trip
+  // through /sightings/cluster whenever the service answered flat: an older
+  // smart-cam-ai that does not know `group`, or a current one with
+  // JOURNEY_SERVER_GROUPING_ENABLED turned off during an incident. Both shapes
+  // have to keep working, because that switch is only safe to throw if throwing
+  // it needs no browser deploy.
+  const applyResult = useCallback(async (result) => {
+    setSearchResult(result);
+    setSightings(
+      Array.isArray(result.blocks)
+        ? result.blocks
+        : await personTrackerService.clusterSightings(result.candidates, PRESENCE_GAP_SEC),
+    );
+    setPhase('reviewed');
+  }, []);
+
+  // The AI returns 422 when it cannot find a face in the uploaded photo — by far
+  // the most common failure. Turn the raw error into guidance rather than
+  // surfacing a bare AxiosError.
+  const searchFailed = useCallback((e) => {
+    console.error(e);
+    const raw = e.response?.data?.detail || e.response?.data?.error || e.message || '';
+    const noFace = e.response?.status === 422 || /no face/i.test(raw);
+    setError(
+      noFace
+        ? 'No face detected in the photo. Upload a clear, front-facing close-up of the face — not a full-body or scene shot.'
+        : (raw || 'search failed'),
+    );
+    setPhase('idle');
+  }, []);
+
   const runSearch = useCallback(async () => {
     if (!file) return;
     resetLiveStore();
@@ -504,6 +654,10 @@ export default function PersonTracker() {
     try {
       // No per-search camera list: the search automatically uses the cameras
       // turned ON for person tracking (managed via the Cameras dropdown).
+      // group: the service walks the whole window and returns the stays, so a
+      // busy day is grouped from every match rather than from the best 5,000
+      // that fit in one response — and says so with `capped` when even that was
+      // cut short. Same gap the browser used, so the stays do not change shape.
       const searchWindow = async (days) => {
         const end = new Date();
         const start = new Date(end.getTime() - days * 24 * 3600 * 1000);
@@ -511,6 +665,9 @@ export default function PersonTracker() {
           windowStart: start.toISOString(),
           windowEnd: end.toISOString(),
           minSimilarity,
+          group: true,
+          gapSec: PRESENCE_GAP_SEC,
+          pageSize: BLOCK_PAGE_SIZE,
         });
       };
 
@@ -518,39 +675,24 @@ export default function PersonTracker() {
       // Auto-widen: the gallery spans weeks, but a person last seen >Nd ago
       // returns nothing for a narrow window. Rather than show a misleading
       // "no matches", retry once at 30 days so a real subject isn't missed.
-      if ((!result.candidates || result.candidates.length === 0) && windowDays < 30) {
+      if (hitCount(result) === 0 && windowDays < 30) {
         const wider = await searchWindow(30);
-        if (wider.candidates && wider.candidates.length > 0) {
+        if (hitCount(wider) > 0) {
           result = wider;
+          const stays = hitCount(wider);
           setNotice(
             `No matches in the last ${windowDays} day${windowDays === 1 ? '' : 's'} — ` +
-            `automatically widened to 30 days and found ${wider.candidates.length} sighting${wider.candidates.length === 1 ? '' : 's'}.`,
+            `automatically widened to 30 days and found ${stays} sighting${stays === 1 ? '' : 's'}.`,
           );
           setWindowDays(30);
         }
       }
 
-      setSearchResult(result);
-      // Immediately cluster candidates → sightings so the operator sees
-      // both views without a second click.
-      const clustered = await personTrackerService.clusterSightings(result.candidates);
-      setSightings(clustered);
-      setPhase('reviewed');
+      await applyResult(result);
     } catch (e) {
-      console.error(e);
-      const raw = e.response?.data?.detail || e.response?.data?.error || e.message || '';
-      // The AI returns 422 when it can't find a face in the uploaded photo — by
-      // far the most common failure. Turn the raw error into clear guidance
-      // instead of surfacing a bare AxiosError.
-      const noFace = e.response?.status === 422 || /no face/i.test(raw);
-      setError(
-        noFace
-          ? 'No face detected in the photo. Upload a clear, front-facing close-up of the face — not a full-body or scene shot.'
-          : (raw || 'search failed'),
-      );
-      setPhase('idle');
+      searchFailed(e);
     }
-  }, [file, windowDays, minSimilarity, resetLiveStore]);
+  }, [file, windowDays, minSimilarity, resetLiveStore, applyResult, searchFailed]);
 
   // Turn a camera ON/OFF for person tracking (persists; checkbox = ON).
   const toggleCameraTracking = useCallback(async (cam) => {
@@ -566,8 +708,11 @@ export default function PersonTracker() {
     }
   }, []);
 
-  const runStitch = useCallback(async () => {
-    if (!sightings.length) return;
+  // `subset` renders one stay's clip from the block drawer; with no argument
+  // it renders the whole journey, which is what the Generate button does.
+  const runStitch = useCallback(async (subset) => {
+    const chosen = subset?.length ? subset : sightings;
+    if (!chosen.length) return;
     setError(null);
     setMapData(null);
     setJob(null);
@@ -579,7 +724,7 @@ export default function PersonTracker() {
       return;
     }
     try {
-      const created = await personTrackerService.createStitchJob(sightings);
+      const created = await personTrackerService.createStitchJob(chosen);
       setJob({ ...created, progress: 0, message: 'queued…' });
     } catch (e) {
       const msg = e.response?.data?.detail || e.message;
@@ -594,6 +739,113 @@ export default function PersonTracker() {
     return set.size;
   }, [sightings]);
 
+  // camera code (= monitorId) → where that camera is. A sighting arrives from
+  // the AI service, which stores neither a camera name nor a site, so the page
+  // maps the code back through the groups payload the Alerts page reads. A
+  // group may sit under a site; a tenant that never created one keeps the
+  // group name, which is what they call that place anyway.
+  const placeByCode = useMemo(() => {
+    const siteName = new Map(sites.map((x) => [String(x.id), x.name]).filter(([, n]) => n));
+    const m = new Map();
+    for (const g of groups) {
+      for (const c of g.cameras || []) {
+        if (!c.monitorId) continue;
+        m.set(String(c.monitorId), {
+          site: siteName.get(String(g.siteId)) || g.name || null,
+          camera: c.name || null,
+        });
+      }
+    }
+    return m;
+  }, [groups, sites]);
+
+  // Where one sighting happened, for the printable report's location column.
+  // Works off the raw sighting rather than a presence block, because the report
+  // is built straight from the search result.
+  const locationLabel = useCallback((s) => {
+    const place = placeByCode.get(String(s.camera_code));
+    return placeLabel(
+      s.site || place?.site || null,
+      place?.camera || s.camera_name || s.camera_code || 'Unnamed camera',
+    );
+  }, [placeByCode]);
+
+  // site > camera > day > stay. Built from the clusters the service returned
+  // and the raw records they were clustered from, so a stay can show its own
+  // frames without another request.
+  const presence = useMemo(
+    () => buildPresence(sightings, searchResult?.candidates ?? [], {
+      siteOf: (s) => s.site || placeByCode.get(String(s.camera_code))?.site || null,
+      cameraNameOf: (s) => placeByCode.get(String(s.camera_code))?.camera || null,
+      // Count breaks by the rule the SERVICE used, when it tells us. Without
+      // this the page keeps its own copy of a service setting, and retuning
+      // the service makes the same stay report two different break counts.
+      // Live mode sends nothing, so the model falls back to its constant.
+      breakGapSec: searchResult?.break_gap_sec,
+    }),
+    [sightings, searchResult, placeByCode],
+  );
+
+  // Whether the day on screen is the whole day. A grouped search is told so by
+  // the service: `capped` when a hard limit stopped the walk, and a page short
+  // of total_blocks when the day held more stays than one response carries. A
+  // flat search has to infer it from the old top-k ceiling, which is why the
+  // grouped path is worth having.
+  const searchCapped = searchResult?.capped != null
+    ? Boolean(searchResult.capped)
+    : (searchResult?.total_matched ?? 0) >= SEARCH_RESULT_CAP;
+  const blocksTruncated = Array.isArray(searchResult?.blocks)
+    && (searchResult.total_blocks ?? 0) > searchResult.blocks.length;
+
+  // Whether this window ends close enough to now that the index may still be
+  // writing its last stretch. Measured from the result's own save times, so it
+  // costs no extra request. Computed from the result rather than from a clock
+  // tick: the notice describes the window, and a result sitting open on screen
+  // must not start claiming a staler edge the longer it is left there.
+  const windowEdgeNotice = useMemo(
+    () => (presence?.summary
+      ? windowEdge(presence.summary, {
+        windowEndMs: searchResult?.window_end ? Date.parse(searchResult.window_end) : null,
+      })
+      : null),
+    [presence, searchResult],
+  );
+
+  const [openBlockId, setOpenBlockId] = useState(null);
+  const openBlock = useMemo(
+    () => presence?.blocks.find((b) => b.id === openBlockId) ?? null,
+    [presence, openBlockId],
+  );
+
+  // Demo crops are inline data URIs; real ones resolve through the backend's
+  // snapshot proxy.
+  const resolveCover = useCallback(
+    (block) => block.cover || personTrackerService.snapshotUrl(block.snapshotUri),
+    [],
+  );
+  const resolveFrame = useCallback(
+    (record) => personTrackerService.snapshotUrl(record.snapshot_uri),
+    [],
+  );
+
+  const playBlockClip = useCallback(
+    (block) => {
+      setOpenBlockId(null);        // close the drawer so the render progress is visible
+      runStitch([block.sighting]);
+    },
+    [runStitch],
+  );
+
+  // One day's stays, in the order they happened — the journey for that day
+  // rather than the whole search, which is what the top-level Play does.
+  const playDayClip = useCallback(
+    (day) => {
+      setOpenBlockId(null);
+      runStitch(day.blocks.map((b) => b.sighting));
+    },
+    [runStitch],
+  );
+
   const videoUrl  = demoMode
     ? DEMO_VIDEO_URL
     : (job?.job_id ? personTrackerService.videoUrl(job.job_id) : null);
@@ -607,6 +859,87 @@ export default function PersonTracker() {
   // still revealing stop-by-stop.
   const replaying = !!(replayState && replayState.step < replayState.all.length);
   const liveActive = liveMode || replaying;
+
+  // Exactly one result view per mode — see view-mode.js for why the two
+  // timelines cannot both be on screen.
+  const view = resultView({
+    liveActive,
+    sightingCount: sightings.length,
+    hasPresence: !!presence,
+  });
+
+  // ── the Live toggle ────────────────────────────────────────────────
+  // Switching modes replaces the whole result, so the state goes with it: the
+  // toggle used to only flip the flag, leaving a finished search under a LIVE
+  // header until the first poll answered, and a finished session's stops in
+  // the next search's results.
+  const applyLiveMode = useCallback((next) => {
+    resetLiveStore();
+    setSightings(CLEARED_RESULT.sightings);
+    setSearchResult(CLEARED_RESULT.searchResult);
+    setJob(CLEARED_RESULT.job);
+    setMapData(CLEARED_RESULT.mapData);
+    setOpenBlockId(CLEARED_RESULT.openBlockId);
+    setNotice(CLEARED_RESULT.notice);
+    setError(null);
+    setReplayState(null);
+    setLiveMode(next);
+    // Live has to own the results panel straight away, or there is nowhere for
+    // the waiting state to appear until the first poll lands.
+    setPhase(next ? 'reviewed' : 'idle');
+  }, [resetLiveStore]);
+
+  // Leaving live without losing the watch.
+  //
+  // Live shows the circles and the day view shows the stays, and the two cannot
+  // be on screen together — their two durations answer different questions and
+  // read as the page contradicting itself. That fix took the day view off live,
+  // and with it the stay rows, the drawer, the breaks and the raw records: to
+  // get any of them back an operator had to turn live off, lose the session,
+  // and run a fresh search by hand for a window they had just finished
+  // watching. The page already knows that window, so it should do it.
+  //
+  // This is a real search over the watched span rather than a re-render of the
+  // stops already on screen. The live store accumulates stops across polls
+  // while searchResult holds only the latest poll, so re-rendering would pair
+  // the session's stays with one poll's records — a day view whose stays and
+  // raw records describe different windows. One search gets both from the same
+  // answer, and gets server-side grouping besides.
+  const reviewSessionAsDay = useCallback(async () => {
+    if (!file || !sightings.length) return;
+    const firstMs = Math.min(...sightings.map((s) => Date.parse(s.started_at)));
+    // A stop sitting exactly on the window edge reads as clipped, and the
+    // watch began before its first match landed.
+    const start = new Date(firstMs - SESSION_REVIEW_PAD_SEC * 1000);
+    const end = new Date();
+
+    setLiveMode(false);
+    resetLiveStore();
+    setOpenBlockId(null);
+    setNotice(null);
+    setError(null);
+    setPhase('searching');
+    try {
+      const result = await personTrackerService.search(file, {
+        windowStart: start.toISOString(),
+        windowEnd: end.toISOString(),
+        minSimilarity,
+        group: true,
+        gapSec: PRESENCE_GAP_SEC,
+        pageSize: BLOCK_PAGE_SIZE,
+      });
+      await applyResult(result);
+    } catch (e) {
+      searchFailed(e);
+    }
+  }, [file, sightings, minSimilarity, resetLiveStore, applyResult, searchFailed]);
+
+  const [confirmLiveSwitch, setConfirmLiveSwitch] = useState(null);  // null | boolean (the next mode)
+  const requestLiveMode = useCallback(() => {
+    const next = !liveMode;
+    if (needsDiscardConfirm({ sightingCount: sightings.length })) setConfirmLiveSwitch(next);
+    else applyLiveMode(next);
+  }, [liveMode, sightings.length, applyLiveMode]);
 
   // Real-time status: is the person on a camera right now, or how long ago?
   let liveStatus = null;
@@ -796,7 +1129,7 @@ export default function PersonTracker() {
                 new stops appear on the timeline as the person is detected live. */}
             <button
               type="button"
-              onClick={() => setLiveMode((v) => !v)}
+              onClick={requestLiveMode}
               disabled={!file}
               title={file ? 'Continuously track this face in real time' : 'Upload a face first'}
               className={`mt-3 flex w-full items-center justify-between rounded-lg border px-3 py-2 text-body transition disabled:cursor-not-allowed disabled:opacity-50 ${
@@ -886,7 +1219,7 @@ export default function PersonTracker() {
       </section>
 
       {/* Step 2 — sightings ------------------------------------------ */}
-      {(phase === 'reviewed' || phase === 'stitching' || phase === 'ready') && (
+      {(liveActive || phase === 'reviewed' || phase === 'stitching' || phase === 'ready') && (
         <section className="mb-6 rounded-2xl border border-line bg-surface p-5 shadow-sm">
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
@@ -894,7 +1227,7 @@ export default function PersonTracker() {
                 <ScanFace size={18} style={{ color: ORANGE }} /> Sightings
               </h2>
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                <Chip>{sightings.length} sighting{sightings.length === 1 ? '' : 's'}</Chip>
+                <Chip>{sightings.length} stay{sightings.length === 1 ? '' : 's'}</Chip>
                 <Chip>{cameraCount} camera{cameraCount === 1 ? '' : 's'}</Chip>
                 <Chip>{searchResult?.total_matched ?? 0} raw matches</Chip>
                 {searchResult?.query_face_quality != null && (
@@ -934,19 +1267,40 @@ export default function PersonTracker() {
               {liveMode && liveLastUpdate && (
                 <span className="ml-auto text-small tabular-nums text-danger">refreshed {liveLastUpdate.toLocaleTimeString()}</span>
               )}
+              {/* The way back to the day view. Only with stops to review and a
+                  photo to search with: a demo replay has neither, and an empty
+                  watch has nothing to show. Not offered as "stop tracking",
+                  because stopping is what the operator wants least — they want
+                  what they just watched, laid out. */}
+              {liveMode && !demoMode && file && sightings.length > 0 && (
+                <button
+                  type="button"
+                  onClick={reviewSessionAsDay}
+                  disabled={phase === 'searching'}
+                  className={`${liveLastUpdate ? '' : 'ml-auto'} inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-surface px-2.5 py-1 text-small font-semibold text-danger-ink hover:bg-danger-soft disabled:opacity-60`}
+                >
+                  <CalendarRange size={14} />
+                  {phase === 'searching' ? 'Laying out the day…' : 'Review as a day'}
+                </button>
+              )}
             </div>
           )}
 
-          {/* Plain-language recap of where the person went, so an operator
-              gets the story at a glance before scanning the cards. */}
-          <JourneySummary
-            sightings={sightings}
-            demoMode={demoMode}
-            searchResult={searchResult}
-            live={liveActive}
-            liveWindowMs={liveMode ? liveWindowMin * 60 * 1000 : null}
-            liveNowMs={liveMode ? liveLastUpdate?.getTime() ?? null : null}
-          />
+          {/* Live only. The circles show a route filling in as stops arrive,
+              which is all a rolling window can usefully say — and they are not
+              shown beside the day view, whose "Total time seen" (the stays
+              added up) answers a different question from the circles' recap
+              ("N across the journey", first stop to last) and so reads as a
+              contradiction next to it. */}
+          {showsCircles(view) && (
+            <JourneySummary
+              sightings={sightings}
+              demoMode={demoMode}
+              live={liveActive}
+              liveWindowMs={liveMode ? liveWindowMin * 60 * 1000 : null}
+              liveNowMs={liveMode ? liveLastUpdate?.getTime() ?? null : null}
+            />
+          )}
 
           {notice && (
             <div className="rounded-lg border border-info-line bg-info-soft text-info-ink px-3 py-2 text-body flex items-center gap-2">
@@ -954,7 +1308,43 @@ export default function PersonTracker() {
             </div>
           )}
 
-          {sightings.length === 0 ? (
+          {/* A search can be cut short two ways: a hard limit stopped it, or the
+              day held more stays than one response carries. Either way the
+              stays below are part of the window, not all of it. Said here,
+              beside them, rather than only inside the raw-records panel: an
+              operator who never opens that panel would read a part of the day
+              as all of it. */}
+          {(searchCapped || blocksTruncated) && (
+            <div className="mb-3 flex items-start gap-2 rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-body text-warning-ink">
+              <AlertTriangle size={16} className="mt-0.5 flex-none" />
+              <span>
+                {blocksTruncated
+                  ? `Showing the first ${searchResult.blocks.length.toLocaleString()} of ` +
+                    `${searchResult.total_blocks.toLocaleString()} stays.`
+                  : `Showing the ${SEARCH_RESULT_CAP.toLocaleString()} best matches.`}
+                {' '}Narrow the time window or cameras for a complete day.
+              </span>
+            </div>
+          )}
+
+          {/* Live, nothing seen yet. A live session legitimately has no stops
+              for a while — the person is simply not in front of a camera — so
+              this says what is happening instead of leaving a blank panel that
+              reads as a broken page. */}
+          {view === LIVE_WAITING && (
+            <div className="flex items-center gap-3 rounded-lg border border-line bg-surface-sunken px-3 py-4 text-body text-fg-secondary">
+              <Loader2 size={18} className="animate-spin text-brand" />
+              <span>
+                <span className="font-medium text-fg">Watching for this person.</span>{' '}
+                {replaying
+                  ? 'Replaying a journey — stops appear as the person moves.'
+                  : `Nothing in the last ${liveWindowMin} minute${liveWindowMin === 1 ? '' : 's'}. `
+                    + 'Stops appear here as soon as a camera sees them.'}
+              </span>
+            </div>
+          )}
+
+          {view === 'no-matches' && (
             <div className="rounded-lg border border-warning-line bg-warning-soft text-warning-ink px-3 py-3 text-body">
               <div className="flex items-center gap-2">
                 <Filter size={16} />
@@ -969,15 +1359,71 @@ export default function PersonTracker() {
                 <PlayCircle size={14} /> Or load a demo investigation instead
               </button>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-              {sightings.map((s) => (
-                <SightingCard key={s.sighting_id} sighting={s} />
-              ))}
-            </div>
+          )}
+
+          {/* Finished searches only — never beside the circles above. */}
+          {showsDayView(view) && (
+            <>
+              {/* 1 — the whole search in five numbers */}
+              <PresenceSummary
+                summary={presence.summary}
+                demoMode={demoMode}
+                edge={windowEdgeNotice}
+              />
+              {/* 2 and 3 — a day at a time: one bar carrying every camera, then
+                  the stays in the order they happened */}
+              <DayTimeline
+                days={presence.days}
+                // One scale for every collapsed day, so a short day looks
+                // short instead of filling its row like the longest one.
+                resultAxis={presence.resultAxis}
+                onOpen={(b) => setOpenBlockId(b.id)}
+                resolveCover={resolveCover}
+                onPlayDay={playDayClip}
+                stitching={phase === 'stitching'}
+              />
+              {/* the raw matches, closed by default and paged */}
+              <RawRecords
+                records={presence.records}
+                capped={searchCapped}
+                trimmed={Boolean(searchResult?.candidates_trimmed)}
+                totalMatched={searchResult?.total_matched ?? 0}
+              />
+            </>
           )}
         </section>
       )}
+
+      {/* Switching modes replaces the result, so say so before it goes. Only
+          raised when there is something to lose — see needsDiscardConfirm. */}
+      <ConfirmDialog
+        open={confirmLiveSwitch !== null}
+        onOpenChange={(open) => { if (!open) setConfirmLiveSwitch(null); }}
+        title={confirmLiveSwitch ? 'Start live tracking?' : 'Stop live tracking?'}
+        description={
+          confirmLiveSwitch
+            ? <>Live tracking starts a fresh watch, so these {sightings.length} stay{sightings.length === 1 ? '' : 's'} will be cleared from the screen. The recordings they came from are not affected.</>
+            : <>These {sightings.length} stay{sightings.length === 1 ? '' : 's'} were found by the live session and will be cleared. To keep them, cancel and use <b>Review as a day</b> instead — it lays out the same watch as stays, with the breaks and the frames behind each one.</>
+        }
+        confirmLabel={confirmLiveSwitch ? 'Start live tracking' : 'Stop live tracking'}
+        tone="danger"
+        onConfirm={() => {
+          const next = confirmLiveSwitch;
+          setConfirmLiveSwitch(null);
+          applyLiveMode(next);
+        }}
+      />
+
+      {/* 4 — the frames behind one stay */}
+      <BlockDrawer
+        block={openBlock}
+        open={!!openBlock}
+        onClose={() => setOpenBlockId(null)}
+        resolveCover={resolveCover}
+        resolveFrame={resolveFrame}
+        onPlayClip={playBlockClip}
+        stitching={phase === 'stitching'}
+      />
 
       {/* Step 3 — render progress ----------------------------------- */}
       {phase === 'stitching' && job && (
@@ -1023,7 +1469,7 @@ export default function PersonTracker() {
                 {demoMode ? (
                   <button
                     type="button"
-                    onClick={() => openDemoReport(sightings, searchResult || DEMO_SEARCH_RESULT)}
+                    onClick={() => openDemoReport(sightings, searchResult || DEMO_SEARCH_RESULT, locationLabel)}
                     className="inline-flex items-center gap-2 rounded-lg border border-line-strong px-3 py-1.5 text-body hover:bg-surface-sunken"
                   >
                     <FileText size={14} /> PDF report
@@ -1073,7 +1519,7 @@ export default function PersonTracker() {
 // `liveWindowMs` / `liveNowMs` are set during live tracking: a stop whose
 // newest record is older than the window (as of the last poll) is labelled
 // "last seen X ago" instead of looking live.
-function JourneySummary({ sightings, demoMode, searchResult, live = false, liveWindowMs = null, liveNowMs = null }) {
+function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null, liveNowMs = null }) {
   const [lightbox, setLightbox] = useState(null); // full-size snapshot viewer
   const summary = useMemo(() => {
     if (!sightings?.length) return null;
@@ -1247,14 +1693,6 @@ function JourneySummary({ sightings, demoMode, searchResult, live = false, liveW
         </div>
       )}
 
-      {/* compact stat strip */}
-      <div className="grid grid-cols-2 gap-px border-t border-line-subtle bg-surface-muted sm:grid-cols-4">
-        <MiniStat label="First seen" value={shortTime(first.started_at)} />
-        <MiniStat label="Last seen" value={shortTime(last.started_at)} />
-        <MiniStat label="Cameras" value={cams} />
-        <MiniStat label="Raw matches" value={searchResult?.total_matched ?? sightings.length} />
-      </div>
-
       {lightbox && <SnapshotLightbox src={lightbox} onClose={() => setLightbox(null)} />}
     </div>
   );
@@ -1309,86 +1747,6 @@ function SnapshotLightbox({ src, onClose }) {
       <span className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-full bg-white/10 px-3 py-1 text-caption text-white/80">
         click image to zoom · Esc to close
       </span>
-    </div>
-  );
-}
-
-// Compact stat cell for the timeline footer strip (gap-px on a slate bg draws
-// the hairline dividers between cells).
-function MiniStat({ label, value }) {
-  return (
-    <div className="bg-surface px-3 py-2.5 text-center">
-      <div className="text-micro font-semibold uppercase tracking-wide text-fg-subtle">{label}</div>
-      <div className="mt-0.5 text-body font-bold text-fg tabular-nums">{value}</div>
-    </div>
-  );
-}
-
-// Color-code the match strength so strong hits read green at a glance.
-function matchTone(pct) {
-  if (pct >= 80) return 'bg-success';
-  if (pct >= 60) return 'bg-warning';
-  return 'bg-slate-500';
-}
-
-function SightingCard({ sighting }) {
-  const started = formatTime(sighting.started_at);
-  const dur = secondsToHuman(secondsBetween(sighting.started_at, sighting.ended_at));
-  const cam = sighting.camera_name || sighting.camera_code || sighting.camera_id?.slice(0, 8) || '?';
-  const pct = Math.round((sighting.best_similarity || 0) * 100);
-  // The real matched-face crop: a demo cover, else the backend snapshot
-  // proxy resolving `best_snapshot_uri`. null → graceful placeholder tile.
-  const cover = sighting.cover || personTrackerService.snapshotUrl(sighting.best_snapshot_uri);
-  const [imgState, setImgState] = useState(cover ? 'loading' : 'none'); // loading|ok|error|none
-  const [open, setOpen] = useState(false); // full-size lightbox
-
-  return (
-    <div className="group overflow-hidden rounded-xl border border-line bg-surface shadow-sm transition duration-200 hover:-translate-y-0.5 hover:border-brand-line hover:shadow-lg">
-      <div className="relative aspect-video overflow-hidden bg-slate-900">
-        {cover && imgState !== 'error' ? (
-          <>
-            <img
-              src={cover}
-              alt={`Match on ${cam}`}
-              loading="lazy"
-              onClick={() => setOpen(true)}
-              onLoad={() => setImgState('ok')}
-              onError={() => setImgState('error')}
-              className={`h-full w-full cursor-zoom-in object-cover transition duration-300 group-hover:scale-[1.03] ${
-                imgState === 'ok' ? 'opacity-100' : 'opacity-0'
-              }`}
-            />
-            {imgState === 'loading' && <div className="absolute inset-0 animate-pulse bg-slate-800" />}
-          </>
-        ) : (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-slate-800 to-slate-900 text-fg-muted">
-            <CameraIcon size={22} className="mb-1" />
-            <span className="text-small">No snapshot</span>
-          </div>
-        )}
-
-        {/* match-strength pill */}
-        <span
-          className={`absolute right-2 top-2 inline-flex items-center rounded-full ${matchTone(pct)} px-2 py-0.5 text-caption font-bold text-white shadow-md ring-1 ring-white/25`}
-        >
-          {pct}% match
-        </span>
-
-        {/* camera label over a readability gradient */}
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent px-2.5 pb-2 pt-6">
-          <span className="inline-flex items-center gap-1.5 text-small font-semibold text-white drop-shadow">
-            <CameraIcon size={12} /> {cam}
-          </span>
-        </div>
-      </div>
-      <div className="flex items-center justify-between px-3 py-2.5 text-small">
-        <span className="inline-flex items-center gap-1.5 text-fg-secondary">
-          <Clock3 size={12} className="text-fg-subtle" /> {started}
-        </span>
-        <span className="font-medium text-fg-subtle">{dur}</span>
-      </div>
-
-      {open && <SnapshotLightbox src={cover} onClose={() => setOpen(false)} />}
     </div>
   );
 }
@@ -1448,39 +1806,4 @@ function UncoordinatedList({ stops }) {
       {missing.map((s) => s.name || s.camera_name || s.camera_code || s.camera_id).join(', ')}
     </div>
   );
-}
-
-function formatTime(iso) {
-  if (!iso) return '—';
-  try {
-    return new Date(iso).toLocaleString();
-  } catch {
-    return iso;
-  }
-}
-
-// Compact clock time (e.g. "10:42 AM") for the at-a-glance summary tiles.
-function shortTime(iso) {
-  if (!iso) return '—';
-  try {
-    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  } catch {
-    return iso;
-  }
-}
-
-function secondsBetween(a, b) {
-  try {
-    return Math.max(0, (new Date(b) - new Date(a)) / 1000);
-  } catch {
-    return 0;
-  }
-}
-
-function secondsToHuman(s) {
-  if (!s) return '0s';
-  if (s < 60) return `${Math.round(s)}s`;
-  const m = Math.floor(s / 60);
-  const r = Math.round(s - m * 60);
-  return `${m}m ${r}s`;
 }

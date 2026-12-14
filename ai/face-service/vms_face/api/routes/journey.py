@@ -35,8 +35,9 @@ from vms_face.journey import embed as jembed
 from vms_face.journey import fusion as jfusion
 from vms_face.journey import geo as jgeo
 from vms_face.journey import pdf as jpdf
+from vms_face.journey import query_cache
 from vms_face.journey import stitch_jobs
-from vms_face.journey.cluster import collapse
+from vms_face.journey.cluster import collapse, collapse_blocks_with_members, thin_by_time
 from vms_face.journey.contracts import (
     Candidate,
     ClusterRequest,
@@ -44,10 +45,12 @@ from vms_face.journey.contracts import (
     JobCreateResponse,
     JobStatus,
     JobStatusResponse,
+    QueryCreateResponse,
+    SearchBlocksResponse,
     SearchResponse,
     StitchRequest,
 )
-from vms_face.journey.search import query_appearance
+from vms_face.journey.search import query_appearance, query_appearance_window
 from vms_face.journey.window import parse_window_or_default
 from vms_face.services import audit as audit_log
 from vms_face.services.reid import expand_global_identity
@@ -58,6 +61,34 @@ router = APIRouter(prefix="/journey", tags=["journey"])
 _DEFAULT_WINDOW = getattr(settings, "journey_default_window", "7d")
 _DEFAULT_THRESHOLD = float(getattr(settings, "journey_similarity_threshold", 0.50))
 _DEFAULT_TOP_K = int(getattr(settings, "journey_search_top_k", 5000))
+# Grouped search only (group=true): walk the window a page at a time up to the
+# hard cap, instead of taking the best _DEFAULT_TOP_K hits in one call.
+_SEARCH_PAGE_SIZE = int(getattr(settings, "journey_search_page_size", 1000))
+_SEARCH_HARD_CAP = int(getattr(settings, "journey_search_hard_cap", 50000))
+# What bounds the REPLY, as opposed to the walk. Kept separate from the hard
+# cap so a deployment can widen the window it searches without widening what
+# it posts back through the gateway.
+_MAX_WIRE_CANDIDATES = int(getattr(settings, "journey_search_max_wire_candidates", 500))
+# The configured value, used exactly as set. A gap at or below the appearance
+# throttle interval will report a standing-still track's regular index writes as
+# breaks — settings.config_notes() warns about that at boot and on /healthz, and
+# nothing here overrides the number: an operator tuning this keeps exact control
+# of it, and the cost of a bad pair is a wrong "n breaks" label, not lost data.
+_BREAK_GAP_SEC = int(getattr(settings, "journey_block_break_gap_sec", 60))
+# The browser groups a past search on a 300-second gap (PRESENCE_GAP_SEC). The
+# server defaults to the same number so turning grouping on does not silently
+# regroup the day differently from the page the operator was just looking at.
+# Event ids per snapshot lookup. Well under Postgres' 65,535-parameter limit
+# with room for the query's other binds, and large enough that a full day is a
+# few dozen statements rather than thousands.
+_SNAPSHOT_LOOKUP_CHUNK = 1000
+
+# Read once at import, like the other tuning constants here. Flipping it takes a
+# restart, which is the same cost as the env change that sets it.
+_SERVER_GROUPING_ENABLED = bool(getattr(settings, "journey_server_grouping_enabled", True))
+
+_DEFAULT_GAP_SEC = 300
+_DEFAULT_BLOCK_PAGE_SIZE = 200
 # Burned-in clock labels (time_label / first_seen_label) must be IST regardless
 # of which container renders them — the stitch worker runs UTC, so a bare
 # .astimezone() rendered those labels 5:30 behind. Pin the display zone.
@@ -552,6 +583,18 @@ def _parse_camera_ids(raw: str) -> list[uuid.UUID] | None:
     return out or None
 
 
+def _chunked(ids, size: int = _SNAPSHOT_LOOKUP_CHUNK) -> list[list]:
+    """Split ids into IN(...)-sized batches.
+
+    Used for BOTH lookups below, not just the big one. The camera lookup is
+    bounded by how many cameras a tenant has, so it is safe today — but it is
+    the same unbounded shape, and "safe because of a number somewhere else" is
+    how the event lookup ended up 15,535 parameters from Postgres' limit.
+    """
+    ordered = list(ids)
+    return [ordered[i : i + size] for i in range(0, len(ordered), size)]
+
+
 async def _attach_camera_codes(session: AsyncSession, candidates: list[dict]) -> None:
     """Enrich candidate dicts with the human camera code+name and the snapshot
     crop. The Qdrant appearance payload carries camera_id and event_id but NOT
@@ -563,10 +606,12 @@ async def _attach_camera_codes(session: AsyncSession, candidates: list[dict]) ->
     # 1) camera code + human name (so the UI shows "office 13 - Camera 03",
     #    not the raw monitor_id).
     cam_ids = {c["camera_id"] for c in candidates}
-    rows = await session.execute(
-        select(Camera.id, Camera.code, Camera.name).where(Camera.id.in_(cam_ids))
-    )
-    meta_by_id = {row[0]: (row[1], row[2]) for row in rows.all()}
+    meta_by_id: dict = {}
+    for chunk in _chunked(cam_ids):
+        rows = await session.execute(
+            select(Camera.id, Camera.code, Camera.name).where(Camera.id.in_(chunk))
+        )
+        meta_by_id.update({row[0]: (row[1], row[2]) for row in rows.all()})
     for c in candidates:
         code, name = meta_by_id.get(c["camera_id"], (None, None))
         if c.get("camera_code") is None:
@@ -585,12 +630,21 @@ async def _attach_camera_codes(session: AsyncSession, candidates: list[dict]) ->
             except (ValueError, TypeError):
                 continue
     if event_ids:
-        rows = await session.execute(
-            select(DetectionEvent.id, DetectionEvent.snapshot_uri).where(
-                DetectionEvent.id.in_(event_ids)
+        # In chunks, never one IN(...) over the whole result. A grouped search
+        # walks up to journey_search_hard_cap (50,000) candidates, and one
+        # parameter per event put that query 15,535 parameters short of
+        # Postgres' hard limit of 65,535 — so raising the cap would not have
+        # degraded, it would have started failing outright. 2 MB of SQL text
+        # also costs a fresh plan every time. Chunked, the statement is a fixed
+        # shape the planner can reuse and the cap stops being load-bearing.
+        snap_by_event: dict[uuid.UUID, str | None] = {}
+        for chunk in _chunked(event_ids):
+            rows = await session.execute(
+                select(DetectionEvent.id, DetectionEvent.snapshot_uri).where(
+                    DetectionEvent.id.in_(chunk)
+                )
             )
-        )
-        snap_by_event = {row[0]: row[1] for row in rows.all()}
+            snap_by_event.update({row[0]: row[1] for row in rows.all()})
         for c in candidates:
             if c.get("snapshot_uri"):
                 continue
@@ -602,13 +656,90 @@ async def _attach_camera_codes(session: AsyncSession, candidates: list[dict]) ->
                 c["snapshot_uri"] = snap_by_event.get(ev)
 
 
-@router.post("/search", response_model=SearchResponse)
-async def journey_search(
+@router.post("/query", response_model=QueryCreateResponse)
+async def journey_query(
     file: UploadFile = File(..., description="Face photo (JPEG/PNG)"),
+    rt: FaceRuntime = Depends(runtime),
+    rec: Recognizer = Depends(recognizer),
+    actor: str = Depends(operator_id),
+    tenant_id: uuid.UUID = Depends(current_tenant_id),
+) -> QueryCreateResponse:
+    """Process a query photo once and hand back an id to search with.
+
+    Live tracking polls /search every few seconds. Uploading the photo each time
+    made the service redo every per-photo step — detect, embed, clothing colour,
+    the OSNet body vector — for the vector it had already computed. This does
+    that work once; the id is good for journey_query_ttl_sec.
+
+    The cached entry is derived data (a face embedding, its score and bbox, body
+    signals), not the photo, and it is keyed by the caller's tenant.
+    """
+    image_bytes = await file.read()
+    try:
+        query = jembed.embed_query_face(image_bytes, rt=rt, rec=rec)
+    except jembed.NoFaceError as e:
+        raise HTTPException(422, str(e)) from e
+    except InferenceError as e:
+        raise HTTPException(400, str(e)) from e
+
+    # Done here rather than per search, which is the point of the endpoint.
+    q_attrs, q_body = _query_body_signals(image_bytes, query.bbox)
+    try:
+        query_id = await query_cache.put(
+            tenant_id=tenant_id,
+            embedding=query.embedding,
+            det_score=query.det_score,
+            bbox=query.bbox,
+            body_attrs=q_attrs.to_payload(),
+            body_vec=q_body,
+        )
+    except query_cache.CacheUnavailable as e:
+        # 503, not 500: nothing is wrong with the request, the optimisation is
+        # just unavailable. The browser answers this by sending the photo on
+        # every poll instead — which is all it did before this route existed,
+        # so a Redis outage costs speed and not the feature.
+        raise HTTPException(503, "query cache unavailable - send the photo per search") from e
+
+    await audit_log.record(
+        actor=f"user:{actor}",
+        actor_kind="user",
+        action="journey_query",
+        tenant_id=tenant_id,
+        target_type="journey",
+        target_id=None,
+        reason="cached a journey query photo",
+        metadata={"query_id": str(query_id), "ttl_sec": query_cache.ttl_sec()},
+    )
+    return QueryCreateResponse(
+        query_id=query_id,
+        query_face_quality=query.det_score,
+        expires_in_sec=query_cache.ttl_sec(),
+        body_ready=q_body is not None,
+    )
+
+
+# response_model is deliberately NOT declared: this route answers with one of
+# two models, and the ungrouped one has to come back exactly as it does today.
+# Both are built explicitly below, so FastAPI serialises whichever it is given
+# without a union having to guess between them.
+@router.post("/search", response_model=None)
+async def journey_search(
+    # Either the photo or a query_id from POST /journey/query. The photo stays
+    # optional-with-a-default rather than being removed: every existing caller
+    # sends one and keeps working.
+    file: UploadFile | None = File(default=None, description="Face photo (JPEG/PNG)"),
+    query_id: str | None = Form(default=None, description="id from POST /journey/query"),
     window_start: str | None = Form(default=None),
     window_end: str | None = Form(default=None),
     min_similarity: float | None = Form(default=None),
     camera_ids: str = Form(default=""),
+    # Server-side grouping. Off by default: live mode polls this route every few
+    # seconds and merges raw candidates into its own rolling store, so it wants
+    # the flat list. A past search asks for blocks instead.
+    group: bool = Form(default=False),
+    gap_sec: int = Form(default=_DEFAULT_GAP_SEC, ge=1, le=86_400),
+    page: int = Form(default=1, ge=1),
+    page_size: int = Form(default=_DEFAULT_BLOCK_PAGE_SIZE, ge=1, le=1000),
     # Restrict the journey to specific cameras by their code/monitor_id (the
     # backend passes journey-enabled cameras here so the per-camera "Journey
     # mapping" toggle actually scopes the search). Resolved to UUIDs below.
@@ -619,17 +750,55 @@ async def journey_search(
     session: AsyncSession = Depends(db_session),
     actor: str = Depends(operator_id),
     tenant_id: uuid.UUID = Depends(current_tenant_id),
-) -> SearchResponse:
+) -> SearchResponse | SearchBlocksResponse:
     if appearance is None:
         raise HTTPException(503, "appearance search is disabled (qdrant_appearance_enabled=false)")
 
-    image_bytes = await file.read()
-    try:
-        query = jembed.embed_query_face(image_bytes, rt=rt, rec=rec)
-    except jembed.NoFaceError as e:
-        raise HTTPException(422, str(e)) from e
-    except InferenceError as e:
-        raise HTTPException(400, str(e)) from e
+    # The query comes from one of two places. A cached one has already been
+    # detected, embedded and had its body signals derived, so none of that is
+    # repeated here — that is the whole saving.
+    cached: dict | None = None
+    image_bytes = b""
+    if query_id:
+        if file is not None:
+            raise HTTPException(400, "send either a photo or a query_id, not both")
+        # Checked for shape before it reaches the key. The tenant prefix is what
+        # keeps customers apart, so free text here cannot reach another
+        # customer's data — but the route's own response model promises a UUID,
+        # and the prefix becomes load-bearing the moment anyone adds a pattern
+        # lookup over these keys.
+        #
+        # The SAME 410 as an expired one, deliberately. The browser already
+        # re-creates its query on a 410, so a malformed id heals itself without
+        # ever reaching the operator; a 400 would surface it as a failure for
+        # something nobody typed. It also keeps the one answer query_cache.get()
+        # gives for both "unknown" and "expired", which is what stops a caller
+        # learning whether some other id exists. Do not "improve" this to a 400.
+        try:
+            uuid.UUID(query_id)
+        except (ValueError, AttributeError, TypeError):
+            raise HTTPException(410, "query_id has expired — upload the photo again") from None
+        cached = await query_cache.get(tenant_id=tenant_id, query_id=query_id)
+        if cached is None:
+            # 410, not 404: the id was fine and the answer is "upload the photo
+            # again", which is a different move from "that route is wrong". The
+            # browser watches for this status to re-create its query mid-session.
+            raise HTTPException(410, "query_id has expired — upload the photo again")
+        query = jembed.QueryEmbedding(
+            embedding=cached["embedding"],
+            det_score=cached.get("det_score"),
+            bbox=cached.get("bbox"),
+        )
+    else:
+        if file is None:
+            raise HTTPException(400, "a face photo or a query_id is required")
+        image_bytes = await file.read()
+        try:
+            query = jembed.embed_query_face(image_bytes, rt=rt, rec=rec)
+        except jembed.NoFaceError as e:
+            raise HTTPException(422, str(e)) from e
+        except InferenceError as e:
+            raise HTTPException(400, str(e)) from e
 
     start, end = parse_window_or_default(window_start, window_end, _DEFAULT_WINDOW)
     threshold = min_similarity if min_similarity is not None else _DEFAULT_THRESHOLD
@@ -644,18 +813,68 @@ async def journey_search(
         cam_filter.extend(r[0] for r in rows.all())
     cam_filter = list(dict.fromkeys(cam_filter)) or None  # dedupe; None = all cameras
 
-    raw = await query_appearance(
-        appearance,
-        tenant_id=tenant_id,
-        embedding=query.embedding,
-        window_start=start,
-        window_end=end,
-        min_similarity=threshold,
-        camera_ids=cam_filter,
-        top_k=_DEFAULT_TOP_K,
-    )
+    # The query's own body signals, derived once: from the cache when the search
+    # came in as a query_id, otherwise from this request's photo. Hoisted above
+    # the search so a grouped walk can fuse each page as it arrives instead of
+    # holding every candidate's 512-float body vector until the end.
+    if cached is not None:
+        q_attrs = jbody.BodyAttributes.from_payload(cached.get("body_attrs") or {})
+        q_body_vec = cached.get("body_vec")
+    else:
+        q_attrs, q_body_vec = _query_body_signals(image_bytes, query.bbox)
+
+    # A service-wide refusal overrides the request. Not an error: the caller
+    # asked for a shape and gets the other supported one, which every caller
+    # already understands because it is what live mode speaks. That is what
+    # makes this a safe switch to throw during an incident.
+    if group and not _SERVER_GROUPING_ENABLED:
+        group = False
+
+    # Ungrouped keeps the single top_k call it has always made. Grouping walks
+    # the window in pages so the blocks describe the whole day rather than its
+    # best-scoring top_k, and reports `capped` when even that was cut short.
+    capped = False
+    body_used = False
+    if group:
+        # Fuse and strip per page. _apply_body_fusion reads only the candidate
+        # it is given, so the scores are the same as fusing the whole list —
+        # but peak memory is one page, not a whole day. See the note on
+        # query_appearance_window's on_page.
+        def _fuse_page(page: list[dict]) -> None:
+            nonlocal body_used
+            if _apply_body_fusion(q_attrs, q_body_vec, page):
+                body_used = True
+
+        raw, capped = await query_appearance_window(
+            appearance,
+            tenant_id=tenant_id,
+            embedding=query.embedding,
+            window_start=start,
+            window_end=end,
+            min_similarity=threshold,
+            camera_ids=cam_filter,
+            page_size=_SEARCH_PAGE_SIZE,
+            hard_cap=_SEARCH_HARD_CAP,
+            on_page=_fuse_page,
+        )
+    else:
+        raw = await query_appearance(
+            appearance,
+            tenant_id=tenant_id,
+            embedding=query.embedding,
+            window_start=start,
+            window_end=end,
+            min_similarity=threshold,
+            camera_ids=cam_filter,
+            top_k=_DEFAULT_TOP_K,
+        )
+        # One top_k call, so there are no pages to fuse as they arrive. Same
+        # fusion, from the signals derived above — a query_id search ranks
+        # identically to the upload it came from, rather than quietly losing
+        # body fusion for want of the original bytes.
+        body_used = _apply_body_fusion(q_attrs, q_body_vec, raw)
+
     await _attach_camera_codes(session, raw)
-    body_used = _fuse_body(image_bytes, query.bbox, raw)
     raw.sort(key=lambda c: c["similarity"], reverse=True)
     candidates = [Candidate(**c) for c in raw]
 
@@ -673,16 +892,58 @@ async def journey_search(
             "window_end": end.isoformat(),
             "threshold": threshold,
             "cameras": [str(c) for c in cam_filter] if cam_filter else None,
+            # Audit says what the operator was actually shown: a capped search
+            # answered a narrower question than the window they asked for.
+            "grouped": group,
+            "capped": capped,
+            # Which form the query took, so a cached search is still traceable
+            # to the photo that was uploaded and audited at /journey/query.
+            "query_id": query_id or None,
         },
     )
 
-    return SearchResponse(
+    if not group:
+        return SearchResponse(
+            query_face_quality=query.det_score,
+            candidates=candidates,
+            window_start=start,
+            window_end=end,
+            total_matched=len(candidates),
+            body_used=body_used,
+        )
+
+    pairs = collapse_blocks_with_members(
+        candidates, window_sec=gap_sec, break_gap_sec=_BREAK_GAP_SEC
+    )
+    total_blocks = len(pairs)
+    first = (page - 1) * page_size
+    page_pairs = pairs[first : first + page_size]
+    page_blocks = [b for b, _ in page_pairs]
+
+    # Only the raw records behind THIS page's blocks, thinned to what fits on
+    # the wire. The blocks above are already final -- their times, durations and
+    # break counts came from every record in the window -- so thinning here can
+    # only shorten the raw table and the drawer's filmstrip, never move a stay.
+    page_candidates, candidates_trimmed = thin_by_time(
+        [members for _, members in page_pairs], budget=_MAX_WIRE_CANDIDATES
+    )
+
+    return SearchBlocksResponse(
         query_face_quality=query.det_score,
-        candidates=candidates,
+        blocks=page_blocks,
+        candidates=page_candidates,
         window_start=start,
         window_end=end,
         total_matched=len(candidates),
+        total_blocks=total_blocks,
+        page=page,
+        page_size=page_size,
+        capped=capped,
+        candidates_trimmed=candidates_trimmed,
         body_used=body_used,
+        gap_sec=gap_sec,
+        # So the browser counts breaks by the server's rule, not its own copy.
+        break_gap_sec=_BREAK_GAP_SEC,
     )
 
 
@@ -700,36 +961,61 @@ def _pose_face_confidence(yaw) -> float:
     return 1.0 - (a - 20.0) / 40.0 * 0.65
 
 
-def _fuse_body(image_bytes: bytes, face_bbox: list[float] | None, raw: list[dict]) -> bool:
-    """Pose-aware face+body fusion. Extracts the query photo's clothing colour AND
-    its OSNet body embedding, then for each candidate blends the face cosine
-    (down-weighted when that candidate's face is profile) with the body signal
-    (OSNet cosine + clothing-colour agreement). So a side/occluded face with a
-    strong body match stays ranked high — the real-world case where face-only
-    loses people — while frontal faces stay face-driven. Returns whether any body
-    signal contributed."""
-    weights = jfusion.FusionWeights.from_settings()
-    try:
-        import numpy as np
+def _query_body_signals(
+    image_bytes: bytes, face_bbox: list[float] | None
+) -> tuple[jbody.BodyAttributes, list[float] | None]:
+    """The per-photo half of body fusion: clothing colour and the OSNet body
+    vector of the uploaded photo.
 
+    Called once per search (and once per POST /journey/query, which is the point
+    of that endpoint): it is the expensive half — a decode plus an OSNet forward
+    pass — and it depends only on the photo, so repeating it per poll bought
+    nothing. The per-candidate half is _apply_body_fusion."""
+    try:
         from vms_face.services.enrollment import _decode_image
         # Shared decoder: HEIC/HEIF (iPhone) fall back to PIL, matching the
         # query-face path — body fusion must see the same formats search does.
         frame = _decode_image(image_bytes)
     except Exception:
         frame = None
-        np = None
-    q_attrs = jbody.extract_clothing(frame, face_bbox=face_bbox) if frame is not None else jbody.BodyAttributes()
+    if frame is None:
+        return jbody.BodyAttributes(), None
+
+    q_attrs = jbody.extract_clothing(frame, face_bbox=face_bbox)
 
     # Query OSNet body embedding over the person region anchored on the query face.
-    q_body = None
-    if frame is not None and face_bbox is not None and np is not None:
+    q_body: list[float] | None = None
+    if face_bbox is not None:
         be = jbody.BodyEmbedder.shared()
         if be.enabled:
             fh, fw = frame.shape[:2]
             qb = be.embed(frame, person_bbox=jbody.person_bbox_from_face(face_bbox, fw, fh))
             if qb is not None:
-                q_body = np.asarray(qb, dtype=np.float32)
+                q_body = [float(v) for v in qb]
+    return q_attrs, q_body
+
+
+def _apply_body_fusion(
+    q_attrs: jbody.BodyAttributes, q_body_list: list[float] | None, raw: list[dict]
+) -> bool:
+    """Blend each candidate's face cosine (down-weighted when that candidate's
+    face is profile) with the body signal (OSNet cosine + clothing-colour
+    agreement). So a side/occluded face with a strong body match stays ranked
+    high — the real-world case where face-only loses people — while frontal faces
+    stay face-driven. Returns whether any body signal contributed.
+
+    Takes the query's signals as plain data, so they can come from this request's
+    photo or from the query cache and the ranking is the same either way."""
+    weights = jfusion.FusionWeights.from_settings()
+    try:
+        import numpy as np
+    except Exception:
+        np = None
+    q_body = (
+        np.asarray(q_body_list, dtype=np.float32)
+        if (q_body_list and np is not None)
+        else None
+    )
 
     body_used = False
     for c in raw:
