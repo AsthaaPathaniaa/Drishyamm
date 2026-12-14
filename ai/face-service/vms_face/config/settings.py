@@ -134,12 +134,23 @@ class Settings(BaseSettings):
     # is read against the request's gap_sec (default 300), not against
     # journey_cluster_window_sec. Mirrors the browser's BREAK_GAP_SEC so a
     # server-grouped block and a browser-grouped one count breaks the same way.
-    # Must stay ABOVE appearance_min_interval_sec: a throttled track writes one
-    # record every appearance_min_interval_sec while standing perfectly still,
-    # and at the old 60 s those regular gaps read as "3 breaks over a minute" on
-    # a stay where nobody moved. Must also stay below the grouping gap the
-    # caller sends (default 300), since a wider gap ends the stay instead.
-    journey_block_break_gap_sec: int = 240
+    # Must also stay below the grouping gap the caller sends (default 300),
+    # since a wider gap ends the stay instead.
+    #
+    # 60 because the throttle ships disabled, so rows arrive every second or two
+    # and a quiet minute is a real absence. This was briefly 240 -- raised to
+    # clear a throttled track's regular writes, which at 60 would have read as
+    # "3 breaks over a minute" on a stay where nobody moved -- but the throttle
+    # then shipped off and the raised number stayed behind. The cost of that is
+    # paid in silence: a two-minute absence goes unreported to guard against a
+    # rhythm nothing is producing.
+    #
+    # Turning APPEARANCE_THROTTLE_ENABLED on means raising this above
+    # APPEARANCE_MIN_INTERVAL_SEC in the same change. It is not derived
+    # automatically on purpose -- see tests/test_settings_consistency.py, which
+    # records why a silently corrected number is worse than a warned one --
+    # config_notes() and /healthz say so if the pair ever clashes.
+    journey_block_break_gap_sec: int = 60
     # How long a cached query vector stays usable (POST /journey/query). Live
     # tracking polls search every few seconds; re-detecting and re-embedding the
     # same uploaded photo each time is the same GPU work for the same answer.

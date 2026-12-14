@@ -128,14 +128,29 @@ class StandingStillTest(ThrottleBase):
         self.assertTrue(all(g <= settings.appearance_min_interval_sec + REVERIFY_SEC for g in gaps),
                         f"no gap wider than the interval plus one tick: {max(gaps)}")
 
-    def test_every_throttled_gap_stays_under_the_break_threshold(self):
-        # The reason journey_block_break_gap_sec had to move: if a throttled gap
-        # exceeded it, a stay would report breaks for someone standing still.
+    def test_every_throttled_gap_stays_under_the_gap_a_throttled_site_must_set(self):
+        """The pair that has to hold ONCE THE THROTTLE IS ON: a stationary
+        track's own regular writes must not be reported as breaks.
+
+        Deliberately not read against the shipped journey_block_break_gap_sec,
+        which is 60 because the throttle ships disabled. Enabling the throttle
+        means raising that gap in the same change -- config_notes() and /healthz
+        say so, and test_settings_consistency pins that warning. So the number
+        asserted here is the one such a site would set, not today's default:
+        reading the default would make this test pass or fail for a reason that
+        has nothing to do with the throttle."""
+        throttled_site_gap = settings.appearance_min_interval_sec + 60
         kept = [T0 + i * REVERIFY_SEC for i in range(300)
                 if self.offer(ts=T0 + i * REVERIFY_SEC).write]
         widest = max(b - a for a, b in zip(kept, kept[1:]))
-        self.assertLess(widest, settings.journey_block_break_gap_sec,
+        self.assertLess(widest, throttled_site_gap,
                         "a throttled gap would be counted as a break")
+        # And the premise worth stating out loud: today's default would NOT
+        # survive the throttle, which is exactly why turning it on is a two-part
+        # change rather than one switch.
+        self.assertGreater(widest, settings.journey_block_break_gap_sec,
+                           "if this ever passes, the default gap already clears "
+                           "the throttle and the warning is redundant")
 
 
 class RulesTest(ThrottleBase):

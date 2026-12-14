@@ -26,15 +26,22 @@ export const PRESENCE_GAP_SEC = 300;
 // stood out of sight, or the camera lost them — rather than the index simply
 // not having written for a while.
 //
-// This was 60 s, which was right when every re-check of an identified track
-// wrote a record. The service now writes one every APPEARANCE_MIN_INTERVAL_SEC
-// (180) for a track it has already identified, so at 60 s a person standing
-// perfectly still reported a break every three minutes. Above that interval,
-// the regular writes are invisible and only a real absence counts.
+// Only a fallback: a grouped response carries break_gap_sec and that wins, so
+// this is what an ungrouped or demo result counts with. It matches the
+// service's journey_block_break_gap_sec default rather than deciding anything.
+//
+// 60 because the appearance throttle ships disabled, so records arrive every
+// second or two and a quiet minute is a real absence. This was briefly 240, to
+// clear the regular writes of a THROTTLED track -- one record every
+// APPEARANCE_MIN_INTERVAL_SEC (180) for a track already identified, which at 60
+// would report a break every three minutes on a stay where nobody moved. The
+// throttle then shipped off and the raised number stayed, so a genuine
+// two-minute absence went unreported to guard against a rhythm nothing was
+// producing.
 //
 // Must stay below PRESENCE_GAP_SEC (300): a gap wider than that ends the stay
-// instead of marking a break in it. Mirrors journey_block_break_gap_sec.
-export const BREAK_GAP_SEC = 240;
+// instead of marking a break in it.
+export const BREAK_GAP_SEC = 60;
 
 // A record is captured, then written to the search index a moment later. Past
 // this much lag the two are different facts worth showing separately: a search

@@ -40,14 +40,36 @@ class TheConfiguredValueIsObeyedTest(unittest.TestCase):
     def test_the_shipped_defaults_are_used_as_written_and_say_nothing(self):
         s = mk()
         self.assertEqual(s.appearance_min_interval_sec, 180)
-        self.assertEqual(s.journey_block_break_gap_sec, 240)
+        # 60, not 240: the throttle ships disabled, so records arrive every
+        # second or two and a quiet minute is a real absence. 240 was the number
+        # a THROTTLED track needs, and carrying it while the throttle is off
+        # swallows genuine two-minute absences to guard against a rhythm nothing
+        # is producing.
+        self.assertEqual(s.journey_block_break_gap_sec, 60)
+        self.assertFalse(s.appearance_throttle_enabled, "the premise of the 60 above")
         self.assertEqual(s.config_notes(), [], "a sane default must not warn about itself")
+
+    def test_turning_the_throttle_on_without_raising_the_gap_warns(self):
+        """Why 60 is allowed to be the default rather than derived: the operator
+        is told. This is the safety net the 'use it and warn' design was chosen
+        for, so it is the test that earns that choice."""
+        s = mk(appearance_throttle_enabled=True)
+        notes = s.config_notes()
+        self.assertTrue(notes, "an enabled throttle over a 60 s gap must say so")
+        self.assertIn("JOURNEY_BLOCK_BREAK_GAP_SEC", notes[0])
+        self.assertIn("APPEARANCE_MIN_INTERVAL_SEC", notes[0])
+        # Warned, not corrected.
+        self.assertEqual(s.journey_block_break_gap_sec, 60)
+
+    def test_raising_the_gap_with_the_throttle_on_is_silent_again(self):
+        s = mk(appearance_throttle_enabled=True, journey_block_break_gap_sec=240)
+        self.assertEqual(s.config_notes(), [])
 
     def test_a_clashing_pair_still_uses_the_number_that_was_typed(self):
         # The case that used to refuse to boot, and then used to be corrected
-        # to 660. Neither now: 240 is what was configured, so 240 is what runs.
+        # to 660. Neither now: what was configured is what runs.
         s = mk(appearance_min_interval_sec=600)
-        self.assertEqual(s.journey_block_break_gap_sec, 240)
+        self.assertEqual(s.journey_block_break_gap_sec, 60)
         self.assertFalse(
             hasattr(s, "effective_block_break_gap_sec"),
             "no derived gap may exist — its existence is how overriding creeps back",

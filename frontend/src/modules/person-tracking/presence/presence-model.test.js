@@ -122,30 +122,37 @@ test('PRESENCE_GAP_SEC renders that same day as ten blocks or fewer, one snapsho
   assert.equal(model.blocks.reduce((n, b) => n + b.records.length, 0), day.length);
 });
 
-test('a gap the width of the index write cadence is not a break', () => {
-  // DELIBERATE CHANGE, and a real loss. This used to assert the opposite: the
-  // 60 s turn-aways in workingDay() were reported as breaks (>100 of them).
+test('a minute-long turn-away is reported as a break', () => {
+  // This assertion has been reversed twice, and the round trip is the point.
   //
-  // The service now writes one appearance every APPEARANCE_MIN_INTERVAL_SEC
-  // (180) for a track it has already identified, so gaps of that width mean
-  // "the index has not written yet", not "the person went away". Counting them
-  // would report breaks for someone standing perfectly still — so BREAK_GAP_SEC
-  // had to rise above that interval, and a 60 s absence no longer registers.
+  // Originally these ~60 s turn-aways WERE breaks. Then BREAK_GAP_SEC rose to
+  // 240 to clear the cadence of a THROTTLED track -- one row every
+  // APPEARANCE_MIN_INTERVAL_SEC (180) for a track already identified, whose
+  // regular gaps would otherwise read as breaks for someone standing perfectly
+  // still -- and this test was flipped to assert zero, recording that loss.
   //
-  // For an identified person the information was already gone at the source
-  // (their records are 180 s apart whatever we count). For an UNIDENTIFIED
-  // person, who is never throttled, it is still in the data and no longer
-  // surfaced. That is the cost of one global threshold.
+  // The throttle then shipped disabled, and the raised threshold stayed. So the
+  // loss was being paid with nothing bought: rows arrive every few seconds, a
+  // quiet minute is a genuine absence, and the page said nothing about it.
+  // BREAK_GAP_SEC is 60 again and the absences are visible again.
+  //
+  // What makes going back safe is that the pairing is now warned rather than
+  // assumed: enabling the throttle without raising this is reported by
+  // config_notes() and on /healthz. See test_settings_consistency.py.
   const day = workingDay();
   const model = buildPresence(collapse(day, PRESENCE_GAP_SEC), day, {});
   const totalBreaks = model.blocks.reduce((n, b) => n + b.breaks, 0);
-  assert.equal(totalBreaks, 0, '60 s turn-aways are below the threshold');
+  assert.ok(totalBreaks > 100,
+    `the day's turn-aways are absences and must be reported: got ${totalBreaks}`);
+  // The twenty-minute absences are NOT in that count: wider than
+  // PRESENCE_GAP_SEC, they end the stay rather than marking a break inside it.
+  assert.equal(model.blocks.length, 5, 'four real absences split the day into five stays');
 });
 
 test('an absence wider than the threshold is still a break, not a new stay', () => {
-  // The other half: breaks still exist. A gap in (BREAK_GAP_SEC, PRESENCE_GAP_SEC]
-  // is reported inside one stay rather than splitting it, which is the narrow
-  // band the threshold now leaves — 241-300 s.
+  // The other half: a gap in (BREAK_GAP_SEC, PRESENCE_GAP_SEC] is reported
+  // inside one stay rather than splitting it -- 61-300 s with the threshold at
+  // 60. A wider gap ends the stay, which is why the band has an upper edge.
   const day = [cand(DAY_START), cand(DAY_START + 250_000), cand(DAY_START + 255_000)];
   const model = buildPresence(collapse(day, PRESENCE_GAP_SEC), day, {});
   assert.equal(model.blocks.length, 1, 'a 250 s gap does not end the stay');
