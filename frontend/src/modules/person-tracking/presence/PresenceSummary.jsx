@@ -11,7 +11,7 @@
 // the span in the movement-timeline recap, the total here — each unlabelled,
 // one directly above the other, reading as the tool contradicting itself.
 // Adjacent and labelled, they read as what they are: two questions.
-import { Timer } from 'lucide-react';
+import { Info, Timer } from 'lucide-react';
 
 import { secondsToHuman, shortDay, shortTime } from '../time-format';
 
@@ -26,7 +26,7 @@ function Stat({ label, date, value, hint }) {
   );
 }
 
-export default function PresenceSummary({ summary, demoMode }) {
+export default function PresenceSummary({ summary, demoMode, edge = null }) {
   if (!summary) return null;
   const {
     firstSeenMs, lastSeenMs, locationCount, siteCount, spanSec, totalSeenSec,
@@ -82,6 +82,34 @@ export default function PresenceSummary({ summary, demoMode }) {
         <Stat label="Total time seen" value={secondsToHuman(totalSeenSec)} hint="stays added up" />
         <Stat label="Raw records" value={recordCount} />
       </div>
+
+      {/* The window ends close enough to now that its last stretch may still be
+          being written. Said as information, in the page's quiet style, not as
+          a warning: nothing is wrong and no action is needed — the point is only
+          that "Last seen 09:51" must not be read as "she left at 09:51" when
+          the index has not finished catching up. Absent on an older window,
+          which is almost every search. */}
+      {edge && (
+        <div className="flex items-start gap-2 border-t border-line-subtle bg-surface-sunken/60 px-4 py-2.5 text-small text-fg-muted">
+          <Info size={14} className="mt-0.5 shrink-0 text-fg-subtle" />
+          <p>
+            {edge.unsettledFromMs != null ? (
+              <>
+                Records in this result took up to {secondsToHuman(edge.worstDelaySec)} to become
+                searchable, so sightings after{' '}
+                <span className="font-semibold tabular-nums text-fg">
+                  {shortTime(new Date(edge.unsettledFromMs).toISOString())}
+                </span>{' '}
+                may not be here yet.
+              </>
+            ) : (
+              <>This window ends in the last few minutes, so the most recent sightings may not be
+              searchable yet.</>
+            )}{' '}
+            Turn on Live tracking to watch for new ones.
+          </p>
+        </div>
+      )}
     </div>
   );
 }

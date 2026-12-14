@@ -23,6 +23,8 @@ import {
   hoursIntoDay,
   sampleFilmstrip,
   saveDelaySec,
+  windowEdge,
+  WINDOW_EDGE_FRESH_SEC,
 } from './presence-model.js';
 
 // A local 9am so the generated day is one calendar day in every time zone.
@@ -797,4 +799,80 @@ test('an instant on the hour still gets an hour of axis to be drawn on', () => {
 test('the day key is the local calendar day', () => {
   assert.equal(dayKey(new Date(2026, 10, 5, 23, 30).getTime()), '2026-11-05');
   assert.equal(dayKey(new Date(2026, 0, 1, 0, 1).getTime()), '2026-01-01');
+});
+
+
+// ── windowEdge: the page stops claiming a day it has not finished reading ────
+//
+// A search at 14:30 cannot see a 14:29:40 sighting whose row lands in the index
+// at 14:30:10, and would report "last seen 09:51" as though nothing came after.
+// The fix is not to search less -- that trades real records for a guess about
+// the pipeline -- but to stop the page over-claiming.
+
+const EDGE_SUMMARY = (worstSaveDelaySec = null) => ({ worstSaveDelaySec });
+
+test('a window that ended minutes ago is flagged as still settling', () => {
+  const now = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const edge = windowEdge(EDGE_SUMMARY(130), { windowEndMs: now, nowMs: now });
+  assert.ok(edge, 'a window ending now must be flagged');
+  assert.equal(edge.worstDelaySec, 130);
+  assert.equal(edge.unsettledFromMs, now - 130_000, 'back by the worst observed delay');
+});
+
+test('an older window says nothing at all', () => {
+  const now = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const lastWeek = now - 7 * 24 * 3600 * 1000;
+  assert.equal(windowEdge(EDGE_SUMMARY(130), { windowEndMs: lastWeek, nowMs: now }), null);
+});
+
+test('the boundary is the freshness window, not an arbitrary minute', () => {
+  const now = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const justInside = now - (WINDOW_EDGE_FRESH_SEC - 60) * 1000;
+  const justOutside = now - (WINDOW_EDGE_FRESH_SEC + 60) * 1000;
+  assert.ok(windowEdge(EDGE_SUMMARY(30), { windowEndMs: justInside, nowMs: now }));
+  assert.equal(windowEdge(EDGE_SUMMARY(30), { windowEndMs: justOutside, nowMs: now }), null);
+});
+
+test('with no save times recorded the notice stays general instead of inventing one', () => {
+  const now = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const edge = windowEdge(EDGE_SUMMARY(null), { windowEndMs: now, nowMs: now });
+  assert.ok(edge, 'still worth saying the window is fresh');
+  assert.equal(edge.worstDelaySec, null);
+  assert.equal(edge.unsettledFromMs, null, 'no measured delay means no claimed cutoff');
+});
+
+test('the notice is pinned to the window, not to how long the page has been open', () => {
+  // The same result, read ten minutes later. The edge it describes has not
+  // moved: a result left on screen must not start claiming a staler cutoff.
+  const end = Date.UTC(2026, 11, 8, 14, 30, 0);
+  const a = windowEdge(EDGE_SUMMARY(130), { windowEndMs: end, nowMs: end });
+  const b = windowEdge(EDGE_SUMMARY(130), { windowEndMs: end, nowMs: end + 60_000 });
+  assert.deepEqual(a, b);
+});
+
+test('a missing window end is not guessed at', () => {
+  assert.equal(windowEdge(EDGE_SUMMARY(130), { windowEndMs: null }), null);
+  assert.equal(windowEdge(null, { windowEndMs: Date.now() }), null);
+});
+
+test('the worst save delay in a result is what the summary carries, not the average', () => {
+  // One slow camera is the whole point: an average would hide it, and the
+  // question the notice answers is how far back the page can still be wrong.
+  const t0 = DAY_START;
+  const recs = [
+    { ...cand(t0), saved_at: new Date(t0 + 5_000).toISOString() },
+    { ...cand(t0 + 3600_000, { cam: 'cam-b' }), saved_at: new Date(t0 + 3600_000 + 240_000).toISOString() },
+  ];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC).map((s, i) => ({
+    ...s, saved_at: recs[i].saved_at,
+  }));
+  const { worstSaveDelaySec } = buildPresence(sightings, recs, {}).summary;
+  assert.equal(worstSaveDelaySec, 240, 'the slow camera, not the mean of the two');
+});
+
+test('a result where nothing recorded a save time reports no delay rather than zero', () => {
+  const recs = [cand(DAY_START), cand(DAY_START + 10_000)];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.equal(model.summary.worstSaveDelaySec, null,
+    'absent is not the same as instant');
 });

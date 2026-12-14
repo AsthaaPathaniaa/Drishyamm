@@ -60,6 +60,54 @@ export function saveDelaySec(block, thresholdSec = SAVE_DELAY_NOTICE_SEC) {
   return delay > thresholdSec ? delay : null;
 }
 
+// How close to "now" a window has to end before its last stretch is still
+// being written. Generous on purpose: the point is to decide whether the
+// question "is this window settled?" is worth asking at all, not to predict
+// the lag.
+export const WINDOW_EDGE_FRESH_SEC = 600;
+
+/**
+ * Whether the end of a search window is recent enough that the index may not
+ * have caught up, and by how much — measured, not assumed.
+ *
+ * The defect this answers is not the missing minute. It is the page saying a
+ * day is complete when the pipeline is still writing the end of it: a search at
+ * 14:30 cannot see a 14:29:40 sighting that lands in the index at 14:30:10, and
+ * reports "last seen 09:51" as though nothing came after. An investigator reads
+ * that as "she left", which is a conclusion the data never supported.
+ *
+ * Cutting the window short instead — searching only up to 14:29 — trades real
+ * records for a guess about the pipeline, and the guess is wrong on exactly the
+ * busy day when it matters. So the window keeps every record and the page stops
+ * over-claiming.
+ *
+ * `worstDelaySec` is taken from this result's own blocks: every record carries
+ * when it became searchable, so the lag is in the data already and needs no
+ * extra query. Null when no block recorded one (older records), in which case
+ * the notice stays general rather than inventing a number.
+ *
+ * Returns null when the window ended long enough ago to be settled — most
+ * searches — so the page says nothing at all.
+ */
+export function windowEdge(summary, { windowEndMs, nowMs = Date.now() } = {}) {
+  if (!summary || windowEndMs == null) return null;
+  const sinceEnd = (nowMs - windowEndMs) / 1000;
+  if (!(sinceEnd < WINDOW_EDGE_FRESH_SEC)) return null;
+
+  const worst = summary.worstSaveDelaySec ?? null;
+  return {
+    // The notice is about the end of the window, so it is pinned to the window,
+    // not to "now": a result left open on screen does not start claiming a
+    // staler edge the longer nobody touches it.
+    atMs: windowEndMs,
+    worstDelaySec: worst,
+    // Only meaningful with a measured delay. Deliberately the WORST delay in
+    // the result and not the average: the question is how far back the page
+    // can still be wrong, and an average hides the slow camera.
+    unsettledFromMs: worst != null ? windowEndMs - worst * 1000 : null,
+  };
+}
+
 // The filmstrip takes one frame per slice, so a long stay is a readable strip
 // rather than a thousand near-identical crops.
 export const FILMSTRIP_SLICE_SEC = 600;
@@ -490,6 +538,16 @@ export function buildPresence(
       blockCount: blocks.length,
       recordCount: allRecords.length,
       breakGapSec: breakGap,
+      // The slowest any stay in this result took to become searchable. Carried
+      // so windowEdge() can say how far back the index may still be catching
+      // up without asking the service anything. Null when no record carried a
+      // save time, which is why absent is not the same as zero.
+      worstSaveDelaySec: (() => {
+        const seen = blocks
+          .map((b) => saveDelaySec(b, 0))
+          .filter((d) => d != null && d > 0);
+        return seen.length ? Math.max(...seen) : null;
+      })(),
     },
     days,
     // One scale for every day, so collapsed rows can be compared. Days are

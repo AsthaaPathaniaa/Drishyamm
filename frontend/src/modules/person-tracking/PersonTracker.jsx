@@ -46,7 +46,7 @@ import { useGroups } from '@/core/hooks/useQueries';
 import {
   accumulate, createStore, formatAgo, queryCachingUnavailable, staleAgeSec,
 } from './live-session';
-import { PRESENCE_GAP_SEC, buildPresence, placeLabel } from './presence/presence-model';
+import { PRESENCE_GAP_SEC, buildPresence, placeLabel, windowEdge } from './presence/presence-model';
 import {
   CLEARED_RESULT,
   needsDiscardConfirm,
@@ -782,6 +782,20 @@ export default function PersonTracker() {
   const blocksTruncated = Array.isArray(searchResult?.blocks)
     && (searchResult.total_blocks ?? 0) > searchResult.blocks.length;
 
+  // Whether this window ends close enough to now that the index may still be
+  // writing its last stretch. Measured from the result's own save times, so it
+  // costs no extra request. Computed from the result rather than from a clock
+  // tick: the notice describes the window, and a result sitting open on screen
+  // must not start claiming a staler edge the longer it is left there.
+  const windowEdgeNotice = useMemo(
+    () => (presence?.summary
+      ? windowEdge(presence.summary, {
+        windowEndMs: searchResult?.window_end ? Date.parse(searchResult.window_end) : null,
+      })
+      : null),
+    [presence, searchResult],
+  );
+
   const [openBlockId, setOpenBlockId] = useState(null);
   const openBlock = useMemo(
     () => presence?.blocks.find((b) => b.id === openBlockId) ?? null,
@@ -1275,7 +1289,11 @@ export default function PersonTracker() {
           {showsDayView(view) && (
             <>
               {/* 1 — the whole search in five numbers */}
-              <PresenceSummary summary={presence.summary} demoMode={demoMode} />
+              <PresenceSummary
+                summary={presence.summary}
+                demoMode={demoMode}
+                edge={windowEdgeNotice}
+              />
               {/* 2 and 3 — a day at a time: one bar carrying every camera, then
                   the stays in the order they happened */}
               <DayTimeline
