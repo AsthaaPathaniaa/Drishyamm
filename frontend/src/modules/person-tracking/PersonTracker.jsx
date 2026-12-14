@@ -13,6 +13,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import {
   AlertTriangle,
   BookOpen,
+  CalendarRange,
   Camera as CameraIcon,
   Check,
   ChevronDown,
@@ -65,6 +66,11 @@ import { formatTime, secondsToHuman, shortTime } from './time-format';
 const ORANGE = '#F7983A';
 
 const POLL_INTERVAL_MS = 2500;
+
+// Reviewing a live session searches a little before its first stop, so the
+// opening stay is not flush against the window edge — where it reads as having
+// been clipped by the search rather than being where the person arrived.
+const SESSION_REVIEW_PAD_SEC = 120;
 
 // Default search window — matches SEARCH_DEFAULT_WINDOW=7d on the service.
 const DEFAULT_WINDOW_DAYS = 7;
@@ -607,6 +613,37 @@ export default function PersonTracker() {
     setPhase('idle');
   }, []);
 
+  // A grouped response already holds the stays. Fall back to the round trip
+  // through /sightings/cluster whenever the service answered flat: an older
+  // smart-cam-ai that does not know `group`, or a current one with
+  // JOURNEY_SERVER_GROUPING_ENABLED turned off during an incident. Both shapes
+  // have to keep working, because that switch is only safe to throw if throwing
+  // it needs no browser deploy.
+  const applyResult = useCallback(async (result) => {
+    setSearchResult(result);
+    setSightings(
+      Array.isArray(result.blocks)
+        ? result.blocks
+        : await personTrackerService.clusterSightings(result.candidates, PRESENCE_GAP_SEC),
+    );
+    setPhase('reviewed');
+  }, []);
+
+  // The AI returns 422 when it cannot find a face in the uploaded photo — by far
+  // the most common failure. Turn the raw error into guidance rather than
+  // surfacing a bare AxiosError.
+  const searchFailed = useCallback((e) => {
+    console.error(e);
+    const raw = e.response?.data?.detail || e.response?.data?.error || e.message || '';
+    const noFace = e.response?.status === 422 || /no face/i.test(raw);
+    setError(
+      noFace
+        ? 'No face detected in the photo. Upload a clear, front-facing close-up of the face — not a full-body or scene shot.'
+        : (raw || 'search failed'),
+    );
+    setPhase('idle');
+  }, []);
+
   const runSearch = useCallback(async () => {
     if (!file) return;
     resetLiveStore();
@@ -650,34 +687,11 @@ export default function PersonTracker() {
         }
       }
 
-      setSearchResult(result);
-      // A grouped response already holds the stays. Fall back to the round
-      // trip through /sightings/cluster whenever the service answered flat:
-      // an older smart-cam-ai that does not know `group`, or a current one
-      // with JOURNEY_SERVER_GROUPING_ENABLED turned off during an incident.
-      // Both shapes have to keep working here, because that switch is only
-      // safe to throw if throwing it needs no browser deploy.
-      setSightings(
-        Array.isArray(result.blocks)
-          ? result.blocks
-          : await personTrackerService.clusterSightings(result.candidates, PRESENCE_GAP_SEC),
-      );
-      setPhase('reviewed');
+      await applyResult(result);
     } catch (e) {
-      console.error(e);
-      const raw = e.response?.data?.detail || e.response?.data?.error || e.message || '';
-      // The AI returns 422 when it can't find a face in the uploaded photo — by
-      // far the most common failure. Turn the raw error into clear guidance
-      // instead of surfacing a bare AxiosError.
-      const noFace = e.response?.status === 422 || /no face/i.test(raw);
-      setError(
-        noFace
-          ? 'No face detected in the photo. Upload a clear, front-facing close-up of the face — not a full-body or scene shot.'
-          : (raw || 'search failed'),
-      );
-      setPhase('idle');
+      searchFailed(e);
     }
-  }, [file, windowDays, minSimilarity, resetLiveStore]);
+  }, [file, windowDays, minSimilarity, resetLiveStore, applyResult, searchFailed]);
 
   // Turn a camera ON/OFF for person tracking (persists; checkbox = ON).
   const toggleCameraTracking = useCallback(async (cam) => {
@@ -873,6 +887,51 @@ export default function PersonTracker() {
     // the waiting state to appear until the first poll lands.
     setPhase(next ? 'reviewed' : 'idle');
   }, [resetLiveStore]);
+
+  // Leaving live without losing the watch.
+  //
+  // Live shows the circles and the day view shows the stays, and the two cannot
+  // be on screen together — their two durations answer different questions and
+  // read as the page contradicting itself. That fix took the day view off live,
+  // and with it the stay rows, the drawer, the breaks and the raw records: to
+  // get any of them back an operator had to turn live off, lose the session,
+  // and run a fresh search by hand for a window they had just finished
+  // watching. The page already knows that window, so it should do it.
+  //
+  // This is a real search over the watched span rather than a re-render of the
+  // stops already on screen. The live store accumulates stops across polls
+  // while searchResult holds only the latest poll, so re-rendering would pair
+  // the session's stays with one poll's records — a day view whose stays and
+  // raw records describe different windows. One search gets both from the same
+  // answer, and gets server-side grouping besides.
+  const reviewSessionAsDay = useCallback(async () => {
+    if (!file || !sightings.length) return;
+    const firstMs = Math.min(...sightings.map((s) => Date.parse(s.started_at)));
+    // A stop sitting exactly on the window edge reads as clipped, and the
+    // watch began before its first match landed.
+    const start = new Date(firstMs - SESSION_REVIEW_PAD_SEC * 1000);
+    const end = new Date();
+
+    setLiveMode(false);
+    resetLiveStore();
+    setOpenBlockId(null);
+    setNotice(null);
+    setError(null);
+    setPhase('searching');
+    try {
+      const result = await personTrackerService.search(file, {
+        windowStart: start.toISOString(),
+        windowEnd: end.toISOString(),
+        minSimilarity,
+        group: true,
+        gapSec: PRESENCE_GAP_SEC,
+        pageSize: BLOCK_PAGE_SIZE,
+      });
+      await applyResult(result);
+    } catch (e) {
+      searchFailed(e);
+    }
+  }, [file, sightings, minSimilarity, resetLiveStore, applyResult, searchFailed]);
 
   const [confirmLiveSwitch, setConfirmLiveSwitch] = useState(null);  // null | boolean (the next mode)
   const requestLiveMode = useCallback(() => {
@@ -1207,6 +1266,22 @@ export default function PersonTracker() {
               {liveMode && liveLastUpdate && (
                 <span className="ml-auto text-small tabular-nums text-danger">refreshed {liveLastUpdate.toLocaleTimeString()}</span>
               )}
+              {/* The way back to the day view. Only with stops to review and a
+                  photo to search with: a demo replay has neither, and an empty
+                  watch has nothing to show. Not offered as "stop tracking",
+                  because stopping is what the operator wants least — they want
+                  what they just watched, laid out. */}
+              {liveMode && !demoMode && file && sightings.length > 0 && (
+                <button
+                  type="button"
+                  onClick={reviewSessionAsDay}
+                  disabled={phase === 'searching'}
+                  className={`${liveLastUpdate ? '' : 'ml-auto'} inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-surface px-2.5 py-1 text-small font-semibold text-danger-ink hover:bg-danger-soft disabled:opacity-60`}
+                >
+                  <CalendarRange size={14} />
+                  {phase === 'searching' ? 'Laying out the day…' : 'Review as a day'}
+                </button>
+              )}
             </div>
           )}
 
@@ -1327,7 +1402,7 @@ export default function PersonTracker() {
         description={
           confirmLiveSwitch
             ? <>Live tracking starts a fresh watch, so these {sightings.length} stay{sightings.length === 1 ? '' : 's'} will be cleared from the screen. The recordings they came from are not affected.</>
-            : <>These {sightings.length} stay{sightings.length === 1 ? '' : 's'} were found by the live session and will be cleared. Search again to look over a past window.</>
+            : <>These {sightings.length} stay{sightings.length === 1 ? '' : 's'} were found by the live session and will be cleared. To keep them, cancel and use <b>Review as a day</b> instead — it lays out the same watch as stays, with the breaks and the frames behind each one.</>
         }
         confirmLabel={confirmLiveSwitch ? 'Start live tracking' : 'Stop live tracking'}
         tone="danger"

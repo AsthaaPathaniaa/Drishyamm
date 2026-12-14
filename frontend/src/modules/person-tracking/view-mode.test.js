@@ -160,3 +160,41 @@ test('a cleared result shows no timeline at all', () => {
 test('the cleared shape cannot be mutated by a caller', () => {
   assert.throws(() => { CLEARED_RESULT.searchResult = { candidates: [] }; }, TypeError);
 });
+
+// ── "Review as a day" ───────────────────────────────────────────────────────
+//
+// The button ends the live session and searches the span that was watched. It
+// adds no mode: the rule below already says what the page shows once live is
+// off and a result has arrived. These pin that the handover lands where it
+// should, because the button's whole purpose is reaching this state without
+// the operator losing the watch and re-searching by hand.
+
+test('leaving live with a result in hand lands on the day view, not on circles', () => {
+  const view = resultView({ liveActive: false, sightingCount: 7, hasPresence: true });
+  assert.equal(view, DAY);
+  assert.ok(showsDayView(view));
+  assert.ok(!showsCircles(view), 'the two timelines must never be on screen together');
+});
+
+test('the search behind the button runs while live is already off', () => {
+  // Live is cleared first and the result arrives after, so there is a moment
+  // with no stops and no presence. It must read as "nothing to draw" rather
+  // than as "no matches" — the search has not answered yet.
+  const midFlight = resultView({ liveActive: false, sightingCount: 0, hasPresence: false });
+  assert.equal(midFlight, NO_MATCHES);
+  // Which is why PersonTracker holds phase 'searching' across the handover:
+  // the results panel is not rendered from this rule until the phase says so.
+});
+
+test('a watch with nothing in it offers nothing to lay out', () => {
+  // The button is hidden in this state: there is no span to search and no stop
+  // to keep, so the only honest action is the Live toggle itself.
+  assert.equal(resultView({ liveActive: true, sightingCount: 0 }), LIVE_WAITING);
+  assert.ok(!needsDiscardConfirm({ sightingCount: 0 }), 'nothing to lose, nothing to ask');
+});
+
+test('a watch that found stops is worth keeping, which is what the button is for', () => {
+  assert.equal(resultView({ liveActive: true, sightingCount: 7 }), LIVE);
+  assert.ok(needsDiscardConfirm({ sightingCount: 7 }),
+    'turning live off here discards real findings — the dialog points at the button');
+});
