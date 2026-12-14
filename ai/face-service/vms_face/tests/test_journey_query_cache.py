@@ -42,6 +42,9 @@ class FakeRedis:
     def __init__(self):
         self.store: dict[str, str] = {}
         self.ttl: dict[str, int] = {}
+        # Counted so a test can assert a malformed id is refused by its shape
+        # rather than by failing to find anything.
+        self.gets = 0
 
     async def set(self, key, value, ex=None):
         self.store[key] = value
@@ -50,6 +53,7 @@ class FakeRedis:
         return True
 
     async def get(self, key):
+        self.gets += 1
         return self.store.get(key)
 
     def expire_everything(self):
@@ -217,6 +221,30 @@ class QueryRouteTest(unittest.TestCase):
         r = self.search(query_id=qid)
         self.assertEqual(r.status_code, 410)
         self.assertIn("expired", r.json()["detail"].lower())
+
+    def test_a_malformed_query_id_is_the_same_410_and_never_reaches_redis(self):
+        """Checked for shape before it is pasted into a key. The SAME status as
+        an expired one on purpose: the browser already re-creates its query on a
+        410, so junk heals itself instead of surfacing as a failure for
+        something nobody typed -- and one answer for malformed, unknown and
+        expired is what stops a caller learning which ids exist."""
+        for junk in ("not-a-uuid", "../../etc/passwd", "*", "", "   ", "1"):
+            with self.subTest(query_id=junk):
+                r = self.search(query_id=junk)
+                # An empty string is falsy, so it takes the no-photo branch
+                # rather than the ticket branch -- also a refusal, not a search.
+                self.assertIn(r.status_code, (400, 410), r.text)
+                if r.status_code == 410:
+                    self.assertIn("expired", r.json()["detail"].lower())
+
+    def test_a_wildcard_query_id_cannot_be_used_to_probe_for_keys(self):
+        """The tenant prefix is what keeps customers apart, so this was never a
+        way out of a tenant. It is pinned because the prefix stops being the
+        only guard the moment anyone adds a pattern lookup over these keys."""
+        self.create_query()                       # a real ticket exists
+        r = self.search(query_id="*")
+        self.assertEqual(r.status_code, 410)
+        self.assertEqual(self.redis.gets, 0, "a malformed id must not reach redis at all")
 
     def test_another_tenants_query_id_is_410_not_a_search(self):
         qid = self.create_query()["query_id"]

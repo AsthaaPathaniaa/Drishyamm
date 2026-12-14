@@ -78,8 +78,14 @@ APPEARANCE_UPSERT_LATENCY = Histogram(
 # working too well, if "first"/"interval" ever fall to nothing.
 APPEARANCE_WRITE_DECISIONS = Counter(
     "vms_appearance_write_decisions_total",
+    # Every reason appearance_throttle.decide() can return. identity_changed was
+    # missing: a help line that omits a value it emits is worse than no list,
+    # because the absent one reads as impossible. It is also the reason that
+    # matters most here — an identity flip is the audit-trail record, and this
+    # is the metric the throttle's own comment says to watch for a day before
+    # switching it on.
     "Appearance-log write decisions by reason (first, quality_jump, interval, "
-    "unidentified, throttle_off, no_track, throttled)",
+    "identity_changed, unidentified, throttle_off, no_track, throttled)",
     ["reason"],
 )
 # How long after a camera saw someone the record became searchable: queue wait

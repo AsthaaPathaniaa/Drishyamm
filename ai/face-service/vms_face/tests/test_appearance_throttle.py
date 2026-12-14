@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import inspect
+import re
 import unittest
 import uuid
 from unittest import mock
@@ -347,3 +349,28 @@ class IdentityChangeTest(ThrottleBase):
         self.assertTrue(self.decide(ts=1001.0, person=self.P_B, track=TRACK).write)
         self.assertFalse(self.decide(ts=1001.0, person=self.P_A, track=other).write)
 
+
+
+class MetricDescribesWhatItEmitsTest(unittest.TestCase):
+    """The throttle's own comment tells an operator to watch
+    vms_appearance_write_decisions_total by reason for a day before switching
+    the throttle on. A help line that omits a reason the code emits is worse
+    than no list at all: the absent one reads as impossible, and the one that
+    was absent -- identity_changed -- is the audit-trail case."""
+
+    def test_every_reason_decide_can_return_is_named_in_the_help_line(self):
+        from vms_face.core import metrics
+        help_text = metrics.APPEARANCE_WRITE_DECISIONS._documentation
+        # Read off decide()'s source rather than retyped here, so a new reason
+        # fails this test instead of quietly joining the ones nobody lists.
+        src = inspect.getsource(throttle.decide)
+        emitted = set(re.findall(r'Decision\(\s*(?:True|False)\s*,\s*"([a-z_]+)"', src))
+        self.assertTrue(emitted, "premise: decide() returns named reasons")
+        missing = sorted(r for r in emitted if r not in help_text)
+        self.assertEqual(missing, [], f"emitted but not described: {missing}")
+
+    def test_identity_changed_specifically(self):
+        # The one that was missing. Named on its own so the reason it matters
+        # survives a future refactor of the test above.
+        from vms_face.core import metrics
+        self.assertIn("identity_changed", metrics.APPEARANCE_WRITE_DECISIONS._documentation)

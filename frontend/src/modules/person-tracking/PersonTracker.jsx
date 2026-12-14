@@ -50,6 +50,7 @@ import {
 import { PRESENCE_GAP_SEC, buildPresence, placeLabel, windowEdge } from './presence/presence-model';
 import {
   CLEARED_RESULT,
+  LIVE_WAITING,
   needsDiscardConfirm,
   resultView,
   showsCircles,
@@ -1330,7 +1331,7 @@ export default function PersonTracker() {
               for a while — the person is simply not in front of a camera — so
               this says what is happening instead of leaving a blank panel that
               reads as a broken page. */}
-          {view === 'live-waiting' && (
+          {view === LIVE_WAITING && (
             <div className="flex items-center gap-3 rounded-lg border border-line bg-surface-sunken px-3 py-4 text-body text-fg-secondary">
               <Loader2 size={18} className="animate-spin text-brand" />
               <span>

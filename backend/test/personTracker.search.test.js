@@ -179,3 +179,42 @@ describe('journey query creation', () => {
     expect(mockPost).not.toHaveBeenCalled();
   });
 });
+
+// ── the query route's schema (CLAUDE.md: a new route that takes a body) ──────
+describe('query route validation', () => {
+  const schema = require('../src/validations/personTracker.validation').createQuery;
+
+  test('an empty body passes — the route carries a file, not fields', () => {
+    const { error } = schema.validate({}, { abortEarly: false, stripUnknown: true });
+    expect(error).toBeUndefined();
+  });
+
+  test('stray fields are dropped rather than forwarded upstream', () => {
+    // The real effect of the schema. Nothing should be able to smuggle a field
+    // that a later version of the upstream route might start reading.
+    const { error, value } = schema.validate(
+      { tenant_id: 'someone-else', min_similarity: 0.1 },
+      { abortEarly: false, stripUnknown: true },
+    );
+    expect(error).toBeUndefined();
+    expect(value).toEqual({});
+  });
+
+  test('the schema is wired after multer, not before it', () => {
+    // A validate() placed in the route file would run before the multipart body
+    // was parsed: req.body would be {} and any schema would pass, which looks
+    // like validation and is not. Pinned because moving it to the route file is
+    // exactly the "tidy-up" that would silently disable it.
+    const createQuery = require('../src/controllers/personTracker.controller').createQuery;
+    expect(Array.isArray(createQuery)).toBe(true);
+    expect(createQuery.length).toBeGreaterThanOrEqual(3);
+  });
+
+  test('/search has no schema, deliberately', () => {
+    // The rule's second half: a schema stricter than what the frontend already
+    // sends turns a working request into a 400. The AI service bounds the
+    // grouping fields instead.
+    const schemas = require('../src/validations/personTracker.validation');
+    expect(Object.keys(schemas)).toEqual(['createQuery']);
+  });
+});

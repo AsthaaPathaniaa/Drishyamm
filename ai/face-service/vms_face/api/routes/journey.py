@@ -762,6 +762,22 @@ async def journey_search(
     if query_id:
         if file is not None:
             raise HTTPException(400, "send either a photo or a query_id, not both")
+        # Checked for shape before it reaches the key. The tenant prefix is what
+        # keeps customers apart, so free text here cannot reach another
+        # customer's data — but the route's own response model promises a UUID,
+        # and the prefix becomes load-bearing the moment anyone adds a pattern
+        # lookup over these keys.
+        #
+        # The SAME 410 as an expired one, deliberately. The browser already
+        # re-creates its query on a 410, so a malformed id heals itself without
+        # ever reaching the operator; a 400 would surface it as a failure for
+        # something nobody typed. It also keeps the one answer query_cache.get()
+        # gives for both "unknown" and "expired", which is what stops a caller
+        # learning whether some other id exists. Do not "improve" this to a 400.
+        try:
+            uuid.UUID(query_id)
+        except (ValueError, AttributeError, TypeError):
+            raise HTTPException(410, "query_id has expired — upload the photo again") from None
         cached = await query_cache.get(tenant_id=tenant_id, query_id=query_id)
         if cached is None:
             # 410, not 404: the id was fine and the answer is "upload the photo

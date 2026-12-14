@@ -11,6 +11,8 @@ const multer = require('multer');
 const FormData = require('form-data');
 
 const asyncHandler = require('../middleware/asyncHandler');
+const validate = require('../middleware/validate');
+const ptValidation = require('../validations/personTracker.validation');
 const AppError = require('../utils/AppError');
 const logger = require('../config/logger');
 const { aiAuthHeader } = require('../utils/aiTenant');
@@ -96,6 +98,11 @@ async function attachCameraNames(rows) {
 // detected, embedded and body-analysed on every poll for the same vector.
 const createQuery = [
   upload.single('file'),
+  // After multer, not before it. CLAUDE.md asks for validate(schema) wired in
+  // the route, but multer runs inside this array: a validate() in the route file
+  // would see req.body before the multipart body had been parsed -- an empty
+  // object that passes any schema, which looks like validation and is not.
+  validate(ptValidation.createQuery),
   asyncHandler(async (req, res) => {
     if (!req.file) throw new AppError('face photo required', 400);
     const fd = new FormData();
