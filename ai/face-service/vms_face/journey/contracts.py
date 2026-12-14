@@ -113,9 +113,12 @@ class SearchBlocksResponse(BaseModel):
     making `candidates` mean something new) would change that path. A caller
     that does not ask for grouping gets SearchResponse, unchanged.
 
-    `candidates` holds the raw records of the blocks ON THIS PAGE only, so the
-    frame-by-frame drawer still works while the wire payload stays bounded by
-    page_size instead of the whole window.
+    `candidates` holds the raw records of the blocks ON THIS PAGE only, and is
+    additionally capped at journey_search_max_wire_candidates and sampled across
+    time, so the frame-by-frame drawer still works while the reply stays inside
+    the gateway's size ceiling. `blocks` is never capped: the stays have to
+    describe the whole window or the page would claim a day the person was not
+    seen on.
     """
     query_face_quality: float | None
     blocks: list[Block]
@@ -127,6 +130,13 @@ class SearchBlocksResponse(BaseModel):
     page: int                              # 1-based
     page_size: int
     capped: bool                           # a hard limit cut the window short
+    # The raw record list was sampled down to fit the wire. Separate from
+    # `capped` because they mean different things to an investigator: `capped`
+    # says the window was not fully walked and a stay may be missing, while this
+    # says every stay is here and only the frame-level rows behind them were
+    # thinned. Conflating the two would have the page warn about a missing day
+    # when nothing is missing.
+    candidates_trimmed: bool = False
     body_used: bool = False
     gap_sec: int                           # the gap the blocks were grouped on
     # The gap this response's `breaks` counts were taken at. Sent because the

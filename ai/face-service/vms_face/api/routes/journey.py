@@ -37,7 +37,7 @@ from vms_face.journey import geo as jgeo
 from vms_face.journey import pdf as jpdf
 from vms_face.journey import query_cache
 from vms_face.journey import stitch_jobs
-from vms_face.journey.cluster import collapse, collapse_blocks_with_members
+from vms_face.journey.cluster import collapse, collapse_blocks_with_members, thin_by_time
 from vms_face.journey.contracts import (
     Candidate,
     ClusterRequest,
@@ -65,6 +65,10 @@ _DEFAULT_TOP_K = int(getattr(settings, "journey_search_top_k", 5000))
 # hard cap, instead of taking the best _DEFAULT_TOP_K hits in one call.
 _SEARCH_PAGE_SIZE = int(getattr(settings, "journey_search_page_size", 1000))
 _SEARCH_HARD_CAP = int(getattr(settings, "journey_search_hard_cap", 50000))
+# What bounds the REPLY, as opposed to the walk. Kept separate from the hard
+# cap so a deployment can widen the window it searches without widening what
+# it posts back through the gateway.
+_MAX_WIRE_CANDIDATES = int(getattr(settings, "journey_search_max_wire_candidates", 500))
 # The configured value, used exactly as set. A gap at or below the appearance
 # throttle interval will report a standing-still track's regular index writes as
 # breaks — settings.config_notes() warns about that at boot and on /healthz, and
@@ -900,11 +904,13 @@ async def journey_search(
     page_pairs = pairs[first : first + page_size]
     page_blocks = [b for b, _ in page_pairs]
 
-    # Only the raw records behind THIS page's blocks, so the frame-by-frame
-    # drawer still works without a whole day's candidates on the wire. Taken
-    # from the grouping itself, best-first like the flat response.
-    page_candidates = [c for _, members in page_pairs for c in members]
-    page_candidates.sort(key=lambda c: c.similarity, reverse=True)
+    # Only the raw records behind THIS page's blocks, thinned to what fits on
+    # the wire. The blocks above are already final -- their times, durations and
+    # break counts came from every record in the window -- so thinning here can
+    # only shorten the raw table and the drawer's filmstrip, never move a stay.
+    page_candidates, candidates_trimmed = thin_by_time(
+        [members for _, members in page_pairs], budget=_MAX_WIRE_CANDIDATES
+    )
 
     return SearchBlocksResponse(
         query_face_quality=query.det_score,
@@ -917,6 +923,7 @@ async def journey_search(
         page=page,
         page_size=page_size,
         capped=capped,
+        candidates_trimmed=candidates_trimmed,
         body_used=body_used,
         gap_sec=gap_sec,
         # So the browser counts breaks by the server's rule, not its own copy.

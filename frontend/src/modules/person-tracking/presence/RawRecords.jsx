@@ -10,7 +10,7 @@ import { ChevronDown, ChevronRight, Table2 } from 'lucide-react';
 import { RECORDS_PAGE_SIZE } from './presence-model';
 import { formatTime } from '../time-format';
 
-export default function RawRecords({ records, capped }) {
+export default function RawRecords({ records, capped, trimmed = false, totalMatched = 0 }) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState(0);
 
@@ -33,15 +33,34 @@ export default function RawRecords({ records, capped }) {
         {open ? <ChevronDown size={14} className="text-fg-subtle" /> : <ChevronRight size={14} className="text-fg-subtle" />}
         <Table2 size={14} className="text-fg-subtle" />
         <span className="text-body font-semibold text-fg">Show all records</span>
-        <span className="text-small text-fg-muted">{records.length} raw match{records.length === 1 ? '' : 'es'}</span>
+        {/* Say "500 of 46,112" rather than "500", so the count on the closed bar
+            is not read as the whole window. */}
+        <span className="text-small text-fg-muted">
+          {trimmed && totalMatched > records.length
+            ? `${records.length.toLocaleString()} of ${totalMatched.toLocaleString()} raw matches`
+            : `${records.length.toLocaleString()} raw match${records.length === 1 ? '' : 'es'}`}
+        </span>
       </button>
 
       {open && (
         <div className="border-t border-line-subtle">
+          {/* Two different shortfalls, and an investigator needs to tell them
+              apart. `capped` means the window was not fully searched, so a stay
+              could be missing from the timeline above. `trimmed` means every
+              stay is up there and only these frame-level rows were sampled
+              down — nothing is missing, so it must not read like a warning. */}
           {capped && (
             <p className="border-b border-warning-line bg-warning-soft px-4 py-2 text-small text-warning-ink">
-              The search hit its limit, so these {records.length} records are the best matches it
-              reached — not every record in the window. Lower-scoring sightings were left out.
+              The search hit its limit, so these {records.length.toLocaleString()} records are the
+              best matches it reached — not every record in the window. Lower-scoring sightings were
+              left out.
+            </p>
+          )}
+          {!capped && trimmed && (
+            <p className="border-b border-line-subtle bg-surface-sunken px-4 py-2 text-small text-fg-muted">
+              Showing {records.length.toLocaleString()} of {totalMatched.toLocaleString()} records,
+              spread evenly across each stay. Every stay above is complete — only this
+              frame-by-frame list is a sample. Search a single day to see all of its records.
             </p>
           )}
           <div className="max-h-96 overflow-auto">

@@ -162,6 +162,68 @@ class SearchGroupTest(unittest.TestCase):
         self.assertEqual(len(body["candidates"]), 2,
                          "a whole day of candidates must not ride along with one page")
 
+    # ── the wire budget ────────────────────────────────────────────────────
+    def test_a_busy_stay_returns_whole_but_with_a_sample_of_its_records(self):
+        """The whole of case 2: the stay describes the window, the raw records
+        behind it are bounded, and the two shortfalls are reported separately."""
+        self.store = FakeStore(900)
+        self.app.dependency_overrides[qdrant_appearance] = lambda: self.store
+        with mock.patch.object(jroute, "_MAX_WIRE_CANDIDATES", 50):
+            # One stay holding all 900 records, which is the shape that made the
+            # reply 25 MB: many records behind few blocks.
+            body = self.post(group="true", gap_sec=3600, page_size=1000).json()
+        self.assertEqual(body["total_blocks"], 1)
+        self.assertEqual(body["blocks"][0]["candidate_count"], 900,
+                         "the stay still counts every record it was built from")
+        self.assertLess(len(body["candidates"]), 900, "the raw list was not bounded")
+        self.assertTrue(body["candidates_trimmed"])
+        self.assertFalse(body["capped"], "nothing was cut from the WALK, only the wire")
+
+    def test_many_short_stays_each_keep_their_records_over_the_budget(self):
+        """`budget` is a target, not a ceiling. 900 one-record stays cannot be
+        sampled below 900 without a stay whose drawer opens on nothing, so every
+        record is kept — and the flag says so rather than claiming a shortfall."""
+        self.store = FakeStore(900)
+        self.app.dependency_overrides[qdrant_appearance] = lambda: self.store
+        with mock.patch.object(jroute, "_MAX_WIRE_CANDIDATES", 50):
+            body = self.post(group="true", gap_sec=300, page_size=1000).json()
+        self.assertEqual(body["total_blocks"], 900, "every stay, not a sample of them")
+        self.assertEqual(len(body["candidates"]), 900)
+        self.assertFalse(body["candidates_trimmed"],
+                         "nothing was dropped, so nothing should be reported as dropped")
+
+    def test_a_quiet_window_is_not_reported_as_trimmed(self):
+        body = self.post(group="true", gap_sec=300).json()
+        self.assertEqual(len(body["candidates"]), 5)
+        self.assertFalse(body["candidates_trimmed"])
+
+    def test_trimming_the_wire_does_not_change_a_single_stay(self):
+        """The safety claim, at the route: group, then trim. Same blocks either
+        way, so no duration, camera, time or break count can move."""
+        self.store = FakeStore(40)
+        self.app.dependency_overrides[qdrant_appearance] = lambda: self.store
+        # A gap wide enough to hold all 40 records in one stay, so there is
+        # actually something to sample. (Many-stays-of-many-records is covered
+        # at the function level in test_journey_blocks.ThinByTime.)
+        whole = self.post(group="true", gap_sec=3600, page_size=1000).json()
+        with mock.patch.object(jroute, "_MAX_WIRE_CANDIDATES", 5):
+            trimmed = self.post(group="true", gap_sec=3600, page_size=1000).json()
+
+        self.assertTrue(trimmed["candidates_trimmed"])
+        self.assertFalse(whole["candidates_trimmed"])
+        self.assertLess(len(trimmed["candidates"]), len(whole["candidates"]))
+        strip = lambda bs: [
+            {k: b[k] for k in ("camera_id", "started_at", "ended_at",
+                               "candidate_count", "breaks", "best_similarity")}
+            for b in bs
+        ]
+        self.assertEqual(strip(trimmed["blocks"]), strip(whole["blocks"]))
+        self.assertEqual(trimmed["total_matched"], whole["total_matched"])
+        self.assertEqual(trimmed["total_blocks"], whole["total_blocks"])
+
+    def test_the_ungrouped_response_does_not_gain_the_trim_flag(self):
+        self.assertNotIn("candidates_trimmed", self.post().json())
+
     def test_the_hard_cap_sets_capped_on_a_grouped_search(self):
         self.store = FakeStore(5000)
         self.app.dependency_overrides[qdrant_appearance] = lambda: self.store

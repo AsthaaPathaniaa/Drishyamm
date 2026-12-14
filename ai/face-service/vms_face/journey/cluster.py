@@ -182,3 +182,99 @@ def _finalise_block(cluster: list[Candidate], *, break_gap_sec: int | None) -> B
         breaks=count_breaks(cluster, break_gap_sec=break_gap_sec),
         location=None,  # filled by geo.attach_locations() when rendering the map
     )
+
+
+def thin_by_time(
+    groups: list[list[Candidate]], *, budget: int
+) -> tuple[list[Candidate], bool]:
+    """Pick at most `budget` records out of grouped candidates, spread across the
+    time each group covers.
+
+    This bounds what travels to the browser. The obvious trim — take the
+    highest-scoring `budget` records — is wrong, and wrong in a way that reads as
+    a fact: similarity peaks when someone looks straight at the lens, so the best
+    scores bunch into the one or two minutes they faced the camera. A 17-minute
+    stay then arrives as records from its first 90 seconds only, and the drawer's
+    filmstrip says "seen at the start" of a stay they were present for
+    throughout. Sampling by time cannot say that: a slice is only empty if it
+    held no record.
+
+    Per group: always keep the first and last record — they are the evidence of
+    when the stay began and ended, and dropping either would let the raw list
+    disagree with the block's own started_at/ended_at. Between them, cut the
+    group's span into even slices and keep the single best-scoring record of
+    each, so time decides *when* a frame is kept and score decides *which*.
+
+    Budget is shared by span rather than by record count: a long stay with sparse
+    records needs more slices than a short dense one, and sharing by count would
+    hand most of the budget to whichever camera fired fastest.
+
+    Returns (records, trimmed). `trimmed` is true when anything was dropped, so
+    the page can say the raw list is partial instead of implying it is whole.
+    Blocks are never thinned — only the records behind them.
+    """
+    groups = [g for g in groups if g]
+    if not groups:
+        return [], False
+
+    total = sum(len(g) for g in groups)
+    if budget <= 0 or total <= budget:
+        out = [c for g in groups for c in g]
+        out.sort(key=lambda c: c.similarity, reverse=True)
+        return out, False
+
+    ordered = [sorted(g, key=lambda c: c.occurred_at) for g in groups]
+
+    # Two per group is the floor: first and last. If the budget cannot even
+    # cover that, every group still contributes its edges — a group silently
+    # absent from the raw list is worse than a list over budget, because the
+    # drawer for that stay would open on nothing. So `budget` is a target, not a
+    # ceiling: the true bound is 2 x the blocks on the page, which at the
+    # maximum page size of 1000 is ~2000 records (~1.1 MB) and still an order of
+    # magnitude inside the gateway's limit.
+    spans = [
+        max((g[-1].occurred_at - g[0].occurred_at).total_seconds(), 0.0) for g in ordered
+    ]
+    span_total = sum(spans)
+    spare = max(budget - 2 * len(ordered), 0)
+
+    kept: list[Candidate] = []
+    for group, span in zip(ordered, spans):
+        share = int(spare * (span / span_total)) if span_total > 0 else spare // len(ordered)
+        slices = max(share, 1)
+        kept.extend(_best_per_slice(group, slices=slices))
+
+    kept.sort(key=lambda c: c.similarity, reverse=True)
+    # Measured, not assumed. A page of many short stays can keep everything even
+    # on a small budget (each stay only had its two edges to give), and saying
+    # "500 of 900" when all 900 are present would send the UI to print a
+    # shortfall that is not there.
+    return kept, len(kept) < total
+
+
+def _best_per_slice(group: list[Candidate], *, slices: int) -> list[Candidate]:
+    """The first record, the last record, and the best-scoring record of each
+    even slice of `group`'s span. `group` must already be in time order."""
+    if len(group) <= 2:
+        return list(group)
+
+    start = group[0].occurred_at
+    span = (group[-1].occurred_at - start).total_seconds()
+    if span <= 0:
+        return [group[0], group[-1]]
+
+    width = span / slices
+    best: dict[int, Candidate] = {}
+    for c in group:
+        idx = min(int((c.occurred_at - start).total_seconds() / width), slices - 1)
+        held = best.get(idx)
+        if held is None or c.similarity > held.similarity:
+            best[idx] = c
+
+    # Keyed by appearance_id so the edges cannot be duplicated by a slice that
+    # already picked them.
+    picked: dict[uuid.UUID, Candidate] = {group[0].appearance_id: group[0]}
+    for c in best.values():
+        picked[c.appearance_id] = c
+    picked[group[-1].appearance_id] = group[-1]
+    return list(picked.values())

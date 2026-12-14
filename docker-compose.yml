@@ -98,9 +98,16 @@ x-ai-env: &id001
   # above APPEARANCE_MIN_INTERVAL_SEC when the throttle is on, or a stationary
   # track's regular writes get counted as breaks; /healthz warns if it is not.
   JOURNEY_BLOCK_BREAK_GAP_SEC: ${JOURNEY_BLOCK_BREAK_GAP_SEC:-240}
-  # How far a grouped search walks the window, and in what size pages.
-  JOURNEY_SEARCH_PAGE_SIZE: ${JOURNEY_SEARCH_PAGE_SIZE:-1000}
+  # How far a grouped search walks the window, and in what size pages. The cap
+  # over the page size is the number of round trips to Qdrant, and each trip
+  # pays again for every record it was told to skip.
+  JOURNEY_SEARCH_PAGE_SIZE: ${JOURNEY_SEARCH_PAGE_SIZE:-5000}
   JOURNEY_SEARCH_HARD_CAP: ${JOURNEY_SEARCH_HARD_CAP:-50000}
+  # What bounds the reply rather than the walk: raw records per grouped reply,
+  # sampled across time. The stays themselves are never thinned. Raise it for a
+  # forensic deployment that wants the whole raw table; past ~39000 records the
+  # reply outgrows the gateway's ceiling and the operator gets a 502.
+  JOURNEY_SEARCH_MAX_WIRE_CANDIDATES: ${JOURNEY_SEARCH_MAX_WIRE_CANDIDATES:-500}
   # How long a cached query photo stays usable (POST /journey/query).
   JOURNEY_QUERY_TTL_SEC: ${JOURNEY_QUERY_TTL_SEC:-1800}
 x-ai-volumes: &id002

@@ -109,17 +109,25 @@ class Settings(BaseSettings):
     # false the route ignores `group` and answers the ungrouped shape every
     # caller already understands.
     journey_server_grouping_enabled: bool = True
-    # These two defaults are load-bearing, not arbitrary. The cap bounds the
-    # reply: a grouped search returns the raw records behind every stay on the
-    # page at ~537 bytes each, and the gateway refuses a reply over 20 MB, so a
-    # cap of 50000 (~25.6 MB) makes a busy window fail as a 502 with no results
-    # at all. The page size divides into the cap to give the number of Qdrant
-    # trips, and each trip pays again for every record it was told to skip:
-    # 50000/1000 is 50 trips and ~1.3M records of skipping, 15000/5000 is 3
-    # trips and 30k. Override from .env to tune; do not raise the cap without
-    # also raising the gateway's reply ceiling.
+    # The page size divides into the cap to give the number of Qdrant trips,
+    # and each trip pays again for every record it was told to skip: 50000/1000
+    # is 50 trips and ~1,275,000 records of skipping, 50000/5000 is 10 trips and
+    # ~275,000. The cap itself no longer bounds the reply -- see
+    # journey_search_max_wire_candidates, which does -- so it can stay high
+    # enough that a real window is not cut short.
     journey_search_page_size: int = 5000
-    journey_search_hard_cap: int = 15000
+    journey_search_hard_cap: int = 50000
+    # How many raw records may travel with a grouped reply, across all the
+    # blocks on the page. This is what keeps the reply inside the gateway's
+    # ceiling: a record serialises to ~537 bytes, so the whole window's 46,000
+    # records is ~25 MB and the gateway refuses it -- the operator sees a 502
+    # with no results, although the stays were built and correct. The blocks are
+    # never thinned; only the records behind them, sampled across the time each
+    # stay covers (see cluster.thin_by_time) so a trimmed list cannot read as
+    # "seen only at the start". The drawer's filmstrip samples one frame per 10
+    # minutes, so 500 is already far more than any screen renders. Raise it for
+    # a forensic deployment that wants the raw table whole.
+    journey_search_max_wire_candidates: int = 500
     # Gap inside one stay that counts as a break — the person stood still, or the
     # camera lost them, long enough to be worth showing. Only gaps narrower than
     # the grouping gap can ever be breaks (a wider one starts a new stay), so this

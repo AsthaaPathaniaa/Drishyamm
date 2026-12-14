@@ -163,7 +163,15 @@ const search = [
     try {
       const { data } = await ptaxios.post('/journey/search', fd, {
         headers: { ...fd.getHeaders(), ...opHeaders(req) },
-        maxContentLength: 20 * 1024 * 1024,
+        // These two are NOT a pair, whatever the names suggest. In axios on Node
+        // maxContentLength caps the RESPONSE we accept and maxBodyLength caps
+        // the REQUEST we send. The request here is one photo, so 20 MB is
+        // generous. The response is the whole grouped day: the AI service bounds
+        // its raw records (JOURNEY_SEARCH_MAX_WIRE_CANDIDATES), and this is the
+        // second line of defence behind that — a 20 MB ceiling turned a correct
+        // answer from a busy site into a 502 with no results at all, because the
+        // reply was thrown away here after it had been built.
+        maxContentLength: 64 * 1024 * 1024,
         maxBodyLength: 20 * 1024 * 1024,
       });
       // A grouped response carries blocks as well as the page's raw records,

@@ -1292,6 +1292,8 @@ export default function PersonTracker() {
               <RawRecords
                 records={presence.records}
                 capped={searchCapped}
+                trimmed={Boolean(searchResult?.candidates_trimmed)}
+                totalMatched={searchResult?.total_matched ?? 0}
               />
             </>
           )}

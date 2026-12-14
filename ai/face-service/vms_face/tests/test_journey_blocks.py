@@ -19,6 +19,7 @@ from vms_face.journey.cluster import (
     collapse_blocks,
     collapse_blocks_with_members,
     count_breaks,
+    thin_by_time,
 )
 from vms_face.journey.contracts import Candidate
 from vms_face.journey.search import query_appearance, query_appearance_window
@@ -362,3 +363,135 @@ class PagedFetchTest(unittest.TestCase):
         self.assertTrue(store.calls)
         for c in store.calls:
             self.assertEqual(c["tenant_id"], TENANT)
+
+
+# ── thin_by_time: bounding the wire without moving a stay ───────────────────
+class ThinByTime(unittest.TestCase):
+    """The raw record list is sampled down before it travels. The sampling must
+    never be able to change what the stays above it say."""
+
+    def _stay(self, *, start: int, n: int, dense_until: int, cam=CAM_A):
+        """n records over [start, start+span], most of them bunched in the first
+        `dense_until` seconds and scoring highest there — the real shape, because
+        similarity peaks while someone faces the lens."""
+        out = []
+        for i in range(n):
+            if i < int(n * 0.75):
+                at = start + int(dense_until * i / max(int(n * 0.75), 1))
+                sim = 0.90
+            else:
+                j = i - int(n * 0.75)
+                rest = n - int(n * 0.75)
+                at = start + dense_until + int((1020 - dense_until) * j / max(rest, 1))
+                sim = 0.55
+            out.append(cand(at, cam=cam, sim=sim))
+        return sorted(out, key=lambda c: c.occurred_at)
+
+    def test_under_budget_returns_everything_and_reports_no_trim(self):
+        groups = [self._stay(start=0, n=12, dense_until=90)]
+        kept, trimmed = thin_by_time(groups, budget=500)
+        self.assertEqual(len(kept), 12)
+        self.assertFalse(trimmed)
+
+    def test_over_budget_reports_the_trim(self):
+        groups = [self._stay(start=0, n=1240, dense_until=90)]
+        kept, trimmed = thin_by_time(groups, budget=100)
+        self.assertTrue(trimmed)
+        self.assertLess(len(kept), 1240)
+
+    def test_the_stay_edges_survive_the_trim(self):
+        """The block's started_at/ended_at come from the first and last record.
+        Drop either and the raw list contradicts the stay printed above it."""
+        group = self._stay(start=0, n=1240, dense_until=90)
+        kept, _ = thin_by_time([group], budget=40)
+        times = {c.occurred_at for c in kept}
+        self.assertIn(group[0].occurred_at, times)
+        self.assertIn(group[-1].occurred_at, times)
+
+    def test_the_block_is_identical_whether_or_not_the_records_were_trimmed(self):
+        """The whole safety claim, as one assertion: grouping happens before the
+        trim, so a trimmed reply describes exactly the same stay."""
+        group = self._stay(start=0, n=1240, dense_until=90)
+        before = collapse_blocks(group, window_sec=300, break_gap_sec=240)
+        kept, trimmed = thin_by_time([group], budget=40)
+        self.assertTrue(trimmed)
+        self.assertEqual(len(before), 1)
+        b = before[0]
+        self.assertEqual(b.started_at, min(c.occurred_at for c in group))
+        self.assertEqual(b.ended_at, max(c.occurred_at for c in group))
+        self.assertEqual(b.candidate_count, 1240)
+        # and the kept records still span the same stay
+        self.assertEqual(min(c.occurred_at for c in kept), b.started_at)
+        self.assertEqual(max(c.occurred_at for c in kept), b.ended_at)
+
+    def test_kept_records_are_spread_across_the_stay_not_bunched(self):
+        """The reason this samples by time and not by score. A score trim takes
+        only the 0.90s, which all sit in the first 90 seconds, and the stay then
+        reads as 'seen at the start' of 17 minutes they were present for."""
+        group = self._stay(start=0, n=1240, dense_until=90)
+        kept, _ = thin_by_time([group], budget=40)
+
+        span = (group[-1].occurred_at - group[0].occurred_at).total_seconds()
+        halfway = group[0].occurred_at + dt.timedelta(seconds=span / 2)
+        late = [c for c in kept if c.occurred_at > halfway]
+        self.assertGreater(len(late), 1, "nothing kept from the second half of the stay")
+
+        # The score trim this replaces would have kept nothing late at all.
+        by_score = sorted(group, key=lambda c: c.similarity, reverse=True)[:40]
+        self.assertEqual(
+            len([c for c in by_score if c.occurred_at > halfway]), 0,
+            "premise check: a score trim really does bunch at the start",
+        )
+
+    def test_every_stay_keeps_at_least_its_edges_when_there_are_many(self):
+        """A stay missing entirely from the raw list is worse than a list a few
+        records over budget, so each group contributes even on a tight budget."""
+        groups = [
+            self._stay(start=0, n=400, dense_until=90),
+            self._stay(start=4000, n=400, dense_until=90, cam=CAM_B),
+            self._stay(start=8000, n=400, dense_until=90),
+        ]
+        kept, trimmed = thin_by_time(groups, budget=10)
+        self.assertTrue(trimmed)
+        for g in groups:
+            times = {c.occurred_at for c in kept}
+            self.assertIn(g[0].occurred_at, times)
+            self.assertIn(g[-1].occurred_at, times)
+
+    def test_a_longer_stay_gets_more_of_the_budget_than_a_short_one(self):
+        """Shared by span, not by record count: sharing by count hands the budget
+        to whichever camera fired fastest, which is not where the time went."""
+        short = self._stay(start=0, n=600, dense_until=60)
+        long_span = [cand(4000 + i * 20, cam=CAM_B, sim=0.6) for i in range(300)]
+        kept, _ = thin_by_time([short, long_span], budget=80)
+        n_long = len([c for c in kept if c.camera_id == CAM_B])
+        n_short = len([c for c in kept if c.camera_id == CAM_A])
+        self.assertGreater(n_long, n_short)
+
+    def test_an_empty_slice_stays_empty(self):
+        """Sampling cannot invent presence: a gap with no records contributes
+        none, so a break in the middle of a stay is still a break."""
+        group = sorted(
+            [cand(i, sim=0.8) for i in range(0, 60)]
+            + [cand(i, sim=0.8) for i in range(600, 660)],
+            key=lambda c: c.occurred_at,
+        )
+        kept, _ = thin_by_time([group], budget=20)
+        gap = [c for c in kept if 60 < (c.occurred_at - group[0].occurred_at).total_seconds() < 600]
+        self.assertEqual(gap, [])
+
+    def test_no_record_is_returned_twice(self):
+        group = self._stay(start=0, n=1240, dense_until=90)
+        kept, _ = thin_by_time([group], budget=40)
+        ids = [c.appearance_id for c in kept]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_empty_input_is_not_a_trim(self):
+        self.assertEqual(thin_by_time([], budget=500), ([], False))
+        self.assertEqual(thin_by_time([[]], budget=500), ([], False))
+
+    def test_records_come_back_best_first(self):
+        """The flat response is best-first and the drawer relies on it."""
+        group = self._stay(start=0, n=1240, dense_until=90)
+        kept, _ = thin_by_time([group], budget=40)
+        self.assertEqual(kept, sorted(kept, key=lambda c: c.similarity, reverse=True))
