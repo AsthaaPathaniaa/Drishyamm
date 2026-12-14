@@ -1,16 +1,27 @@
 import { useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, Loader2 } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { aiService } from '@/core/services/ai';
 import {
   buildDisablePayload,
   buildEnablePayload,
   cameraFeatures,
+  featureSetupPath,
   lifecycleCopy,
   visibleFeatures,
 } from '@/core/services/aiCamera';
 import { Button } from '@/core/ui/button';
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/core/ui/sheet';
+// The producer rules live in ONE file. They used to live in
+// modules/occupancy/zone-setup, and this import was a layering inversion --
+// core reaching into a feature -- taken deliberately because the alternative
+// was a fourth copy of "what feeds a zone", and a second reading of that
+// question is exactly how the feeder and the engine came to disagree before.
+// The file has since moved here, which is where a rule three screens share
+// belongs; occupancy now imports it from core like everyone else.
+import { zoneEntry } from '@/core/services/zoneDetector';
+import { ZoneDetectorDialog } from './ZoneDetectorDialog';
+import { countingAreasLink, countingScope, planHeadcountChange } from './ai-setup-headcount.js';
 
 /**
  * The "Set up AI" drawer: which features, where the camera is, start.
@@ -45,6 +56,47 @@ const INPUT_SIZES = [
 ];
 
 /** The drawer: pick features, say where the camera is, start. */
+/**
+ * "Draw a zone", but checked before it navigates.
+ *
+ * A zone applies its rules to boxes a PRODUCER publishes, so a camera with
+ * neither face nor body detection on carries a zone that can never fire. This
+ * link used to navigate anyway: the operator drew a shape, named it, set its
+ * rules, pressed Save, and learned from a 409 that none of it could work.
+ *
+ * Only the ZONE row is gated. A gate line for counting needs no producer at
+ * all -- head count runs its own model -- so gating that too would be an
+ * obstacle in front of something that works.
+ */
+function SetupLink({ camera, feature, onBlocked }) {
+  const href = featureSetupPath(feature, camera);
+  const label = feature.setupLabel.replace(/^Draw a /, 'Draw ');
+  // One camera, because that is all the drawer is open on. The zone editor
+  // asks the same question about every camera a zone covers.
+  const gate = feature.key === 'restricted_zone'
+    ? zoneEntry([camera])
+    : null;
+
+  if (!gate) {
+    return (
+      <Link className="text-small font-medium text-brand-ink hover:underline" to={href}>
+        {label}
+      </Link>
+    );
+  }
+  // A button, not a Link: it leads to a question rather than to a page, and a
+  // link an operator middle-clicks into a new tab would skip the question.
+  return (
+    <button
+      className="text-small font-medium text-brand-ink hover:underline"
+      onClick={() => onBlocked({ ...gate, href })}
+      type="button"
+    >
+      {label}
+    </button>
+  );
+}
+
 function SetupDrawer({ camera, onClose, onSaved }) {
   // Keyed on camera.id by the parent, so each camera starts a fresh draft.
   const [draft, setDraft] = useState(() => draftFromCamera(camera));
@@ -56,22 +108,40 @@ function SetupDrawer({ camera, onClose, onSaved }) {
   // Shown rather than discarded: a security control that was switched on for
   // the operator has to be something they are told about.
   const [notices, setNotices] = useState([]);
+  // The zone the operator is trying to draw on a camera that cannot carry one.
+  // Holds the pending navigation, so the answer resumes it.
+  const [zoneGate, setZoneGate] = useState(null);
+  const navigate = useNavigate();
 
   const submit = async (payload, headcountEnabled) => {
-    setSaving(true);
     setError('');
     setNotices([]);
+    // Counting is a separate route (settings.headcount, not settings.ai), so
+    // the toggle is a second call. What it should do is decided HERE, from the
+    // payload about to be sent -- before anything is sent at all. Counting
+    // cannot start on a camera whose master AI switch is off, and this drawer
+    // will not send the `enableAi` consent flag on an operator's behalf, so
+    // "AI off + counting on" is a submit that can only come back refused. It
+    // is answered in the drawer instead, beside the two controls that
+    // disagree, rather than saving the AI half and reporting the failure of a
+    // request that never had a chance. See ai-setup-headcount.js.
+    const headcount = planHeadcountChange({ camera, payload, headcountEnabled });
+    if (headcount.refuse) {
+      setError(headcount.refuse);
+      return;
+    }
+    setSaving(true);
     try {
       const res = await aiService.updateCameraAiLifecycle(camera.id, payload);
-      // Counting is a separate route (settings.headcount, not settings.ai), so
-      // the toggle is a second call -- made only when it actually changed, and
-      // AFTER the AI save, so a failure here cannot lose the main edit. `zones`
-      // is deliberately not sent: the backend keeps the counting area already
-      // drawn, so switching counting off and on again never wipes it.
-      if (headcountEnabled !== undefined && headcountEnabled !== (camera.headcount?.enabled === true)) {
+      // Made AFTER the AI save, so a failure here cannot lose the main edit --
+      // and so that a submit which turns the master ON has already turned it
+      // on by the time counting is asked for. `zones` is deliberately not
+      // sent: the backend keeps the counting area already drawn, so switching
+      // counting off and on again never wipes it.
+      if (headcount.send) {
         try {
           await aiService.setHeadcount(camera.id, {
-            enabled: headcountEnabled,
+            enabled: headcount.enabled,
             threshold: Number(camera.headcount?.threshold) || 0,
           });
         } catch (err) {
@@ -105,7 +175,16 @@ function SetupDrawer({ camera, onClose, onSaved }) {
   // Both derived with AI forced on, so the list shows what this camera WOULD
   // do rather than a page of "off" while it is being set up for the first time.
   const asIfOn = { ...camera, ai: { ...camera.ai, enabled: true } };
-  const drawn = Object.fromEntries(cameraFeatures(asIfOn).map((f) => [f.key, f.on]));
+  // `f.drawn`, NOT `f.on`. For a setup row the two differ now: a camera
+  // ticked for counting with no shape on it is `on` (it counts its whole
+  // view) and not `drawn`. This map answers "is there a shape here", which is
+  // what decides "Ready" and "Edit areas" -- reading `on` would make the row
+  // claim a counting area that does not exist, which is the reading
+  // cameraFeatures' own comment was written to prevent. Flag rows have no
+  // setup state at all, so they fall back to `on` and keep what they had.
+  const drawn = Object.fromEntries(
+    cameraFeatures(asIfOn).map((f) => [f.key, f.kind === 'setup' ? f.drawn === true : f.on]),
+  );
   // Rows whose feature has an effect on THIS camera. The zone-body child is
   // absent here until a zone is drawn.
   //
@@ -144,23 +223,6 @@ function SetupDrawer({ camera, onClose, onSaved }) {
                 </FeatureLine>
               );
             }
-            // Stored, saved, and read by nothing. Shown disabled with the
-            // reason rather than deleted: the value on the camera is real, and
-            // the fix is to make a service read it -- see alertEngine.js.
-            if (f.notEnforced) {
-              return (
-                <FeatureLine child={Boolean(f.parent)} key={f.key} feature={f} note={f.notEnforced}>
-                  <fieldset className="m-0 flex shrink-0 items-center gap-2 border-0 p-0" disabled title={f.notEnforced}>
-                    <span className="rounded border border-line bg-surface-sunken px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-fg-subtle">
-                      Not enforced
-                    </span>
-                    <span className="pointer-events-none opacity-55">
-                      <Switch label={f.label} value={draft[f.flag] === true} onChange={() => {}} />
-                    </span>
-                  </fieldset>
-                </FeatureLine>
-              );
-            }
             if (f.kind === 'flag') {
               // Forced on, with the reason shown. Not merely pre-ticked: an
               // anonymous camera with a zone and no detector is a zone that
@@ -176,30 +238,67 @@ function SetupDrawer({ camera, onClose, onSaved }) {
                 </FeatureLine>
               );
             }
-            // A setup row is READY only when something has been drawn. Head
-            // count then gets a real on/off beside it: "a gate line exists" and
-            // "count across it" are two questions, and reading the flag as the
-            // answer to both is what made this row claim to be ready on a
-            // camera with nothing drawn at all.
+            // HEAD COUNT: a switch AND a link, in both states.
+            //
+            // The switch no longer waits for a shape. Counting the whole view
+            // is a real configuration -- the detector counts every track when
+            // no zone is set -- so a camera with nothing drawn is a camera
+            // that can start counting now, and the row says which of the two
+            // it is about to do. See countingScope for the whole argument.
+            //
+            // The link stays beside it rather than being replaced by a badge,
+            // because a camera that HAS areas is the one whose areas someone
+            // wants to change.
+            if (f.key === 'head_count') {
+              const scope = countingScope({ hasArea: drawn[f.key] });
+              return (
+                <FeatureLine feature={f} key={f.key} note={scope.note}>
+                  <span className="flex shrink-0 items-center gap-3">
+                    <Link
+                      className={`inline-flex items-center gap-1 text-small font-medium hover:underline ${
+                        drawn[f.key] ? 'text-success-ink' : 'text-brand-ink'
+                      }`}
+                      to={featureSetupPath(f, camera)}
+                    >
+                      {drawn[f.key] ? <Check className="h-3.5 w-3.5" /> : null}
+                      {countingAreasLink(drawn[f.key])}
+                    </Link>
+                    <Switch
+                      label={scope.label}
+                      onChange={(v) => updateDraft('headcountEnabled', v)}
+                      value={draft.headcountEnabled === true}
+                    />
+                  </span>
+                </FeatureLine>
+              );
+            }
+            // FOOTFALL and RESTRICTED ZONE are READY only when something has
+            // been drawn, and deliberately get no "whole view" switch.
+            //
+            // Neither has anything to be on about without a shape. A gate
+            // line is a line -- there is no whole-view crossing -- and a
+            // restricted zone IS its polygon: /restricted-zones stores no
+            // record for "the whole camera", and the intrusion engine tests
+            // points against `zone.points`. A switch here would save and arm
+            // nothing, which is the one kind of control this screen has spent
+            // the week removing.
+            //
+            // Both still carry a link in BOTH states, which is the half of
+            // the change that applies to them: SetupLink while nothing is
+            // drawn (gated for zones, which need a producer), and the Ready
+            // badge is itself the link to the page once one exists.
             return (
               <FeatureLine key={f.key} feature={f}>
                 {drawn[f.key] ? (
-                  <span className="flex shrink-0 items-center gap-3">
-                    <Link to={f.setupPath} className="inline-flex items-center gap-1 text-small font-medium text-success-ink hover:underline">
-                      <Check className="h-3.5 w-3.5" /> Ready
-                    </Link>
-                    {f.key === 'head_count' ? (
-                      <Switch
-                        label="Count people crossing this gate line"
-                        onChange={(v) => updateDraft('headcountEnabled', v)}
-                        value={draft.headcountEnabled === true}
-                      />
-                    ) : null}
-                  </span>
-                ) : (
-                  <Link to={f.setupPath} className="text-small font-medium text-brand-ink hover:underline">
-                    {f.setupLabel.replace(/^Draw a /, 'Draw ')}
+                  <Link to={featureSetupPath(f, camera)} className="inline-flex items-center gap-1 text-small font-medium text-success-ink hover:underline">
+                    <Check className="h-3.5 w-3.5" /> Ready
                   </Link>
+                ) : (
+                  <SetupLink
+                    camera={camera}
+                    feature={f}
+                    onBlocked={setZoneGate}
+                  />
                 )}
               </FeatureLine>
             );
@@ -278,6 +377,32 @@ function SetupDrawer({ camera, onClose, onSaved }) {
           </button>
         ) : null}
       </div>
+
+      {/* Asked instead of navigating, and the navigation resumes once a
+          detector is on. A failure keeps the dialog open: a camera that did
+          not change is a camera whose zone still cannot fire, so sending the
+          operator to draw one would put them back where they started. */}
+      <ZoneDetectorDialog
+        entry={zoneGate}
+        onChoose={async (option) => {
+          const res = await aiService.updateCameraAiLifecycle(
+            camera.id, buildEnablePayload(camera, option.overrides),
+          );
+          // The drawer's own row is re-read, so closing it does not leave the
+          // panel claiming the detector is still off.
+          if (res?.data) onSaved?.(res.data);
+          // The AI service may have saved the flag and failed to START the
+          // camera. That is not a reason to refuse the zone -- the setting is
+          // right and it retries -- but it IS worth carrying forward.
+          if (res?.reconcile && res.reconcile.ok === false) {
+            setNotices([`Saved, but the AI service did not start this camera: ${
+              res.reconcile.error || 'it did not respond.'} Nothing is detected until it does.`]);
+          }
+          navigate(zoneGate.href);
+        }}
+        onOpenChange={(open) => { if (!open) setZoneGate(null); }}
+        open={Boolean(zoneGate)}
+      />
     </>
   );
 }
@@ -359,5 +484,8 @@ function draftFromCamera(camera) {
   // settings.headcount and has its own route -- so it is stripped before save
   // and sent separately. It rides in the draft so the row has somewhere to put
   // the toggle's state.
-  return { ...buildEnablePayload(camera), headcountEnabled: camera?.headcount?.enabled === true };
+  return {
+    ...buildEnablePayload(camera, { faceRecognition: camera?.ai?.faceRecognition !== false }),
+    headcountEnabled: camera?.headcount?.enabled === true,
+  };
 }

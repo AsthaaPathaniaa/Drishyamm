@@ -58,8 +58,13 @@ export default function RulesDrawer({
   // Straight through to the access step, which is where a zone's coverage --
   // what it will and will not catch on this camera -- is decided and stated.
   camera = null, onEnableBodyDetection, enablingBody = false, bodyNote = '',
+  // The section a link asked for (`?rules=access`). It opens the drawer as
+  // well as the section: a link that landed with the drawer shut would be the
+  // dead fix link c6e41d4 removed, dressed as a working one -- the page loads,
+  // and the control is behind a button the operator has to know to press.
+  openSection = null,
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(openSection));
   const badge = <CapacityBadge count={count} draft={draft} live={live} lockedOut={lockedOut} />;
 
   return (
@@ -105,7 +110,11 @@ export default function RulesDrawer({
         <header className="flex shrink-0 items-start gap-2 border-b border-line bg-surface px-4 py-3">
           <div className="min-w-0 flex-1">
             <SheetTitle className="text-heading font-bold text-fg">
-              <StepTitle n={2} text="Capacity & rules" />
+              {/* A lockout has no capacity -- the save forces its limit to 0
+                  -- so naming one in the step's own title is the first thing
+                  an operator reads and the first thing that is not true of
+                  their zone. */}
+              <StepTitle n={2} text={lockedOut ? 'Rules' : 'Capacity & rules'} />
             </SheetTitle>
             <SheetDescription className="mt-1.5 flex flex-wrap items-center gap-2 text-small leading-relaxed text-fg-subtle">
               {badge}
@@ -140,6 +149,7 @@ export default function RulesDrawer({
             locked={locked}
             lockedOut={lockedOut}
             onEnableBodyDetection={onEnableBodyDetection}
+            openSection={openSection}
             set={set}
             suggestions={suggestions}
           />

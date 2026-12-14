@@ -58,15 +58,10 @@ const errorHandler = (err, req, res, next) => {
 
   // A machine-readable reason, for the few refusals a client must act on
   // differently from other refusals of the same status -- without it a UI ends
-  // up matching on English prose, which a copy edit silently breaks.
-  //
-  // Travels on exactly the same terms as the message above: a 4xx the thrower
-  // set one on, or a 5xx whose text was deliberately made public. A generic
-  // 5xx sends neither, because an internal error's code leaks as readily as
-  // its message -- but on an AppError.public() the message is already the
-  // answer, so withholding the code only forces the UI to match on prose.
-  const code = typeof err.code === 'string' && err.isOperational
-    && (statusCode < 500 || err.expose === true)
+  // up matching on English prose, which a copy edit silently breaks. Only
+  // present when the thrower set one, and never on a 5xx: an internal error's
+  // code is as much of a leak as its message.
+  const code = statusCode < 500 && typeof err.code === 'string' && err.isOperational
     ? err.code
     : undefined;
 

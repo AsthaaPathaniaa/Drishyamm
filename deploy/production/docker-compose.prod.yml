@@ -187,6 +187,10 @@ services:
       STREAM_SERVICE_RECORDINGS_DIR: /recordings
       RECORD_SUB: "0"
       TRANSCODER_ALLOW_HW: "true"
+      # Concurrent H.265->H.264 live-tile transcodes (code default 8). At 8, an
+      # account with 18 H.265 cameras had 10 tiles refused ("at capacity") and
+      # retrying. Each transcode is ~16% of one core on this 56-core host.
+      TRANSCODER_MAX: "24"
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
       FRONTEND_URL: https://try.drishyam.io
@@ -254,7 +258,7 @@ services:
       INSIGHTFACE_DET_ASPECT: "1.7778"
       # One model instance per replica so cameras detect in parallel instead of
       # queuing on a single lock. 1 measured 1512ms detect; 3 measured 454ms.
-      INSIGHTFACE_RUNTIME_REPLICAS: "3"
+      INSIGHTFACE_RUNTIME_REPLICAS: "1"
       # 4 fps/camera is ample for face detection and halves detector demand
       # vs the old 8; people do not move far in 250ms and the client overlay
       # predicts between updates. Cuts oversubscription on a shared GPU.
@@ -343,7 +347,7 @@ services:
       INSIGHTFACE_DET_ASPECT: "1.7778"
       # One model instance per replica so cameras detect in parallel instead of
       # queuing on a single lock. 1 measured 1512ms detect; 3 measured 454ms.
-      INSIGHTFACE_RUNTIME_REPLICAS: "3"
+      INSIGHTFACE_RUNTIME_REPLICAS: "1"
       # 4 fps/camera is ample for face detection and halves detector demand
       # vs the old 8; people do not move far in 250ms and the client overlay
       # predicts between updates. Cuts oversubscription on a shared GPU.

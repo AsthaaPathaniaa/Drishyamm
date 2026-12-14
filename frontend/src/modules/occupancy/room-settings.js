@@ -35,10 +35,14 @@
  * zone being saved.
  */
 import { aiService } from '@/core/services/ai';
+import { isConsentRefusal } from '@/core/services/aiConsent';
 import { FULL_PCT, PROFILE_BY_ID, ROOM_PROFILES } from './occupancy-data';
 import { cameraFailures, partialNote } from './room-messages';
 import { boundaryOn, cameraPayload, normalizeZone, normalizeZones } from './zone-model';
-import { defaultAccess } from './zone-setup/access-data';
+import { alarmOnlyZone, defaultAccess } from './zone-setup/access-data';
+// The operator's answer to "what is this zone for", read here so a guard does
+// not start life wearing a counting area's numbers.
+import { roomSeedForKind } from './zone-setup/zone-kind';
 import { deleteZone, listZones, putZone } from './zone-setup/restricted-zones-api';
 
 const KEY = 'drishyam.occupancy.rooms.v1';
@@ -48,8 +52,28 @@ const KEY = 'drishyam.occupancy.rooms.v1';
  * `cameraIds` say which views feed it) or a bare `{ id, cameraIds }` for a zone
  * being created in Zone Setup.
  */
-export function defaultRoom(zone) {
-  const profile = ROOM_PROFILES[0];
+export function defaultRoom(zone, kind) {
+  // THE KIND PICKS THE PROFILE. It used to be ROOM_PROFILES[0] -- Workplace --
+  // for every zone whatever it was for, so a no-entry zone opened carrying a
+  // capacity of 60, a minimum staffing of 4 and working hours of 09:00-18:00.
+  // Four numbers an operator had to read past to reach the one that mattered,
+  // on a screen they had reached by clicking "Restricted zone".
+  //
+  // Worse than noise: `maxCapacity` is forced to 0 on save for a lockout
+  // (ZoneSetup's `lockedOut ? 0 : draft.maxCapacity`), so the 60 was shown,
+  // left editable, and then discarded without a word. A number the screen
+  // offers and the save throws away is the same defect as a mode the screen
+  // promises and the engine ignores -- this book's whole subject.
+  //
+  // A guard starts from the profile written for it, with the two counting
+  // fields cleared rather than seeded: a lockout's limit is zero by
+  // definition, and a minimum staffing alert on a room nobody may enter is a
+  // rule that fires on the room working correctly.
+  // The decision itself is in zone-kind.js with the other questions about a
+  // kind, and is tested there: this module reaches the AI service, so it
+  // cannot be loaded under `node --test`.
+  const seed = roomSeedForKind(kind);
+  const profile = (seed.profile && PROFILE_BY_ID[seed.profile]) || ROOM_PROFILES[0];
   const cameras = zone?.cameraIds?.length
     ? [...zone.cameraIds]
     : [zone?.monitorId || zone?.id].filter(Boolean);
@@ -64,6 +88,11 @@ export function defaultRoom(zone) {
     floor: zone?.floor || '',
     profile: profile.id,
     ...profile.defaults,
+    // The two counting fields, cleared for a guard AFTER the profile spreads
+    // so the profile stays one table rather than two. A limit of 0 is "no
+    // limit" everywhere downstream and is what the save would have written
+    // anyway, so the screen now shows the number it is going to keep.
+    ...seed.limits,
     // How bad an intrusion here is. One vocabulary with the breach log and the
     // congestion banner -- critical / warn / info -- rather than a second
     // four-level scale that has to be mentally converted every time.
@@ -196,18 +225,47 @@ export async function syncRooms() {
  * shape on purpose (`clear`). Otherwise it is left off: an empty list also
  * means "the shape had not loaded yet", and must not wipe the camera's area.
  *
- * Returns the two failures SEPARATELY, because they are different events and
+ * Returns the three failures SEPARATELY, because they are different events and
  * only one of them is the camera's fault:
  *
  *   unknown  the registry has no row for this monitor, so there is no camera
  *            id to write to and nothing was ever sent. The save silently did
  *            not switch counting on there -- which is the one thing the
  *            operator needs told, by name, since nothing on screen shows it.
- *   failed   the write was sent and refused.
+ *   needsAi  the write was sent and refused because the camera's master AI
+ *            switch is off (409 AI_CONSENT_REQUIRED).
+ *   failed   the write was sent and refused for some other reason -- a dead
+ *            backend, a camera deleted elsewhere. What is left once the causes
+ *            that can be named have been taken out of it.
+ *
+ * `needsAi` IS A BACKSTOP, NOT THE PRIMARY PATH. DO NOT "SIMPLIFY" IT AWAY.
+ * ------------------------------------------------------------------------
+ * The primary path is `zoneEntry` in core/services/zoneDetector.js: it asks
+ * which detector should watch a camera BEFORE a shape is drawn on it, and a
+ * camera whose AI it switched on never reaches this refusal at all. So in
+ * normal use this bucket stays empty, and a reader who finds it empty will be
+ * tempted to delete it. It is still reachable, because the gate can be got
+ * round:
+ *
+ *   - a registry row polled before someone switched that camera's AI off
+ *   - a second tab that switched it off after the dialog was answered
+ *   - a zone whose camera list changed between the dialog and the save
+ *   - a caller written next year that does not know the gate exists
+ *
+ * In every one of those the operator has already drawn real work, and a save
+ * that reports "1 of 3 cameras could not be updated" tells them nothing they
+ * can act on. The two are not duplicates of each other: one PREVENTS the
+ * refusal, this one EXPLAINS it when it happens anyway.
+ *
+ * It does not retry with consent, and must not learn to. `enableAi: true`
+ * would make the 409 disappear and hollow out the rule the endpoint exists to
+ * enforce -- that switching a camera's AI on is always something a person
+ * chose. This screen never asked, so it does not get to answer.
  */
 async function pushCameras(rooms, monitorIds, registry, { clear = [], enable = [] } = {}) {
   const failed = [];
   const unknown = [];
+  const needsAi = [];
   for (const m of monitorIds) {
     const cam = registry[m];
     if (!cam?.id) { unknown.push(m); continue; }
@@ -220,11 +278,16 @@ async function pushCameras(rooms, monitorIds, registry, { clear = [], enable = [
     if (zones.length || zoneCount === 0 || clear.includes(m)) body.zones = zones;
     try {
       await aiService.setHeadcount(cam.id, body);
-    } catch {
-      failed.push(m);
+    } catch (err) {
+      // Asked of the one module that knows what the refusal means, never
+      // re-read from the status code or the body here: a second, looser
+      // reading of the same 409 is how a page comes to disagree with the
+      // service that refused it.
+      if (isConsentRefusal(err)) needsAi.push(m);
+      else failed.push(m);
     }
   }
-  return { failed, unknown };
+  return { failed, unknown, needsAi };
 }
 
 /** The single-camera registry older callers can still describe with two fields. */
@@ -263,15 +326,38 @@ export async function saveRoom(room, opts = {}) {
   // ── the cameras: what the detector counts and alarms on ─────────────────
   const registry = opts.registry || fallbackRegistry(zone.cameras[0], room.cameraId, opts.cameraEnabled);
   const touched = [...new Set([...zone.cameras, ...(prev?.cameras || [])])];
-  const { failed, unknown } = await pushCameras(next, touched, registry, {
+  // A NO-ENTRY zone does not count anybody, so saving one must not switch
+  // head counting on for its cameras.
+  //
+  // `enable` was every camera the zone is drawn on, whatever kind of zone it
+  // was. The reasoning held for a counting area -- a zone that is not
+  // counting would never show a number, so saving it is the operator asking
+  // for one -- and was simply carried over to a kind of zone it was never
+  // about. Converting a counting area into a strict lockout therefore left
+  // head counting switched on, holding one of the detector's eight slots for
+  // a number nobody would ever read.
+  //
+  // It is NOT switched off either, and that restraint is deliberate. Head
+  // counting may be on because of another zone, or because somebody ticked
+  // it on the Head Count page. Turning it off here would be the same mistake
+  // in the other direction: this save deciding something it was not asked
+  // about. The operator is told instead, and the Head Count page is where
+  // they act on it.
+  const alarmOnly = alarmOnlyZone(zone);
+  const { failed, unknown, needsAi } = await pushCameras(next, touched, registry, {
     clear: opts.clearBoundary ? zone.cameras : [],
-    enable: zone.cameras,
+    enable: alarmOnly ? [] : zone.cameras,
   });
   // A camera with no registry row was never asked at all, so it is named
   // rather than counted -- see room-messages.js for why that distinction is
-  // the whole message.
-  const engineSaved = failed.length === 0 && unknown.length === 0;
-  failures.push(...cameraFailures({ unknown, failed, touched, cameraName: opts.cameraName }));
+  // the whole message. A camera that refused for want of AI is named too, and
+  // for the same reason: it has a cause, and a cause the operator can act on.
+  // `engineSaved` keeps its meaning -- the detector got ALL of it -- so a
+  // refusal of any kind still makes it false.
+  const engineSaved = failed.length === 0 && unknown.length === 0 && needsAi.length === 0;
+  failures.push(...cameraFailures({
+    unknown, failed, needsAi, touched, cameraName: opts.cameraName,
+  }));
 
   // ── the server: what the intrusion pipeline enforces ────────────────────
   // It holds one camera per zone, so it is given the primary and the shape on
@@ -279,11 +365,19 @@ export async function saveRoom(room, opts = {}) {
   // raised from the primary's view.
   let serverSaved = false;
   let saved = next[zone.id];
+  // What the server wants said about this save beyond "it landed" -- today
+  // only "saved, but not guarding yet", when the intrusion pipeline cannot see
+  // the zone yet. NOT failures: `serverSaved` stays true, because the row did
+  // land, so they are reported apart from `error`, which means "something did
+  // not save". Conflating the two would either hide these or claim a save
+  // failed.
+  let notices = [];
   try {
     const back = await putZone(
       { ...saved, monitorId: saved.cameras[0], boundary: boundaryOn(saved, saved.cameras[0]) },
       { cameraName: saved.name },
     );
+    notices = Array.isArray(back?.notices) ? back.notices : [];
     saved = normalizeZone(zone.id, { ...merge(saved, back || {}), id: zone.id });
     serverSaved = true;
   } catch {
@@ -297,6 +391,7 @@ export async function saveRoom(room, opts = {}) {
     rooms: final,
     engineSaved,
     serverSaved,
+    notices,
     error: partialNote('Saved on this browser, but', failures),
   };
 }
@@ -324,8 +419,15 @@ export async function removeRoom(id, opts = {}) {
 
   const cameras = zone?.cameras || [];
   const registry = opts.registry || fallbackRegistry(cameras[0], opts.cameraId, opts.cameraEnabled);
-  const { failed, unknown } = await pushCameras(rooms, cameras, registry);
-  if (failed.length || unknown.length) failures.push('a camera still has the old boundary and limit');
+  const { failed, unknown, needsAi } = await pushCameras(rooms, cameras, registry);
+  // All three are one sentence HERE, deliberately. On a delete the action the
+  // save path offers -- "switch this camera's AI on, then save again" -- is the
+  // wrong thing to ask: the operator is removing the zone, not arming it, and
+  // nobody should switch a camera to AI to finish taking a zone off it. What
+  // they need to know is only that a stale boundary is still on a camera.
+  if (failed.length || unknown.length || needsAi.length) {
+    failures.push('a camera still has the old boundary and limit');
+  }
 
   return {
     rooms,

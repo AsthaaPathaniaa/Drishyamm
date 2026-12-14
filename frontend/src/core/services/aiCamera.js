@@ -39,35 +39,76 @@ export const AI_FEATURES = [
   // (PIPELINE_PERSON_DETECTION_ENABLED), off by default and off here, not
   // something this toggle turns on.
   { key: 'face', kind: 'flag', flag: 'faceRecognition', label: 'Face recognition', short: 'Face', note: 'Detects faces and matches them against enrolled people. Counting and zones do not need this — switch it off to count people without identifying them.' },
-  // The two alerts the FACE model produces, shown under it rather than
-  // beside it: an alert is not a model, it is what a model can tell you. Both
-  // are `notEnforced` -- the alerts themselves work end to end (the AI service
-  // emits them, alertEngine raises them), but NOTHING reads these per-camera
-  // flags, so switching one off does not stop the alert. Disabled rather than
-  // deleted, because the stored values are real and the fix is to make a
-  // service read them, not to hide the control.
-  {
-    key: 'unknown_alerts', kind: 'flag', flag: 'unknownAlerts', parent: 'face', needsFace: true,
-    notEnforced: 'Nothing reads this flag yet, so unknown-person alerts are raised whether it is on or off.',
-    label: 'Unknown person alerts', short: 'Unknown', note: 'Alert when someone who is not enrolled is seen.',
-  },
-  {
-    key: 'watchlist_alerts', kind: 'flag', flag: 'watchlistAlerts', parent: 'face', needsFace: true,
-    notEnforced: 'Nothing reads this flag yet, so watchlist alerts are raised whether it is on or off.',
-    label: 'Watchlist alerts', short: 'Watchlist', note: 'High-priority alert when a watchlisted person is seen.',
-  },
+  // The alert rows are deliberately NOT here either, for the same reason as
+  // journey mapping below: this panel lists the MODELS a camera runs, and an
+  // alert is not a model -- it is what a model can tell you. `unknownAlerts`
+  // and `watchlistAlerts` were shown here, disabled, because no service reads
+  // them; a disabled control for something that belongs on another screen is
+  // clutter twice over. Both alerts work end to end (the AI service emits
+  // them, alertEngine raises them); only the per-camera flags are unread, and
+  // they are still carried through every payload so nothing is lost. Alert
+  // categories and severity belong on the Alerts screen, chosen once rather
+  // than per camera.
   // Journey mapping is deliberately NOT here. This panel lists the MODELS a
   // camera runs; journey mapping is a feature built on top of the face model's
   // output, and Person Tracker already sets `journeyMapping` per camera
   // (PersonTracker.jsx, backed by personTracker.controller.js). Two screens
   // writing one flag is how the two drift apart. The flag itself is untouched
   // and still carried through every payload.
-  { key: 'head_count', kind: 'setup', label: 'Head count / footfall', short: 'Count', note: 'Counts people crossing a gate line. Footfall counting is part of the face pipeline, so it needs face recognition on; the live head count in a room does not.', setupLabel: 'Draw a gate line', setupPath: '/occupancy/zone-setup' },
+  // TWO ROWS, because these are two features with two services, two shapes
+  // and two different requirements. They were one row called
+  // "Head count / footfall", whose note had to explain in a single sentence
+  // that one half needs face recognition and the other does not -- and whose
+  // single setup link could only serve one of them, so an operator who wanted
+  // a counting area was sent to draw a line.
+  //
+  //   footfall    people CROSSING a line. A gate line. Lives in the footfall
+  //               service (aiService.footfallPutConfig) and is part of the
+  //               FACE pipeline, so it needs face recognition on.
+  //   head count  how many people are INSIDE an area right now. A polygon.
+  //               Lives in the head-count service (aiService.setHeadcount)
+  //               and needs no face recognition at all.
+  //
+  // The page has always known they are different -- useOccupancy builds
+  // `gates`/`lineZones` from footfall and `regionZones` from the head-count
+  // streams -- so this row was the last place they were conflated.
+  {
+    key: 'head_count', kind: 'setup', label: 'Head count', short: 'Count',
+    note: 'Counts how many people are inside an area you draw, right now. Does not need face recognition — a camera can count people without identifying them.',
+    setupLabel: 'Draw a counting area', setupPath: '/occupancy/zone-setup', setupParam: 'zone',
+  },
+  {
+    key: 'footfall', kind: 'setup', label: 'Footfall', short: 'Footfall',
+    note: 'Counts people crossing a line, in and out. Part of the face pipeline, so it needs face recognition on.',
+    setupLabel: 'Draw a gate line', setupPath: '/occupancy/zone-setup', setupParam: 'gate',
+  },
   // Restricted zones are created on the counting-areas page, which is the only
   // writer of /restricted-zones. /ai-feed draws AI DETECTION areas — a
   // different thing on a near-identical canvas, which saves successfully and
   // arms nothing.
-  { key: 'restricted_zone', kind: 'setup', label: 'Restricted zone', short: 'Zone', note: 'Alerts when someone enters an area you draw.', setupLabel: 'Draw a zone', setupPath: '/occupancy/zone-setup' },
+  {
+    key: 'restricted_zone', kind: 'setup', label: 'Restricted zone', short: 'Zone',
+    note: 'Alerts when someone enters an area you draw.',
+    setupLabel: 'Draw a zone', setupPath: '/occupancy/zone-setup', setupParam: 'zone',
+    // THE INTENT, carried separately from the id. This row and the head-count
+    // row above both set `setupParam: 'zone'`, so featureSetupPath built the
+    // identical URL for two different features -- and the editor, told
+    // nothing, seeded every new zone as a counting area (`defaultAccess()`).
+    // A no-entry zone drawn through this link raised no intrusion event,
+    // because the engine takes its `alertOnEntry === false` exit.
+    //
+    // NOT by changing `setupParam` to a second parameter name. `?zone=` is
+    // overloaded in ZoneSetup.jsx -- it resolves a zone id, an unsaved draft,
+    // a saved-but-not-counting zone, or a bare camera id ("where its first
+    // zone gets drawn", which is what this link relies on) -- so repurposing
+    // it would break opening an existing zone to serve a new one.
+    //
+    // `?for=` is read by zone-kind.js's `kindFromParam`, and only the editor
+    // reads it. The head-count row deliberately has no `setupIntent`: its
+    // kind IS the default, so stating it would be two places to change if the
+    // default ever moves.
+    setupIntent: 'guard',
+  },
   // A CHILD of the row above, and labelled for what it DOES rather than for
   // the service that implements it: an operator choosing this is deciding
   // whether a hooded or turned-away person sets the zone off, not whether to
@@ -114,6 +155,31 @@ export function inferPurpose(row) {
  * an area drawn in AI Feed.
  */
 export function buildEnablePayload(row, overrides = {}) {
+  // `faceRecognition` MUST be stated. It used to default to
+  // `ai.faceRecognition !== false` -- absent means ON -- so a caller that had
+  // not thought about faces started the face pipeline on a camera nobody had
+  // configured and spent a face licence. That is not hypothetical: it is how
+  // the head-count repair button came to contradict the consent dialog beside
+  // it, and how turning on body detection for a zone came to switch face
+  // recognition on as well. Two instances, months apart, same default.
+  //
+  // A required argument is the only guard that survives the indirect call.
+  // modules/headcount/one-way-in.test.js guarded this by reading source text
+  // and said so about itself: blind to a re-export, a dynamic import, or a
+  // helper in another module calling on its behalf. Both of those existed --
+  // ZoneSetup hands this function to zone-detector as `buildPayload`, which
+  // calls it later -- so the text scan could not have caught either.
+  //
+  // The key is the payload's own name rather than a shorter alias, because
+  // two names for one flag is the defect this guard exists to prevent.
+  if (overrides.faceRecognition !== true && overrides.faceRecognition !== false) {
+    throw new Error(
+      'buildEnablePayload: state `faceRecognition` explicitly. Absent used to mean ON, '
+      + 'so a caller that did not decide about faces started the face pipeline and spent '
+      + 'a licence. Pass true, false, or the camera\'s current value '
+      + '(`row.ai.faceRecognition !== false`) if you mean to preserve it.',
+    );
+  }
   const ai = row?.ai || {};
   return {
     enabled: true,
@@ -122,10 +188,10 @@ export function buildEnablePayload(row, overrides = {}) {
     detectionInputSize: Number(ai.detectionInputSize) || DEFAULT_INPUT_SIZE,
     purpose: ai.purpose || inferPurpose(row),
     priority: ai.priority || 'normal',
-    // Absent means on, so a camera saved before this flag existed keeps
-    // recognising faces. `enabled` above is the MASTER -- "use this camera for
-    // AI" -- and this is the face feature under it.
-    faceRecognition: ai.faceRecognition !== false,
+    // Always overwritten by `overrides` below, which is now required to carry
+    // it. Kept as the documented shape of the payload rather than deleted, so
+    // the object literal still reads as the whole body being sent.
+    faceRecognition: overrides.faceRecognition,
     unknownAlerts: ai.unknownAlerts !== false,
     watchlistAlerts: ai.watchlistAlerts !== false,
     journeyMapping: ai.journeyMapping !== false,
@@ -149,7 +215,15 @@ export function faceRecognitionOn(row) {
 
 /** The lifecycle body that switches AI OFF, keeping the stored choices. */
 export function buildDisablePayload(row) {
-  return { ...buildEnablePayload(row), enabled: false, mode: 'off' };
+  // Supplies `faceRecognition` itself so that switching AI OFF never became
+  // harder than switching it on. It is the camera's current setting, which is
+  // what preserves every stored choice across an off/on cycle -- the
+  // behaviour an operator expects, and the reason this function exists.
+  return {
+    ...buildEnablePayload(row, { faceRecognition: row?.ai?.faceRecognition !== false }),
+    enabled: false,
+    mode: 'off',
+  };
 }
 
 const hasDrawn = (list) => Array.isArray(list) && list.some((z) => z && z.enabled !== false);
@@ -216,12 +290,16 @@ export function cameraFeatures(row) {
   const zones = Array.isArray(ai.detectionZones) ? ai.detectionZones : [];
   const drawn = {
     // DRAWN, not enabled. `headcount.enabled` means "counting is switched on
-    // for this camera" -- a different question from "is there a gate line to
-    // count across", and reading it here made the row say "Ready" on a camera
-    // with nothing drawn at all. The flag is the row's TOGGLE now; this is its
-    // setup state.
-    head_count: hasDrawn(row?.headcount?.zones)
-      || zones.some((z) => z?.shape === 'line' && z.enabled !== false),
+    // for this camera" -- a different question from "is there an area to count
+    // inside", and reading it here made the row say "Ready" on a camera with
+    // nothing drawn at all. The flag is the row's TOGGLE; this is its setup
+    // state.
+    //
+    // The two halves of the old single row, now asked separately: a counting
+    // AREA for head count, a LINE for footfall. A camera can have either,
+    // both, or neither, which the one combined answer could not express.
+    head_count: hasDrawn(row?.headcount?.zones),
+    footfall: zones.some((z) => z?.shape === 'line' && z.enabled !== false),
     restricted_zone: hasRestrictedZone(row),
   };
   // Computed once: every flag row consults the same answer, so the row cannot
@@ -232,11 +310,11 @@ export function cameraFeatures(row) {
     // all. `needsZone` is the only such rule today and it is explicit rather
     // than derived from `parent`, so adding a child row cannot accidentally
     // hide itself.
-    // A child row whose parent produces nothing on this camera is hidden: an
-    // alert from a model that is not running is not a choice, it is noise.
-    const faceOn = ai.faceRecognition !== false;
-    const hidden = (f.needsZone === true && !drawn.restricted_zone)
-      || (f.needsFace === true && !faceOn);
+    // A child row whose parent is not set up on this camera does nothing at
+    // all. `needsZone` is the only such rule today and it is explicit rather
+    // than derived from `parent`, so adding a child row cannot accidentally
+    // hide itself.
+    const hidden = f.needsZone === true && !drawn.restricted_zone;
     if (f.kind === 'core') return { ...f, on: aiOn, needsSetup: false, hidden: false };
     if (f.kind === 'flag') {
       // `defaultOff` inverts the absent-means-on reading every other flag
@@ -251,11 +329,78 @@ export function cameraFeatures(row) {
         ...(isForced ? { forced: true, forcedReason: ZONE_BODY_REQUIRED_NOTE } : null),
       };
     }
-    return { ...f, on: aiOn && drawn[f.key], needsSetup: !aiOn && drawn[f.key], hidden: false };
+    // A setup row has TWO answers, and collapsing them is what made the AI
+    // drawer unable to offer counting on a camera with nothing drawn.
+    //
+    //   `drawn` is there a shape on this camera? It is the row's SETUP state,
+    //           and the drawer shows "Ready" and "Edit areas" from it.
+    //   `on`    is the feature doing anything? For head count that is also
+    //           true of a camera counting its WHOLE VIEW -- the detector
+    //           counts every track when no zone is configured (head-count
+    //           zones.py) -- so a camera ticked for counting with no shape is
+    //           counting, and the chip row has to say so. Reading `drawn`
+    //           alone left the operator with a switch they had just turned on
+    //           and a camera list that denied it.
+    //
+    // Only head count has the second reading. A footfall line and a
+    // restricted zone ARE their geometry: neither has a whole-view form, so
+    // for them the two answers stay the same answer.
+    const counting = f.key === 'head_count' && row?.headcount?.enabled === true;
+    const set = drawn[f.key] || counting;
+    return {
+      ...f,
+      drawn: drawn[f.key],
+      on: aiOn && set,
+      needsSetup: !aiOn && set,
+      hidden: false,
+    };
   });
 }
 
 /** The features worth showing a control for on this camera, in display order. */
+/**
+ * Where a setup row sends the operator, ON THE CAMERA THEY CAME FROM.
+ *
+ * Both rows used to link to a bare `/occupancy/zone-setup`, which opens on
+ * whichever camera that page picks by itself -- so an operator who clicked
+ * "Draw a gate line" from a camera's panel arrived somewhere else and had to
+ * find their camera again. The page has understood deep links all along
+ * (ZoneSetup.jsx reads `gate`, `cam`, `zone` and `group`); the panel simply
+ * never used them.
+ *
+ * `gate` opens the gate-line editor on that camera directly.
+ *
+ * `zone` is the one for drawing a zone, and the choice is not obvious. It
+ * normally carries a ZONE id, but ZoneSetup's lookup chain falls through to
+ * `cameraZone(cameras.find((c) => c.id === editing))` -- a camera with no zone
+ * yet is opened on its own whole view, "where its first zone gets drawn". That
+ * is exactly the intent here, and it is why HeadCount.jsx links the same way.
+ *
+ * NOT `cam`, which was the first answer here and was wrong. `cam` selects
+ * which camera WITHIN an already-chosen zone is shown
+ * (ZoneSetup.jsx: `draft.cameras.includes(camParam) ? camParam : ...`); it has
+ * no say in which zone the page opens, so the link silently landed on
+ * whichever zone the page picked for itself. A parameter that is ignored when
+ * it does not fit is the worst kind to guess at.
+ *
+ * All three take the monitorId, which is what ZoneSetup matches on.
+ *
+ * `setupIntent` is appended as `&for=`, and it is the second half of the same
+ * problem. `zone` says WHICH CAMERA to open; it cannot say what the operator
+ * came to draw, and the restricted-zone row and the head-count row ask for
+ * the same URL. Without this the editor guessed, and guessed counting every
+ * time -- see AI_FEATURES above and zone-kind.js. A row with no intent is
+ * unchanged, so the gate and counting-area links keep the URLs they had.
+ */
+export function featureSetupPath(feature, row) {
+  const base = feature?.setupPath || '';
+  const monitorId = row?.monitorId;
+  if (!base || !feature?.setupParam || !monitorId) return base;
+  const url = `${base}?${feature.setupParam}=${encodeURIComponent(monitorId)}`;
+  if (!feature.setupIntent) return url;
+  return `${url}&for=${encodeURIComponent(feature.setupIntent)}`;
+}
+
 export function visibleFeatures(row) {
   return cameraFeatures(row).filter((f) => !f.hidden);
 }

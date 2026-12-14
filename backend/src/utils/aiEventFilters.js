@@ -26,6 +26,39 @@ const { Op, literal } = require('sequelize');
 
 const ZONE_BREACH_EVENT_TYPE = 'zone.intrusion';
 
+/**
+ * The two things a zone reports, and the `kind` each is asked for by.
+ *
+ * ONE ENDPOINT, TWO QUESTIONS -- asked separately, never merged. "Somebody was
+ * in there who should not have been" and "there were too many people in there"
+ * are different events and take different actions: the first sends a guard, the
+ * second holds the queue at the door. A list mixing them is one an operator has
+ * to re-sort by eye before any of it can be acted on.
+ *
+ * The capacity half existed and was unreachable. zoneIntrusion.service.js has
+ * written `occupancy.threshold` for every zone over its limit since capacity
+ * round-tripped, and this file pinned the query to `zone.intrusion` alone -- so
+ * those rows were stored, alerted on and counted in reports, and shown on no
+ * page at all. The limit is set in the zone rail, which prints it beside the
+ * zone's name, so the absence read as "the limit does nothing".
+ *
+ * `kind` is a CLOSED VOCABULARY, not an event type: a request asks for 'entry'
+ * or 'capacity' and nothing else can reach the where clause. A raw `eventType`
+ * from a request is still ignored outright -- these endpoints carry resolve and
+ * an uncapped CSV export, and neither should be reachable for an arbitrary row
+ * of `ai_events`.
+ */
+const BREACH_EVENT_TYPE = {
+  entry: ZONE_BREACH_EVENT_TYPE,
+  capacity: 'occupancy.threshold',
+};
+
+/** Every type these endpoints will serve, for the by-id routes. */
+const BREACH_EVENT_TYPES = Object.values(BREACH_EVENT_TYPE);
+
+/** What a request with no `kind` means: the rows this page showed before. */
+const DEFAULT_BREACH_KIND = 'entry';
+
 /** IST is UTC+05:30 with no daylight saving, so a fixed offset is exact. */
 const IST_OFFSET_MIN = 330;
 const IST_OFFSET_MS = IST_OFFSET_MIN * 60_000;
@@ -88,6 +121,38 @@ function readPayload(row) {
     try { return JSON.parse(p) || {}; } catch { return {}; }
   }
   return p;
+}
+
+/**
+ * Rows that belong to a ZONE at all -- `payload.zoneId` present.
+ *
+ * `occupancy.threshold` has three writers and only one of them is a zone:
+ *
+ *   zoneIntrusion.service.js    a ZONE over its maxOccupancy. zoneId, zoneName.
+ *   internal.routes.js          a CAMERA over settings.headcount.threshold.
+ *                               cameraName, no zone at all.
+ *   occupancyEvaluator.service  a SPACE over its capacity. spaceId, spaceName.
+ *
+ * This page is about zones -- it filters by zone, prints a Zone column, and is
+ * reached from the zone editor -- so the other two must not drift into it. They
+ * would arrive with an empty Zone cell, invisible to the zone filter, and
+ * counted in a total an operator would read as "zones over capacity". They are
+ * already on Activity history, which is where an event with no zone belongs.
+ *
+ * `zone.intrusion` needs no such guard: it has one writer and it always names
+ * its zone.
+ */
+function zoneScopedCondition() {
+  const expr = payloadStr('zoneId');
+  return {
+    // JSON_UNQUOTE of an absent key is SQL NULL; a stored JSON null reads back
+    // as the text 'null', which is not a zone either.
+    sql: `(${expr} IS NOT NULL AND ${expr} <> 'null' AND ${expr} <> '')`,
+    test: (row) => {
+      const id = readPayload(row).zoneId;
+      return id !== null && id !== undefined && String(id) !== '';
+    },
+  };
 }
 
 /** Breaches in one zone. The zone id is in the event payload, not a column. */
@@ -163,7 +228,13 @@ function parseZoneBreachFilters(query = {}) {
   const status = String(query.status || '').trim().toLowerCase();
   const bothEnds = since !== null && until !== null;
 
+  // Unknown or absent means entry breaches: an old link, a saved bookmark and
+  // a caller that has never heard of `kind` all keep opening on the rows they
+  // opened on before.
+  const kind = String(query.kind || '').trim().toLowerCase();
+
   return {
+    kind: BREACH_EVENT_TYPE[kind] ? kind : DEFAULT_BREACH_KIND,
     // A reversed range is the same range: picking the two days the other way
     // round should not return an empty page.
     since: bothEnds ? Math.min(since, until) : since,
@@ -194,7 +265,11 @@ function parseZoneBreachFilters(query = {}) {
  */
 function buildZoneBreachWhere({ userId, query, escape }) {
   const filters = parseZoneBreachFilters(query);
-  const where = { userId, eventType: ZONE_BREACH_EVENT_TYPE };
+  // ONE type per request, taken from the map by the parsed `kind`. So the count
+  // beside the table, the page numbers, the trends panel and the CSV all
+  // describe the same rows, and the two kinds can never be summed into a
+  // number that answers neither question.
+  const where = { userId, eventType: BREACH_EVENT_TYPE[filters.kind] };
 
   if (filters.monitorIds.length) where.monitorId = { [Op.in]: filters.monitorIds };
   if (filters.severity) where.severity = filters.severity;
@@ -215,6 +290,9 @@ function buildZoneBreachWhere({ userId, query, escape }) {
 
   const conditions = [
     shiftCondition(filters.shift),
+    // See zoneScopedCondition: `occupancy.threshold` is written by two other
+    // services for things that are not zones.
+    filters.kind === 'capacity' ? zoneScopedCondition() : null,
     filters.zoneId ? zoneCondition(filters.zoneId, escape) : null,
     filters.q ? searchCondition(filters.q, escape) : null,
   ].filter(Boolean);
@@ -259,6 +337,9 @@ function withZoneBreachCursor(where, cursor) {
 
 module.exports = {
   ZONE_BREACH_EVENT_TYPE,
+  BREACH_EVENT_TYPE,
+  BREACH_EVENT_TYPES,
+  DEFAULT_BREACH_KIND,
   IST_OFFSET_MS,
   SHIFT_HOURS,
   SHIFT_LABELS,

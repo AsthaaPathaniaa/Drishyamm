@@ -246,3 +246,197 @@ export function listen(monitorId, { variant = 'sub', onState } = {}) {
     sink.destroy();
   };
 }
+
+// ── Recorded playback ───────────────────────────────────────────────────────
+// The same idea for an NVR replay (pages/NvrPlayback): the picture comes
+// video only, the sound on its own socket and <audio> element, so a late NVR
+// audio packet can never stall the picture (it did when the two were muxed
+// into one MediaSource: recordings stuttered). Unlike live view there is no
+// live edge to chase: the sound follows the video's playhead.
+//
+// The backend replays the NVR's audio from `at`, a moment the player asks for
+// a little AHEAD of its playhead (the NVR replays in real time, so sound asked
+// for "now" would always arrive late). Audio time 0 is `at`, so the audio
+// element should be at (videoWall − at) / 1000. Drift is corrected gently;
+// a seek, or sound fallen hopelessly behind, re-asks from the new playhead.
+const PB_LOOKAHEAD_MS = 2500;   // ask for sound this far ahead of the playhead
+const PB_JUMP_S       = 0.25;   // drift beyond this: seek the audio
+const PB_NUDGE_S      = 0.06;   // drift beyond this: play 3% fast/slow
+const PB_BEHIND_S     = 3;      // playhead this far past the sound received…
+const PB_BEHIND_MS    = 2000;   // …for this long: re-ask from the playhead
+const PB_REOPEN_MS    = 4000;   // at most one re-ask this often
+const PB_KEEP_S       = 10;     // s of played sound kept in the buffer
+
+/**
+ * listenPlayback({ pathName, monitorId, clock, onState }) → stop().
+ *   clock() → { wallMs, paused, rate } of the video, or null when it has no
+ *   position yet. Sound plays only at 1×: the NVR sends audio in real time.
+ *   onState('playing' | 'noaudio' | 'blocked' | 'error').
+ */
+export function listenPlayback({ pathName, monitorId, clock, onState }) {
+  if (!audioSupported()) { onState?.('error'); return () => {}; }
+  const el = new Audio();
+  let closed = false;
+  let ws = null;
+  let ms = null;
+  let sb = null;
+  let url = null;
+  let queue = [];
+  let at = null;              // epoch ms that audio time 0 stands for
+  let openedAt = 0;
+  let behindSince = 0;
+  let lastTrim = 0;
+  let failures = 0;
+  let done = false;           // noaudio / error / blocked: stop trying
+
+  const pump = () => {
+    if (!sb || sb.updating || !queue.length) return;
+    try { sb.appendBuffer(queue.shift()); } catch (err) {
+      if (err?.name === 'QuotaExceededError') queue = [];
+    }
+  };
+  const dropMedia = () => {
+    queue = [];
+    sb = null;
+    if (ms && ms.readyState === 'open') { try { ms.endOfStream(); } catch { /* ignore */ } }
+    ms = null;
+    try { el.pause(); } catch { /* ignore */ }
+    if (url) { try { URL.revokeObjectURL(url); } catch { /* ignore */ } url = null; }
+  };
+  const play = () => {
+    const p = el.play();
+    p?.catch?.((err) => {
+      if (err?.name !== 'NotAllowedError' || done) return;
+      done = true;              // the browser wants a click first: say so, don't retry
+      onState?.('blocked');
+    });
+  };
+
+  async function open(fromMs) {
+    if (closed || done) return;
+    openedAt = performance.now();
+    behindSince = 0;
+    try { ws?.close(); } catch { /* closed */ }
+    ws = null;
+    dropMedia();
+    at = null;
+    let data;
+    try {
+      ({ data } = await api.post('/playback/nvr/audio', { pathName, at: Math.round(fromMs) }));
+    } catch {
+      if (++failures > 3) { done = true; onState?.('error'); }
+      return;
+    }
+    if (closed) return;
+    if (!data?.audio) { done = true; onState?.('noaudio'); return; }
+    const sock = new WebSocket(wsUrl(data.ticket, monitorId));
+    sock.binaryType = 'arraybuffer';
+    ws = sock;
+    let mime = null;
+    let expectInit = false;
+    sock.onmessage = (e) => {
+      if (ws !== sock) return;
+      if (typeof e.data === 'string') {
+        let msg = null;
+        try { msg = JSON.parse(e.data); } catch { return; }
+        if (msg.type === 'init') { mime = msg.mime; expectInit = true; }
+        else if (msg.type === 'reset') { dropMedia(); at = null; }   // source restarted: timeline is new
+        else if (msg.type === 'noaudio' || msg.type === 'error') { done = true; onState?.(msg.type); }
+        return;
+      }
+      const u8 = new Uint8Array(e.data);
+      if (expectInit) {
+        expectInit = false;
+        failures = 0;
+        dropMedia();
+        at = data.at;
+        ms = new MSE();
+        url = URL.createObjectURL(ms);
+        el.src = url;
+        queue = [u8];
+        const thisMs = ms;
+        ms.addEventListener('sourceopen', () => {
+          if (ms !== thisMs) return;
+          try {
+            sb = ms.addSourceBuffer(mime);
+            sb.mode = 'segments';
+            sb.addEventListener('updateend', pump);
+            pump();
+          } catch { done = true; onState?.('error'); }
+        }, { once: true });
+        onState?.('playing');
+        return;
+      }
+      if (!ms) return;
+      queue.push(u8);
+      pump();
+    };
+    sock.onclose = () => { if (ws === sock) ws = null; };
+  }
+
+  function follow() {
+    if (closed || done) return;
+    const v = clock();
+    if (!v || v.wallMs == null || v.paused || v.rate !== 1) {
+      if (!el.paused) el.pause();
+      return;
+    }
+    const now = performance.now();
+    const canReopen = now - openedAt > PB_REOPEN_MS;
+    if (at == null) {
+      // Not open yet, or the socket died before its first sound: ask again.
+      if ((!ws && canReopen) || (!ws && !openedAt)) open(v.wallMs + PB_LOOKAHEAD_MS);
+      if (!el.paused) el.pause();
+      return;
+    }
+    const want = (v.wallMs - at) / 1000;
+    const b = el.buffered;
+    let inRange = false;
+    for (let i = 0; i < b.length; i += 1) {
+      if (want >= b.start(i) - 0.05 && want <= b.end(i)) { inRange = true; break; }
+    }
+    if (!inRange) {
+      if (!el.paused) el.pause();
+      const first = b.length ? b.start(0) : 0;
+      const last = b.length ? b.end(b.length - 1) : 0;
+      // Before the sound we asked for: still waiting for the picture to reach
+      // `at` (fine), or the viewer seeked back past it (re-ask).
+      if (want < first - 0.5 && want < -1 && canReopen) { open(v.wallMs + PB_LOOKAHEAD_MS); return; }
+      // Past the sound received: wait a little (it may be on its way), then
+      // re-ask from the playhead — the NVR replays in real time, so sound that
+      // is this far behind would never catch up.
+      if (want > last) {
+        if (!behindSince) behindSince = now;
+        if (want - last > PB_BEHIND_S && now - behindSince > PB_BEHIND_MS && canReopen) {
+          open(v.wallMs + PB_LOOKAHEAD_MS);
+        }
+      }
+      return;
+    }
+    behindSince = 0;
+    const drift = want - el.currentTime;
+    if (Math.abs(drift) > PB_JUMP_S || el.paused) {
+      el.currentTime = want;
+      el.playbackRate = 1;
+    } else {
+      el.playbackRate = drift > PB_NUDGE_S ? 1.03 : drift < -PB_NUDGE_S ? 0.97 : 1;
+    }
+    if (el.paused) play();
+    if (sb && !sb.updating && now - lastTrim > 5000) {
+      lastTrim = now;
+      const cut = el.currentTime - PB_KEEP_S;
+      if (b.length && cut > b.start(0) + 1) { try { sb.remove(b.start(0), cut); } catch { /* ignore */ } }
+    }
+  }
+
+  const tick = setInterval(follow, 150);
+  follow();
+  return () => {
+    closed = true;
+    clearInterval(tick);
+    try { ws?.close(); } catch { /* closed */ }
+    ws = null;
+    dropMedia();
+    try { el.removeAttribute('src'); el.load(); } catch { /* ignore */ }
+  };
+}
