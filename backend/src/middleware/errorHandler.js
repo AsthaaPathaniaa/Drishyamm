@@ -50,12 +50,30 @@ const errorHandler = (err, req, res, next) => {
   // SequelizeDatabaseError with raw SQL, etc.) return a generic message;
   // intentional 4xx AppErrors keep their human-readable message. The stack is
   // never returned (it's logged server-side above) — independent of NODE_ENV,
-  // so a public deploy leaks nothing even if it boots in dev mode.
-  const safeMessage = statusCode >= 500 ? 'Internal Server Error' : message;
+  // so a public deploy leaks nothing even if it boots in dev mode. The one
+  // exception is an AppError.public(): fixed text written for the user
+  // ("Smart Search isn't switched on…"), which would otherwise read as a crash.
+  const safeMessage = statusCode >= 500 && !(err instanceof AppError && err.expose === true)
+    ? 'Internal Server Error' : message;
+
+  // A machine-readable reason, for the few refusals a client must act on
+  // differently from other refusals of the same status -- without it a UI ends
+  // up matching on English prose, which a copy edit silently breaks.
+  //
+  // Travels on exactly the same terms as the message above: a 4xx the thrower
+  // set one on, or a 5xx whose text was deliberately made public. A generic
+  // 5xx sends neither, because an internal error's code leaks as readily as
+  // its message -- but on an AppError.public() the message is already the
+  // answer, so withholding the code only forces the UI to match on prose.
+  const code = typeof err.code === 'string' && err.isOperational
+    && (statusCode < 500 || err.expose === true)
+    ? err.code
+    : undefined;
 
   res.status(statusCode).json({
     success: false,
     message: safeMessage,
+    ...(code ? { code } : {}),
   });
 };
 
