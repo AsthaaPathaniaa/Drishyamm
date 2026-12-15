@@ -11,12 +11,16 @@ import assert from 'node:assert/strict';
 
 import { dayKey } from './presence/presence-model.js';
 import {
+  FORM_PAGE,
   PERSON_TRACKER_PATH,
+  RESULTS_PAGE,
+  RESULTS_PATH,
   dayKeyLabel,
   dayKeyToMs,
   dayPath,
   dayRouteNotice,
   firstDayKey,
+  pageForRoute,
   parseDayRoute,
   resolveDayRoute,
 } from './day-route.js';
@@ -57,16 +61,19 @@ test('a day key parses as local midnight, never as UTC', () => {
 test('a date that does not exist is no day at all', () => {
   for (const bad of ['2026-02-30', '2026-13-01', '2026-00-10', '12-12-2026', '2026-12-1', '', null, 'day']) {
     assert.equal(dayKeyToMs(bad), null, `${bad} should not parse`);
-    assert.equal(dayPath(bad), PERSON_TRACKER_PATH, `${bad} should have no address`);
+    assert.equal(dayPath(bad), RESULTS_PATH, `${bad} should open no day`);
   }
 });
 
 // ── the addresses ────────────────────────────────────────────────────────
 
-test('the page, a day and a stay each have an address', () => {
-  assert.equal(dayPath(null), '/person-tracker');
-  assert.equal(dayPath('2026-12-12'), '/person-tracker/day/2026-12-12');
-  assert.equal(dayPath('2026-12-12', 'sight-9'), '/person-tracker/day/2026-12-12/stay/sight-9');
+test('the answer, a day and a stay each have an address', () => {
+  assert.equal(dayPath(null), '/person-tracker/results');
+  assert.equal(dayPath('2026-12-12'), '/person-tracker/results/day/2026-12-12');
+  assert.equal(dayPath('2026-12-12', 'sight-9'), '/person-tracker/results/day/2026-12-12/stay/sight-9');
+  // The form is the one address that is not an answer, so nothing builds it
+  // from a day: it is the page you come back to.
+  assert.equal(PERSON_TRACKER_PATH, '/person-tracker');
 });
 
 test('a stay id that needs escaping makes it back intact', () => {
@@ -77,14 +84,61 @@ test('a stay id that needs escaping makes it back intact', () => {
 });
 
 test('a tail nobody wrote on purpose asks for nothing', () => {
-  for (const tail of ['', '/', 'day', 'day/', 'day/nonsense', 'stay/9', 'something/else', undefined]) {
-    assert.deepEqual(parseDayRoute(tail), { day: null, stay: null }, `${tail}`);
+  for (const tail of ['', '/', 'something/else', undefined]) {
+    assert.deepEqual(parseDayRoute(tail), { onResults: false, day: null, stay: null }, `${tail}`);
+  }
+  // On the answer's page, but with no day open — which is what a search that
+  // found nothing looks like, and what collapsing the last day leaves behind.
+  for (const tail of ['results', 'results/', 'results/day', 'results/day/nonsense', 'results/stay/9']) {
+    assert.deepEqual(parseDayRoute(tail), { onResults: true, day: null, stay: null }, `${tail}`);
   }
   // A day with a broken stay tail is still a day: the half that parses is
   // honoured rather than throwing the whole address away.
-  assert.deepEqual(parseDayRoute('day/2026-12-12/stay'), { day: '2026-12-12', stay: null });
-  assert.deepEqual(parseDayRoute('day/2026-12-12/other/9'), { day: '2026-12-12', stay: null });
-  assert.deepEqual(parseDayRoute('/day/2026-12-12/'), { day: '2026-12-12', stay: null });
+  assert.deepEqual(parseDayRoute('results/day/2026-12-12/stay'), { onResults: true, day: '2026-12-12', stay: null });
+  assert.deepEqual(parseDayRoute('results/day/2026-12-12/other/9'), { onResults: true, day: '2026-12-12', stay: null });
+  assert.deepEqual(parseDayRoute('/results/day/2026-12-12/'), { onResults: true, day: '2026-12-12', stay: null });
+});
+
+test('a link made before the results page still opens its day', () => {
+  // /person-tracker/day/X was an address for an answer before the answer had a
+  // page of its own. Reading it as "the form" would drop the day it names
+  // without saying so — a bookmark that quietly stops working.
+  assert.deepEqual(parseDayRoute('day/2026-12-12'), { onResults: true, day: '2026-12-12', stay: null });
+  assert.deepEqual(parseDayRoute('day/2026-12-12/stay/s1'), { onResults: true, day: '2026-12-12', stay: 's1' });
+  assert.equal(pageForRoute(parseDayRoute('day/2026-12-12'), { hasAnswer: true }), RESULTS_PAGE);
+});
+
+// ── which of the two pages ───────────────────────────────────────────────
+
+test('Search goes to the answer, and the form is what back returns to', () => {
+  const landed = parseDayRoute(tailOf(dayPath('2026-12-12')));
+  assert.equal(pageForRoute(landed, { hasAnswer: true }), RESULTS_PAGE);
+  assert.equal(pageForRoute(parseDayRoute(''), { hasAnswer: true }), FORM_PAGE,
+    'the form stays the form even with an answer in hand — that is what back is for');
+});
+
+test('an answer page with no answer behind it is the form, not a dead end', () => {
+  // A results link opened in another tab: sessionStorage is per tab, so the
+  // photo and the stays are not there. An empty answer page would be a back
+  // arrow to nothing with no way to supply what it needs.
+  const asked = parseDayRoute('results/day/2026-12-12');
+  assert.equal(pageForRoute(asked, { hasAnswer: false }), FORM_PAGE);
+  // And the ask survives being sent there, which is what makes the day open
+  // when the photo is finally supplied.
+  assert.equal(asked.day, '2026-12-12');
+  assert.match(
+    dayRouteNotice({ asked, missing: 'day', hasResult: false }),
+    /upload the photo and search/,
+  );
+});
+
+test('the spinner always has a page under it', () => {
+  // A search can only be started from the form — the photo, the window and the
+  // button are all there — so an address with no answer behind it stays on the
+  // form while that search runs, and the push to the answer is what ends it.
+  const asked = parseDayRoute('results/day/2026-12-12');
+  assert.equal(pageForRoute(asked, { hasAnswer: false }), FORM_PAGE);
+  assert.equal(pageForRoute(asked, { hasAnswer: true }), RESULTS_PAGE);
 });
 
 // ── honouring the ask ────────────────────────────────────────────────────
@@ -172,5 +226,8 @@ test('nothing to open is null, not a guess', () => {
   assert.equal(firstDayKey([]), null);
   assert.equal(firstDayKey(null), null);
   assert.equal(firstDayKey([{ sighting_id: 'x', started_at: 'not a date' }]), null);
-  assert.equal(dayPath(firstDayKey([])), PERSON_TRACKER_PATH);
+  // Still an address, and still the answer's page: a search that found nothing
+  // has somewhere to go, and says so there.
+  assert.equal(dayPath(firstDayKey([])), RESULTS_PATH);
+  assert.equal(pageForRoute(parseDayRoute(tailOf(dayPath(firstDayKey([])))), { hasAnswer: true }), RESULTS_PAGE);
 });

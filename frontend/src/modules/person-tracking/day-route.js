@@ -8,6 +8,18 @@
  * back button left the page instead of closing the drawer, reloading reopened
  * the first day, and "look at the 12th" had to be said in words.
  *
+ * ── Two pages, not one scroll ───────────────────────────────────────────
+ *
+ *   /person-tracker                      the form: photo, look-back,
+ *                                        strictness, cameras, Search.
+ *   /person-tracker/results              the answer, whichever mode is on —
+ *                                        the live circles, a finished search,
+ *                                        or "nothing above 40%".
+ *   …/results/day/:day[/stay/:id]        an open day, and a stay inside it.
+ *
+ * Search is therefore a navigation, and back is the browser's own arrow.
+ * pageForRoute() at the bottom of this file is the whole rule.
+ *
  * ── The split with kept-search.js ───────────────────────────────────────
  *
  * The URL and the kept session are one state layer with two stores, and what
@@ -49,8 +61,30 @@ import { shortDay } from './time-format.js';
 
 export const PERSON_TRACKER_PATH = '/person-tracker';
 
+const RESULTS_SEGMENT = 'results';
 const DAY_SEGMENT = 'day';
 const STAY_SEGMENT = 'stay';
+
+/**
+ * The answer's own page.
+ *
+ * The form and the answer used to be one scroll. Step 1 — photo, look-back,
+ * strictness, cameras — is a tall card, and the results rendered underneath
+ * it, so on a laptop pressing Search spun the button, finished, and changed
+ * nothing the operator could see; and the way back to the form was a floating
+ * button that scrolled. Both halves become ordinary once the answer is a page:
+ * Search goes somewhere, and the browser's own back arrow comes back.
+ *
+ * Which is also the rule for history. Landing here is a PUSH — it is the entry
+ * the back arrow spends — and every correction the page makes to its own
+ * address afterwards is a replace, so back never steps through a day opening
+ * and shutting on the way out.
+ */
+export const RESULTS_PATH = `${PERSON_TRACKER_PATH}/${RESULTS_SEGMENT}`;
+
+/** The two pages behind /person-tracker/*, as pageForRoute() names them. */
+export const FORM_PAGE = 'form';
+export const RESULTS_PAGE = 'results';
 
 const DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -84,13 +118,15 @@ export const dayKeyLabel = (day) => {
 /**
  * Where a day lives, and where a stay inside it lives.
  *
- * With no day this is the page's own address — which is also what "nothing is
- * open" looks like. The day view has no third state to represent, so it needs
- * no sentinel segment: a collapsed stack IS /person-tracker.
+ * With no day this is the results page itself: a stack with nothing open, or
+ * an answer that has no days in it at all. "No matches above 40%" is a result
+ * and needs an address like any other — without one, the search that found
+ * nothing would have nowhere to go, and the operator would press Search and
+ * be left looking at the form, which is the exact fault this page fixes.
  */
 export function dayPath(day, stay = null) {
-  if (!isDayKey(day)) return PERSON_TRACKER_PATH;
-  const base = `${PERSON_TRACKER_PATH}/${DAY_SEGMENT}/${day}`;
+  if (!isDayKey(day)) return RESULTS_PATH;
+  const base = `${RESULTS_PATH}/${DAY_SEGMENT}/${day}`;
   if (stay == null || stay === '') return base;
   return `${base}/${STAY_SEGMENT}/${encodeURIComponent(String(stay))}`;
 }
@@ -110,12 +146,39 @@ export function dayPath(day, stay = null) {
  */
 export function parseDayRoute(tail) {
   const parts = String(tail ?? '').split('/').filter(Boolean);
-  if (parts[0] !== DAY_SEGMENT || !isDayKey(parts[1])) return { day: null, stay: null };
-  const day = parts[1];
-  if (parts[2] !== STAY_SEGMENT || !parts[3]) return { day, stay: null };
+  // Addresses written before the results page existed name a day directly:
+  // /person-tracker/day/2026-12-12. They were always an address for an answer,
+  // so they are still read as one. Dropping them on the form instead would
+  // lose the day they name without saying anything.
+  const rest = parts[0] === RESULTS_SEGMENT ? parts.slice(1) : parts;
+  const onResults = parts[0] === RESULTS_SEGMENT || rest[0] === DAY_SEGMENT;
+  if (rest[0] !== DAY_SEGMENT || !isDayKey(rest[1])) return { onResults, day: null, stay: null };
+  const day = rest[1];
+  if (rest[2] !== STAY_SEGMENT || !rest[3]) return { onResults, day, stay: null };
   let stay = null;
-  try { stay = decodeURIComponent(parts[3]); } catch { stay = null; }
-  return { day, stay: stay || null };
+  try { stay = decodeURIComponent(rest[3]); } catch { stay = null; }
+  return { onResults, day, stay: stay || null };
+}
+
+/**
+ * Which of the two pages an address names — the form, or the answer.
+ *
+ * The answer's address is honoured only when there is an answer to put on it.
+ * A results link opened in a new tab has no search behind it (the photo and
+ * the stays live in sessionStorage, per tab, on purpose), and an empty results
+ * page would be a dead end: a back arrow to nothing and no way to supply what
+ * it needs. Sending that case to the form is not a redirect away from the
+ * link — `asked` is kept, dayRouteNotice() says what the link wanted, and the
+ * day opens the moment a search lands.
+ *
+ * There is deliberately no "searching" state here. A search can only be
+ * started from the form — that is where the photo, the window and the button
+ * are — so the spinner always has a page under it already, and the answer's
+ * page is only ever reached by an answer arriving on it.
+ */
+export function pageForRoute(asked, { hasAnswer = false } = {}) {
+  if (!asked?.onResults) return FORM_PAGE;
+  return hasAnswer ? RESULTS_PAGE : FORM_PAGE;
 }
 
 /**
