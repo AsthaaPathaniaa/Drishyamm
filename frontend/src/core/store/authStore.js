@@ -5,6 +5,7 @@ import { connectSocket, disconnectSocket } from '../services/socket';
 import { queryClient } from '../lib/queryClient';
 import { useNotificationStore } from './notificationStore';
 import { useInvestigationStore } from './investigationStore';
+import { clearKeptSearch } from '@/modules/person-tracking/kept-search';
 
 // Everything one account fetched or collected in this tab. Cleared at logout
 // and again at login, so the next account never sees the last one's cameras,
@@ -13,6 +14,12 @@ function clearUserData() {
   try { queryClient.cancelQueries(); queryClient.clear(); } catch { /* ignore */ }
   try { useNotificationStore.getState().clear?.(); } catch { /* ignore */ }
   try { useInvestigationStore.getState().clear?.(); } catch { /* ignore */ }
+  // Track a person keeps the operator's subject photo and their findings in
+  // this tab's sessionStorage so the search survives navigation. Signing out
+  // does not touch sessionStorage on its own, so without this the next person
+  // to sign in at the same machine opens that page on the last operator's
+  // investigation — their face, their stays, their cameras.
+  try { clearKeptSearch(); } catch { /* ignore */ }
 }
 
 export const useAuthStore = create((set) => ({

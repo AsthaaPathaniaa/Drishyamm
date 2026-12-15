@@ -368,7 +368,16 @@ export default function App() {
       {/* A live preview (no id) and a saved report share one view — same document. */}
       <Route path="/reports/view"        element={<ProtectedRoute>{wrap(<ReportView />)}</ProtectedRoute>} />
       <Route path="/reports/:id"         element={<ProtectedRoute>{wrap(<ReportView />)}</ProtectedRoute>} />
-      <Route path="/person-tracker" element={<ProtectedRoute>{wrap(<PersonTracker />)}</ProtectedRoute>} />
+      {/* One splat route, not a route per view. The day view addresses itself
+          at /person-tracker/day/:day[/stay/:stay] (see day-route.js) and the
+          page reads that tail itself, because sibling routes pointing at the
+          same component match at different positions in the route tree —
+          React would unmount and remount the page on every day opened, losing
+          the search, the live session and the scroll to what is meant to be
+          expanding a row. The bare /person-tracker still matches, and both
+          the sidebar's active row and the entitlement gate work off the path
+          prefix, so neither needed changing. */}
+      <Route path="/person-tracker/*" element={<ProtectedRoute>{wrap(<PersonTracker />)}</ProtectedRoute>} />
       <Route path="/feature-demos"  element={<ProtectedRoute>{wrap(<FeatureDemos />)}</ProtectedRoute>} />
       <Route path="/compute-cost"   element={<ProtectedRoute>{wrap(<ComputeCost />)}</ProtectedRoute>} />
       <Route path="/sites"     element={<ProtectedRoute><Navigate to="/camera-setup?tab=sites" replace /></ProtectedRoute>} />
