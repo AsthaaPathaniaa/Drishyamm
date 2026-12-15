@@ -12,6 +12,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUp,
   BookOpen,
   CalendarRange,
   Camera as CameraIcon,
@@ -39,7 +40,7 @@ import 'leaflet/dist/leaflet.css';
 
 import personTrackerService from '@/core/services/personTracker';
 import { PageIcon } from '@/core/layout/OperationsPage';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { DEMO_FACE, DEMO_SUBJECT_FULL_NAME } from '@/core/demo/demoIdentity';
 import { aiService } from '@/core/services/ai';
 import { siteService } from '@/core/services/site';
@@ -47,7 +48,7 @@ import { useGroups } from '@/core/hooks/useQueries';
 import {
   accumulate, createStore, formatAgo, queryCachingUnavailable, staleAgeSec,
 } from './live-session';
-import { PRESENCE_GAP_SEC, buildPresence, placeLabel, windowEdge } from './presence/presence-model';
+import { PRESENCE_GAP_SEC, buildPresence, dayKey, placeLabel, windowEdge } from './presence/presence-model';
 import {
   CLEARED_RESULT,
   LIVE_WAITING,
@@ -56,6 +57,32 @@ import {
   showsCircles,
   showsDayView,
 } from './view-mode';
+import {
+  isSearchLanding,
+  needsReveal,
+  prefersReducedMotion,
+  revealBehavior,
+  showsBackToSearch,
+} from './result-reveal';
+import {
+  LIVE_WINDOW_OPTIONS,
+  LOOK_BACK_OPTIONS,
+  MIN_SIMILARITY,
+  buildKeptSearch,
+  fileFromPhoto,
+  keptSearchNotice,
+  photoFromFile,
+  readKeptSearch,
+  writeKeptSearch,
+} from './kept-search';
+import {
+  PERSON_TRACKER_PATH,
+  dayPath,
+  dayRouteNotice,
+  firstDayKey,
+  parseDayRoute,
+  resolveDayRoute,
+} from './day-route';
 import { ConfirmDialog } from '@/core/ui/confirm-dialog';
 import PresenceSummary from './presence/PresenceSummary';
 import DayTimeline from './presence/DayTimeline';
@@ -74,6 +101,8 @@ const POLL_INTERVAL_MS = 2500;
 const SESSION_REVIEW_PAD_SEC = 120;
 
 // Default search window — matches SEARCH_DEFAULT_WINDOW=7d on the service.
+// Must stay one of LOOK_BACK_OPTIONS: the "Look back" select is built from
+// that list, and a value no option carries renders the control blank.
 const DEFAULT_WINDOW_DAYS = 7;
 
 // The service's own result cap (journey.py, _DEFAULT_TOP_K). At this many
@@ -229,6 +258,13 @@ const STEPS = [
   { key: 'result', label: 'Result', icon: VideoIcon },
 ];
 
+// The app scrolls `main`, not the window (see AppLayout in App.jsx), so the
+// band to measure a result against is that element's box: `window.innerHeight`
+// would be the wrong band and `window.scrollTo` would do nothing at all.
+// Module scope because it closes over nothing — as a function rebuilt each
+// render it would be a dependency the scroll effects carry for no reason.
+const scrollportOf = (el) => el?.closest('[data-app-main]') ?? null;
+
 function phaseToStep(phase) {
   if (phase === 'reviewed') return 1;
   if (phase === 'stitching') return 2;
@@ -280,8 +316,49 @@ function Stepper({ current }) {
 }
 
 export default function PersonTracker() {
+  // ── what was left here last time ───────────────────────────────────
+  // Read once, before any state exists, because nearly every piece of state
+  // below starts from it. A restore has to be the INITIAL value and never an
+  // effect that sets state afterwards: an effect paints the empty dropzone
+  // first, and an operator who watches their subject appear a moment later
+  // has already read the page as having lost it. See kept-search.js for what
+  // is kept, what is deliberately not, and why.
+  const routeTail = useParams()['*'];
+  const [restored] = useState(() => {
+    const r = readKeptSearch();
+    if (!r) return null;
+    const f = fileFromPhoto(r.photo);
+    // Stored bytes that will not decode are storage we cannot trust the rest
+    // of, and the File is what every control on this page posts. Rather than
+    // restore results whose Search, Live tracking and Review as a day are all
+    // dead, the page opens exactly as it did before any of this existed.
+    if (r.photo && !f) return null;
+    return { ...r, file: f };
+  });
+
+  // ── the view, as an address ────────────────────────────────────────
+  // Which day is open, and which stay inside it, live in the URL rather than
+  // in state — see day-route.js for the split between this and the kept
+  // session, and for what a link can and cannot carry.
+  const navigate = useNavigate();
+  const asked = useMemo(() => parseDayRoute(routeTail), [routeTail]);
+  // `asked` as work that outlives a render sees it. A search is a network
+  // round trip and the callback that applies its result was built in an
+  // earlier render, so reading the URL out of that closure would decide which
+  // day to open from the address as it stood before the search began.
+  const askedRef = useRef(asked);
+  useEffect(() => { askedRef.current = asked; }, [asked]);
+
   // ── upload state ───────────────────────────────────────────────────
-  const [file, setFile] = useState(null);
+  const [file, setFile] = useState(() => restored?.file ?? null);
+  // The uploaded photo in the form it is kept in. Held beside the File rather
+  // than read from it when the page is leaving, because reading a Blob is
+  // asynchronous and by then there is no render left to wait for it.
+  const [photo, setPhoto] = useState(() => restored?.photo ?? null);
+  // Which read is the current one. Two photos picked in quick succession
+  // finish reading in whatever order the browser likes, and the first one
+  // landing last would keep the subject the operator had already replaced.
+  const photoRead = useRef(0);
   // Whether a file is currently hovering the dropzone. The zone had no such
   // state, so dragging a photo over it gave no feedback at all.
   const [dragging, setDragging] = useState(false);
@@ -289,29 +366,41 @@ export default function PersonTracker() {
   const fileInputRef = useRef(null);
 
   // ── search filters ─────────────────────────────────────────────────
-  const [windowDays, setWindowDays] = useState(DEFAULT_WINDOW_DAYS);
-  const [minSimilarity, setMinSimilarity] = useState(0.4);  // CCTV matches land ~0.4–0.5; 0.5 was rejecting real hits
-  // Where the filled half of the strictness track ends, as a percentage of
-  // the input's own 0.30–0.90 range.
-  const strictnessPct = Math.round(((minSimilarity - 0.3) / 0.6) * 100);
+  const [windowDays, setWindowDays] = useState(restored?.filters?.windowDays ?? DEFAULT_WINDOW_DAYS);
+  // CCTV matches land ~0.4–0.5; 0.5 was rejecting real hits
+  const [minSimilarity, setMinSimilarity] = useState(restored?.filters?.minSimilarity ?? 0.4);
+  // Where the filled half of the strictness track ends, as a percentage of the
+  // input's own range — read from the same constant the input is built from,
+  // so moving the ends of the slider cannot leave the fill ending somewhere
+  // the thumb never reaches.
+  const strictnessPct = Math.round(
+    ((minSimilarity - MIN_SIMILARITY.min) / (MIN_SIMILARITY.max - MIN_SIMILARITY.min)) * 100,
+  );
   // Cameras the operator has turned ON for person tracking. Checkbox = ON.
   const [cameras, setCameras] = useState([]);                 // { id, name, code, enabled }
   const [camMenuOpen, setCamMenuOpen] = useState(false);
   const [savingCamId, setSavingCamId] = useState('');
 
   // ── flow state ─────────────────────────────────────────────────────
-  const [phase, setPhase] = useState('idle');     // idle|searching|reviewed|stitching|ready
+  const [phase, setPhase] = useState(restored?.result?.phase ?? 'idle');  // idle|searching|reviewed|stitching|ready
+  // The phase as of the last commit. A search landing is a transition, not a
+  // value — 'reviewed' on its own is also where the live toggle and the demo
+  // put the page, and neither of those should move it. See result-reveal.js.
+  const prevPhaseRef = useRef(phase);
   const [error, setError] = useState(null);
-  const [searchResult, setSearchResult] = useState(null);
-  const [sightings, setSightings] = useState([]);
-  const [job, setJob] = useState(null);
-  const [mapData, setMapData] = useState(null);
+  const [searchResult, setSearchResult] = useState(restored?.result?.searchResult ?? null);
+  const [sightings, setSightings] = useState(restored?.result?.sightings ?? []);
+  const [job, setJob] = useState(restored?.result?.job ?? null);
+  const [mapData, setMapData] = useState(restored?.result?.mapData ?? null);
   const [demoMode, setDemoMode] = useState(false);   // presentation mode w/ synthetic data
-  const [notice, setNotice] = useState(null);        // info banner (e.g. auto-widened window)
+  // Info banner (e.g. auto-widened window). Opens saying what came back and
+  // what did not, so a search restored without its results — or a watch that
+  // was never going to be restored — is never left looking whole.
+  const [notice, setNotice] = useState(() => keptSearchNotice(restored));
   // ── live tracking ──────────────────────────────────────────────────
   const [liveMode, setLiveMode] = useState(false);   // poll for new sightings as they happen
   const [liveLastUpdate, setLiveLastUpdate] = useState(null);
-  const [liveWindowMin, setLiveWindowMin] = useState(15);  // rolling real-time window (minutes)
+  const [liveWindowMin, setLiveWindowMin] = useState(restored?.filters?.liveWindowMin ?? 15);  // rolling real-time window (minutes)
   // Every candidate seen this live session, keyed by appearance_id. Polls only
   // add to it, so a stop stays on screen after it ages out of the window.
   // `gen` bumps on reset so a poll already in flight can't refill a fresh store.
@@ -373,6 +462,33 @@ export default function PersonTracker() {
     setPreviewUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [file, resetLiveStore]);
+
+  // ── keep this search for the browser session ───────────────────────
+  //
+  // Written whenever the kept part of the page changes, not on the way out.
+  // React's unmount cleanup runs when the operator navigates inside the app
+  // but not when they reload the tab or follow a link out of it, and those
+  // lose the search just as completely; an effect that fires on the change
+  // itself covers all three.
+  //
+  // Cheap during a live watch even though the poll replaces `sightings` every
+  // three seconds: a watch is not kept (see kept-search.js), so what this
+  // writes then is a few dozen bytes of photo-and-filters, identical each
+  // time. The heavy write only happens when a search actually lands.
+  //
+  // One writer, so the screen and the stored copy cannot drift: Clear, the
+  // demo, the live toggle and a new upload all change state and let this
+  // follow, rather than each reaching into storage with its own idea of what
+  // the page now holds.
+  useEffect(() => {
+    writeKeptSearch(buildKeptSearch({
+      demoMode, liveMode, photo, windowDays, minSimilarity, liveWindowMin,
+      phase, sightings, searchResult, job, mapData,
+    }));
+  }, [
+    demoMode, liveMode, photo, windowDays, minSimilarity, liveWindowMin,
+    phase, sightings, searchResult, job, mapData,
+  ]);
 
   // ── polling effect while a stitch job is in flight ─────────────────
   useEffect(() => {
@@ -563,11 +679,23 @@ export default function PersonTracker() {
     setDemoMode(false);
     setReplayState(null);
     setFile(f);
+    // Read the bytes now, while there is time, so leaving the page keeps THIS
+    // photo — see kept-search.js. Sequenced against later picks, and cleared
+    // first, so the gap before the read lands is a page with no kept photo
+    // rather than one still holding the previous subject.
+    setPhoto(null);
+    const read = (photoRead.current += 1);
+    photoFromFile(f)
+      .then((p) => { if (photoRead.current === read) setPhoto(p); })
+      .catch(() => { /* unreadable: the search still runs, it just is not kept */ });
     setSearchResult(null);
     setSightings([]);
     setJob(null);
     setMapData(null);
     setError(null);
+    // Whatever the line said — a widened window, a session restored from the
+    // last visit — it was about the photo being replaced.
+    setNotice(null);
     setPhase('idle');
   };
 
@@ -589,6 +717,7 @@ export default function PersonTracker() {
     setLiveMode(false);
     setDemoMode(true);
     setFile(null);              // the blob-preview effect clears previewUrl
+    setPhoto(null);
     setError(null);
     setNotice(null);
     setSearchResult(DEMO_SEARCH_RESULT);
@@ -598,13 +727,36 @@ export default function PersonTracker() {
     setSightings(all.slice(0, 1));
     setReplayState({ all, step: 1 });
     setPhase('reviewed');       // jump straight to the sightings step
-  }, []);
+    // The demo never goes through applyResult, so it opens its own first day.
+    // Without this the replay would finish into a stack with every day shut,
+    // which is not what the page looks like after a real search.
+    navigate(dayPath(firstDayKey(all)), { replace: true });
+  }, [navigate]);
 
-  const clearDemo = useCallback(() => {
+  // ── putting the page down on purpose ───────────────────────────────
+  //
+  // The demo had this, because synthetic data obviously has to be dismissible.
+  // A real search now needs it for a stronger reason: the search outlives the
+  // page. Before, walking away was how an operator finished with a subject;
+  // now the photo and the stays are still there when they come back, and on a
+  // shared control-room machine they are there for whoever sits down next. So
+  // there has to be a way to end it that is not "sign out" and not "hope the
+  // tab closes".
+  //
+  // It clears the screen and lets the save effect above clear the stored copy,
+  // rather than removing the key here as well — two writers would eventually
+  // disagree about what the page holds.
+  //
+  // The open stay drawer is not closed here: it is derived from the presence
+  // model, which is derived from the sightings this empties, so it closes on
+  // its own. Setting it would be stating a consequence twice.
+  const clearSearch = useCallback(() => {
     setDemoMode(false);
     setReplayState(null);
     setLiveMode(false);
-    setFile(null);
+    resetLiveStore();
+    setFile(null);              // the blob-preview effect clears previewUrl
+    setPhoto(null);
     setSearchResult(null);
     setSightings([]);
     setJob(null);
@@ -612,7 +764,11 @@ export default function PersonTracker() {
     setError(null);
     setNotice(null);
     setPhase('idle');
-  }, []);
+    // `replace`, so no history entry is left pointing at a day of a search
+    // that no longer exists — a back button that lands on "this link opens a
+    // day we no longer have" is worse than one that leaves the page.
+    navigate(PERSON_TRACKER_PATH, { replace: true });
+  }, [resetLiveStore, navigate]);
 
   // A grouped response already holds the stays. Fall back to the round trip
   // through /sightings/cluster whenever the service answered flat: an older
@@ -621,14 +777,23 @@ export default function PersonTracker() {
   // have to keep working, because that switch is only safe to throw if throwing
   // it needs no browser deploy.
   const applyResult = useCallback(async (result) => {
+    const stays = Array.isArray(result.blocks)
+      ? result.blocks
+      : await personTrackerService.clusterSightings(result.candidates, PRESENCE_GAP_SEC);
     setSearchResult(result);
-    setSightings(
-      Array.isArray(result.blocks)
-        ? result.blocks
-        : await personTrackerService.clusterSightings(result.candidates, PRESENCE_GAP_SEC),
-    );
+    setSightings(stays);
     setPhase('reviewed');
-  }, []);
+    // A result arriving opens its first day, unless the URL is already asking
+    // for one — which is how a link to a day gets honoured by the search that
+    // the person who followed it then runs.
+    //
+    // `replace`, because nobody navigated: pushing here would put an entry
+    // between the operator and wherever they came from, so the back button
+    // would toggle the first day open and shut instead of leaving the page.
+    if (!askedRef.current.day) {
+      navigate(dayPath(firstDayKey(stays)), { replace: true });
+    }
+  }, [navigate]);
 
   // The AI returns 422 when it cannot find a face in the uploaded photo — by far
   // the most common failure. Turn the raw error into guidance rather than
@@ -647,6 +812,13 @@ export default function PersonTracker() {
 
   const runSearch = useCallback(async () => {
     if (!file) return;
+    // A search that replaces a result leaves the day behind: the operator was
+    // reading the 12th of an answer that is about to be thrown away, and the
+    // new one may not contain it. A search run with nothing on screen is the
+    // other case — someone who followed a link to a day and is now supplying
+    // the photo it needs — and there the ask is kept, so their day opens when
+    // the answer lands.
+    if (sightings.length) navigate(PERSON_TRACKER_PATH, { replace: true });
     resetLiveStore();
     setError(null);
     setNotice(null);
@@ -692,7 +864,7 @@ export default function PersonTracker() {
     } catch (e) {
       searchFailed(e);
     }
-  }, [file, windowDays, minSimilarity, resetLiveStore, applyResult, searchFailed]);
+  }, [file, windowDays, minSimilarity, sightings.length, navigate, resetLiveStore, applyResult, searchFailed]);
 
   // Turn a camera ON/OFF for person tracking (persists; checkbox = ON).
   const toggleCameraTracking = useCallback(async (cam) => {
@@ -811,11 +983,66 @@ export default function PersonTracker() {
     [presence, searchResult],
   );
 
-  const [openBlockId, setOpenBlockId] = useState(null);
-  const openBlock = useMemo(
-    () => presence?.blocks.find((b) => b.id === openBlockId) ?? null,
-    [presence, openBlockId],
+  // What of the address this result can actually honour. A day or a stay the
+  // search does not contain opens nothing rather than the nearest thing —
+  // see resolveDayRoute.
+  const shown = useMemo(
+    () => resolveDayRoute(asked, {
+      days: presence?.days.map((d) => d.day) ?? [],
+      stays: presence?.blocks.map((b) => b.id) ?? [],
+    }),
+    [asked, presence],
   );
+  const openBlock = useMemo(
+    () => presence?.blocks.find((b) => b.id === shown.stay) ?? null,
+    [presence, shown.stay],
+  );
+  // One line about a link that could not be fully honoured, derived rather
+  // than stored: it has to disappear the moment the ask becomes answerable —
+  // the search lands, or the operator opens a day themselves — and a piece of
+  // state would have to be remembered to be cleared at each of those.
+  const linkNotice = dayRouteNotice({
+    asked,
+    missing: shown.missing,
+    hasResult: !!presence,
+    searching: phase === 'searching',
+  });
+
+  // Opening or collapsing a day is a navigation: that is what gives the back
+  // button something to do and what makes the row's state something an
+  // operator can send to a colleague. A push, not a replace — stepping back
+  // through the days that were looked at is the whole point.
+  const showDay = useCallback((day) => { navigate(dayPath(day)); }, [navigate]);
+
+  // Whether this page pushed the open stay, which decides how closing it
+  // moves.
+  //
+  // A drawer opened here sits one entry above its day, so closing it is going
+  // back — and going back is what an operator presses anyway, so the two
+  // gestures must not leave different histories. Replacing instead would put
+  // the day on the stack twice and make the next Back look broken.
+  //
+  // Arriving straight on a stay's URL — a bookmark, a pasted link — has no
+  // entry behind it to go back to, so there the day replaces it.
+  const openedStayHere = useRef(false);
+  const openStay = useCallback((block) => {
+    openedStayHere.current = true;
+    navigate(dayPath(dayKey(block.startMs), block.id));
+  }, [navigate]);
+  const closeStay = useCallback(() => {
+    // Nothing open, nothing to close. "Play this day" closes the drawer on its
+    // way to the renderer and is reached from the day header, where there
+    // need never have been one — and without this guard a stay opened and
+    // then dismissed with the browser's own Back button would leave the flag
+    // set, so that click would step back a second time and leave the day.
+    if (!askedRef.current.stay) return;
+    if (openedStayHere.current) {
+      openedStayHere.current = false;
+      navigate(-1);
+      return;
+    }
+    navigate(dayPath(askedRef.current.day), { replace: true });
+  }, [navigate]);
 
   // Demo crops are inline data URIs; real ones resolve through the backend's
   // snapshot proxy.
@@ -830,20 +1057,20 @@ export default function PersonTracker() {
 
   const playBlockClip = useCallback(
     (block) => {
-      setOpenBlockId(null);        // close the drawer so the render progress is visible
+      closeStay();                 // close the drawer so the render progress is visible
       runStitch([block.sighting]);
     },
-    [runStitch],
+    [closeStay, runStitch],
   );
 
   // One day's stays, in the order they happened — the journey for that day
   // rather than the whole search, which is what the top-level Play does.
   const playDayClip = useCallback(
     (day) => {
-      setOpenBlockId(null);
+      closeStay();
       runStitch(day.blocks.map((b) => b.sighting));
     },
-    [runStitch],
+    [closeStay, runStitch],
   );
 
   const videoUrl  = demoMode
@@ -868,6 +1095,97 @@ export default function PersonTracker() {
     hasPresence: !!presence,
   });
 
+  // Whether the results panel is on screen at all — the same condition that
+  // renders it, named so the floating way back to the form can ask it too.
+  const resultsOnScreen = liveActive || phase === 'reviewed' || phase === 'stitching' || phase === 'ready';
+
+  // ── finding the results, and finding the way back ──────────────────
+  //
+  // Step 1 is tall: upload, look-back, strictness, live toggle, camera picker
+  // and Search. On a laptop the Sightings heading starts below the fold, so
+  // pressing Search spun the button, finished, and changed nothing visible —
+  // the page had answered and the operator read it as a dead button. Nothing
+  // in this file touched the scroll position, so nothing moved.
+  //
+  // So: a landing search brings its own results into view, and once those
+  // results have pushed Search off screen a floating control brings the
+  // operator back to it. Both are deliberately narrow. What they must not
+  // become is a page that moves on its own while being read — live polling
+  // replaces `sightings` every few seconds, the demo replays stop by stop,
+  // and a stitch ticks a progress bar. See result-reveal.js for why the
+  // trigger is a phase transition rather than anything about the data.
+  const formRef = useRef(null);
+  const searchButtonRef = useRef(null);
+  const resultsRef = useRef(null);
+  const [searchInView, setSearchInView] = useState(true);
+  // What a screen reader gets instead of the scroll. Written only on a
+  // landing, for the same reason the scroll is: announcing every live poll
+  // would talk over the operator exactly as re-scrolling would.
+  //
+  // `seq` is carried because two searches can land on the same sentence —
+  // the same photo at a different strictness finding the same four stays —
+  // and a live region whose text does not change is a live region that says
+  // nothing. The sentence is rendered in a child keyed on `seq`, so each
+  // landing inserts a new node into the region rather than rewriting one.
+  // (Blanking the text first and setting it again does not work: both calls
+  // land in one commit, so the DOM only ever sees the final string.)
+  const [landingSaid, setLandingSaid] = useState({ seq: 0, text: '' });
+
+  const scrollToTopOf = useCallback((el) => {
+    el?.scrollIntoView({ behavior: revealBehavior(prefersReducedMotion()), block: 'start' });
+  }, []);
+
+  useEffect(() => {
+    const prev = prevPhaseRef.current;
+    prevPhaseRef.current = phase;
+    if (!isSearchLanding(prev, phase)) return;
+
+    const heading = resultsRef.current;
+    const port = scrollportOf(heading)?.getBoundingClientRect();
+    const rect = heading?.getBoundingClientRect();
+    if (needsReveal({ headingTop: rect?.top, viewTop: port?.top, viewBottom: port?.bottom })) {
+      scrollToTopOf(heading);
+    }
+
+    // Said rather than read off the panel: the counts are chips, and a chip
+    // row is not a sentence.
+    const n = sightings.length;
+    setLandingSaid((said) => ({
+      seq: said.seq + 1,
+      text: n === 0
+        ? `Search finished. No matches above ${Math.round(minSimilarity * 100)} percent.`
+        : `Search finished. ${n} stay${n === 1 ? '' : 's'} on ${cameraCount} camera${cameraCount === 1 ? '' : 's'}.`,
+    }));
+  }, [phase, sightings.length, cameraCount, minSimilarity, scrollToTopOf]);
+
+  // The floating control asks whether Search is reachable, not how far the
+  // page has scrolled: a pixel threshold answers a different question and
+  // goes wrong the moment the card's height changes (it already changes —
+  // the look-back select becomes a live-window select). An observer rather
+  // than a scroll listener, so a long results page costs nothing to scroll.
+  useEffect(() => {
+    const el = searchButtonRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    const io = new IntersectionObserver(
+      ([entry]) => setSearchInView(entry.isIntersecting),
+      { root: scrollportOf(el), threshold: 0 },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  // Back to Step 1. Focus moves with the scroll so a keyboard or screen
+  // reader user carries on from the form rather than from wherever in the
+  // results the control happened to sit; `preventScroll` leaves the glide
+  // above to do the moving, since focus() would otherwise jump instantly to
+  // the same place and cancel it.
+  const backToSearch = useCallback(() => {
+    const form = formRef.current;
+    if (!form) return;
+    scrollToTopOf(form);
+    form.focus({ preventScroll: true });
+  }, [scrollToTopOf]);
+
   // ── the Live toggle ────────────────────────────────────────────────
   // Switching modes replaces the whole result, so the state goes with it: the
   // toggle used to only flip the flag, leaving a finished search under a LIVE
@@ -879,15 +1197,18 @@ export default function PersonTracker() {
     setSearchResult(CLEARED_RESULT.searchResult);
     setJob(CLEARED_RESULT.job);
     setMapData(CLEARED_RESULT.mapData);
-    setOpenBlockId(CLEARED_RESULT.openBlockId);
     setNotice(CLEARED_RESULT.notice);
     setError(null);
     setReplayState(null);
     setLiveMode(next);
+    // The open day and stay go with the result they belonged to. They are an
+    // address, so this is a navigation and not part of CLEARED_RESULT —
+    // `replace`, because the result behind that address has just gone.
+    navigate(PERSON_TRACKER_PATH, { replace: true });
     // Live has to own the results panel straight away, or there is nowhere for
     // the waiting state to appear until the first poll lands.
     setPhase(next ? 'reviewed' : 'idle');
-  }, [resetLiveStore]);
+  }, [resetLiveStore, navigate]);
 
   // Leaving live without losing the watch.
   //
@@ -915,7 +1236,6 @@ export default function PersonTracker() {
 
     setLiveMode(false);
     resetLiveStore();
-    setOpenBlockId(null);
     setNotice(null);
     setError(null);
     setPhase('searching');
@@ -984,28 +1304,52 @@ export default function PersonTracker() {
             </span>
             <button
               type="button"
-              onClick={clearDemo}
+              onClick={clearSearch}
               className="inline-flex items-center gap-1 rounded-lg border border-brand-line bg-surface px-2.5 py-1 text-small font-medium text-brand-ink hover:bg-brand-soft"
             >
               <RotateCcw size={12} /> Clear
             </button>
           </div>
         ) : (
-          <button
-            type="button"
-            onClick={loadDemo}
-            className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-line-strong bg-surface px-3.5 py-2 text-body font-medium text-fg-secondary shadow-sm transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink"
-          >
-            <PlayCircle size={16} style={{ color: ORANGE }} />
-            Load demo investigation
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            {/* Only with something to clear — an empty page offering to empty
+                itself is a control that does nothing, and it would sit beside
+                the demo button on every first visit. */}
+            {(file || sightings.length > 0 || searchResult) && (
+              <button
+                type="button"
+                onClick={clearSearch}
+                title="Remove this photo and its results from this browser"
+                className="inline-flex items-center gap-2 rounded-xl border border-line-strong bg-surface px-3.5 py-2 text-body font-medium text-fg-secondary shadow-sm transition hover:border-danger-line hover:bg-danger-soft hover:text-danger-ink"
+              >
+                <RotateCcw size={16} />
+                Clear search
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={loadDemo}
+              className="inline-flex items-center gap-2 rounded-xl border border-line-strong bg-surface px-3.5 py-2 text-body font-medium text-fg-secondary shadow-sm transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink"
+            >
+              <PlayCircle size={16} style={{ color: ORANGE }} />
+              Load demo investigation
+            </button>
+          </div>
         )}
       </header>
 
       <Stepper current={phaseToStep(phase)} />
 
       {/* Step 1 — upload + filters ----------------------------------- */}
-      <section className="mb-6 rounded-2xl border border-line bg-surface p-5 shadow-sm">
+      {/* `tabIndex={-1}` is here only so the floating "New search" control can
+          put focus back on the form; it keeps the section out of the tab
+          order, and the ring is dropped because the scroll is what says
+          "you are here" — a box drawn round the whole card says nothing. */}
+      <section
+        ref={formRef}
+        tabIndex={-1}
+        className="mb-6 scroll-mt-4 rounded-2xl border border-line bg-surface p-5 shadow-sm focus:outline-none"
+      >
         <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
           {/* upload card */}
           <div
@@ -1078,10 +1422,13 @@ export default function PersonTracker() {
                   onChange={(e) => setLiveWindowMin(Number(e.target.value))}
                   className="w-full rounded-lg border border-danger-line bg-surface px-3 py-2 text-body font-medium text-fg-secondary shadow-sm outline-none focus:border-danger focus:ring-2 focus:ring-danger-line"
                 >
-                  <option value={5}>Last 5 minutes</option>
-                  <option value={15}>Last 15 minutes</option>
-                  <option value={30}>Last 30 minutes</option>
-                  <option value={60}>Last 1 hour</option>
+                  {/* Built from the list the restore rule checks against, so
+                      a window length can never be offered here and then
+                      dropped on the way back — which would reopen the page on
+                      a window the operator did not choose. */}
+                  {LIVE_WINDOW_OPTIONS.map((o) => (
+                    <option key={o.minutes} value={o.minutes}>{o.label}</option>
+                  ))}
                 </select>
               </>
             ) : (
@@ -1092,11 +1439,11 @@ export default function PersonTracker() {
                   onChange={(e) => setWindowDays(Number(e.target.value))}
                   className="w-full rounded-lg border border-line-strong bg-surface px-3 py-2 text-body font-medium text-fg-secondary shadow-sm outline-none focus:border-brand focus:ring-2 focus:ring-brand-line"
                 >
-                  <option value={1}>24 hours</option>
-                  <option value={3}>3 days</option>
-                  <option value={7}>7 days (default)</option>
-                  <option value={14}>14 days</option>
-                  <option value={30}>30 days</option>
+                  {/* Same list the restore rule validates against — see
+                      LIVE_WINDOW_OPTIONS above. */}
+                  {LOOK_BACK_OPTIONS.map((o) => (
+                    <option key={o.days} value={o.days}>{o.label}</option>
+                  ))}
                 </select>
               </>
             )}
@@ -1113,7 +1460,8 @@ export default function PersonTracker() {
                 draws neither, so the fill is painted here as a gradient stop at
                 the current value and the thumb is styled explicitly. */}
             <input
-              type="range" min="0.30" max="0.90" step="0.05"
+              type="range"
+              min={MIN_SIMILARITY.min} max={MIN_SIMILARITY.max} step={MIN_SIMILARITY.step}
               value={minSimilarity}
               onChange={(e) => setMinSimilarity(Number(e.target.value))}
               className="h-2 w-full cursor-pointer appearance-none rounded-full
@@ -1198,6 +1546,7 @@ export default function PersonTracker() {
             </div>
 
             <button
+              ref={searchButtonRef}
               type="button"
               disabled={!file || phase === 'searching'}
               onClick={runSearch}
@@ -1210,6 +1559,32 @@ export default function PersonTracker() {
           </div>
         </div>
 
+        {/* The info line lives here, with Step 1, rather than above the
+            results it used to sit in. Both things it says are about THIS
+            card: an auto-widened search has moved the Look back select the
+            operator is looking at, and a restored session is explaining what
+            came back and which control finishes the job. The second one has
+            no results panel to appear in at all — a kept photo with no stays
+            is exactly the case where Step 2 is not on screen — so left where
+            it was it would have been written, stored and never shown. */}
+        {notice && (
+          <div className="mt-4 flex items-center gap-2 rounded-lg border border-info-line bg-info-soft px-3 py-2 text-body text-info-ink">
+            <Filter size={16} className="flex-none" /> {notice}
+          </div>
+        )}
+
+        {/* A link asking for a day this page cannot open. Here with Step 1
+            because that is where the controls it names are — upload, Search,
+            the look-back window — and because the case it exists for has no
+            results panel to appear in: someone opening a shared link has the
+            address and nothing else. */}
+        {linkNotice && (
+          <div className="mt-4 flex items-start gap-2 rounded-lg border border-info-line bg-info-soft px-3 py-2 text-body text-info-ink">
+            <CalendarRange size={16} className="mt-0.5 flex-none" />
+            <span>{linkNotice}</span>
+          </div>
+        )}
+
         {error && (
           <div className="mt-4 flex items-center gap-2 rounded-lg border border-danger-line bg-danger-soft px-3 py-2 text-body text-danger-ink">
             <AlertTriangle size={16} />
@@ -1218,9 +1593,17 @@ export default function PersonTracker() {
         )}
       </section>
 
+      {/* What the scroll says to everyone else. The region stays mounted
+          outside the panel below — a live region created at the same moment
+          as its content is one assistive technology may never read — and each
+          landing adds a freshly keyed child to it. */}
+      <p role="status" aria-live="polite" className="sr-only">
+        <span key={landingSaid.seq}>{landingSaid.text}</span>
+      </p>
+
       {/* Step 2 — sightings ------------------------------------------ */}
-      {(liveActive || phase === 'reviewed' || phase === 'stitching' || phase === 'ready') && (
-        <section className="mb-6 rounded-2xl border border-line bg-surface p-5 shadow-sm">
+      {resultsOnScreen && (
+        <section ref={resultsRef} className="mb-6 scroll-mt-4 rounded-2xl border border-line bg-surface p-5 shadow-sm">
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="flex items-center gap-2 text-section font-semibold tracking-tight text-fg">
@@ -1302,12 +1685,6 @@ export default function PersonTracker() {
             />
           )}
 
-          {notice && (
-            <div className="rounded-lg border border-info-line bg-info-soft text-info-ink px-3 py-2 text-body flex items-center gap-2">
-              <Filter size={16} /> {notice}
-            </div>
-          )}
-
           {/* A search can be cut short two ways: a hard limit stopped it, or the
               day held more stays than one response carries. Either way the
               stays below are part of the window, not all of it. Said here,
@@ -1377,7 +1754,9 @@ export default function PersonTracker() {
                 // One scale for every collapsed day, so a short day looks
                 // short instead of filling its row like the longest one.
                 resultAxis={presence.resultAxis}
-                onOpen={(b) => setOpenBlockId(b.id)}
+                openDay={shown.day}
+                onToggleDay={showDay}
+                onOpen={openStay}
                 resolveCover={resolveCover}
                 onPlayDay={playDayClip}
                 stitching={phase === 'stitching'}
@@ -1418,7 +1797,7 @@ export default function PersonTracker() {
       <BlockDrawer
         block={openBlock}
         open={!!openBlock}
-        onClose={() => setOpenBlockId(null)}
+        onClose={closeStay}
         resolveCover={resolveCover}
         resolveFrame={resolveFrame}
         onPlayClip={playBlockClip}
@@ -1505,6 +1884,30 @@ export default function PersonTracker() {
             </section>
           )}
         </>
+      )}
+
+      {/* The way back to Step 1.
+          Appears only once the results have pushed Search off screen, and it
+          scrolls rather than resetting anything: the operator usually wants
+          the same photo at a different look-back or strictness, and a control
+          that cleared the form would make them re-upload to change one
+          setting.
+          Sticky, not fixed. `fixed` is measured from the viewport, so on a
+          wide screen it would sit over the sidebar — the page is a column
+          inside `main`, and this belongs in that column. It hangs on the left
+          because the toast host owns bottom-right (fixed, z-60, 430px wide);
+          a control the operator reaches for repeatedly must not be the one an
+          AI alert covers. */}
+      {showsBackToSearch({ hasResults: resultsOnScreen, searchInView }) && (
+        <div className="pointer-events-none sticky bottom-4 z-30 flex justify-start print:hidden">
+          <button
+            type="button"
+            onClick={backToSearch}
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-2 text-body font-semibold text-fg-secondary shadow-lg transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand/25"
+          >
+            <ArrowUp size={14} /> New search
+          </button>
+        </div>
       )}
     </div>
   );

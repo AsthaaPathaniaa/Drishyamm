@@ -295,6 +295,32 @@ test('routeAllowed: AI pages are refused without the AI tier, even on a full acc
   }
 });
 
+test('routeAllowed: a bookmarked day of a person search is gated like the page itself', () => {
+  // The day view addresses itself under /person-tracker (day-route.js), so a
+  // shared link arrives as a deeper path than any rule lists. The premise it
+  // relies on is the prefix match here: without it a bookmarked day would be
+  // waved through on an account that cannot open Track a person at all.
+  const deep = [
+    '/person-tracker/day/2026-12-12',
+    '/person-tracker/day/2026-12-12/stay/sight-9',
+  ];
+  // Stated as parity rather than as fixed answers, so this keeps holding when
+  // the page's own rule changes: whatever /person-tracker decides, a day of it
+  // decides the same.
+  for (const p of deep) {
+    for (const user of [FULL, VMS_ONLY, { features: [] }, { features: ['!person_tracker'] }]) {
+      assert.equal(
+        routeAllowed(p, user),
+        routeAllowed('/person-tracker', user),
+        `${p} must answer exactly as /person-tracker does for ${JSON.stringify(user)}`,
+      );
+    }
+    assert.equal(routeAllowed(p, FULL), true, `${p} (AI on)`);
+    assert.equal(routeAllowed(p, VMS_ONLY), false, `${p} (AI off)`);
+    assert.equal(routeAllowed(p, { features: ['!person_tracker'] }), false, `${p} (switched off)`);
+  }
+});
+
 test('routeAllowed: basic pages open on a VMS-only full account', () => {
   for (const p of ['/reports', '/monitor-wall', '/playback', '/camera-setup', '/health', '/alerts']) {
     assert.equal(routeAllowed(p, VMS_ONLY), true, p);

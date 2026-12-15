@@ -22,7 +22,6 @@
 //   open       dayAxis — the day's own range, with its own hour ticks. An open
 //              day is being read, not compared, and shrinking it into the
 //              shared range would waste the space it was opened for.
-import { useState } from 'react';
 import { CalendarDays, ChevronDown, ChevronRight, Film } from 'lucide-react';
 
 import { NO_SITE, axisForDay, placeLabel } from './presence-model';
@@ -141,8 +140,13 @@ function CameraLegend({ cameras }) {
   );
 }
 
-function DaySection({ day, defaultOpen, onOpen, resolveCover, onPlayDay, stitching, sharedAxis }) {
-  const [open, setOpen] = useState(defaultOpen);
+// `open` is a prop rather than this component's own state because which day is
+// open is an address now — /person-tracker/day/2026-12-12 — so the back button
+// closes a day, a reload reopens the one that was being read, and "look at the
+// 12th" can be sent as a link. A useState here would be a second, private
+// answer to the same question, and the two would drift the first time a day
+// was opened any way other than by clicking this row.
+function DaySection({ day, open, onToggle, onOpen, resolveCover, onPlayDay, stitching, sharedAxis }) {
   const stays = day.blocks.length;
   const first = new Date(day.blocks[0].startMs).toISOString();
   const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
@@ -161,7 +165,7 @@ function DaySection({ day, defaultOpen, onOpen, resolveCover, onPlayDay, stitchi
     return (
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        onClick={() => onToggle(true)}
         aria-expanded={false}
         aria-label={`Open ${shortDay(day.startMs)} — ${meta}${crossing ? ` — ${crossing}` : ''}`}
         className="flex w-full items-center gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-left transition hover:border-brand-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
@@ -188,7 +192,7 @@ function DaySection({ day, defaultOpen, onOpen, resolveCover, onPlayDay, stitchi
       <header className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
         <button
           type="button"
-          onClick={() => setOpen(false)}
+          onClick={() => onToggle(false)}
           aria-expanded
           aria-label={`Collapse ${shortDay(day.startMs)}`}
           className="flex items-center gap-2 rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
@@ -256,17 +260,23 @@ function SharedScale({ day, axis }) {
   );
 }
 
-export default function DayTimeline({ days, resultAxis, onOpen, resolveCover, onPlayDay, stitching }) {
+export default function DayTimeline({
+  days, resultAxis, openDay, onToggleDay, onOpen, resolveCover, onPlayDay, stitching,
+}) {
   return (
     <div className="space-y-3">
       {resultAxis && days.length > 1 && <SharedScale day={days[0]} axis={resultAxis} />}
-      {days.map((day, i) => (
+      {days.map((day) => (
         <DaySection
           key={day.day}
           day={day}
-          // One day open is enough to show the shape of the view; a week of
-          // expanded days is the wall of cards this replaced.
-          defaultOpen={days.length === 1 || i === 0}
+          // One at a time, and the URL says which. One day open is enough to
+          // show the shape of the view — a week of expanded days is the wall
+          // of cards this replaced — and one is also all an address can name,
+          // so the two agree instead of the URL describing a part of what is
+          // on screen.
+          open={day.day === openDay}
+          onToggle={(next) => onToggleDay(next ? day.day : null)}
           onOpen={onOpen}
           resolveCover={resolveCover}
           onPlayDay={onPlayDay}

@@ -140,7 +140,12 @@ test('the mode switch clears every piece of the previous result', () => {
   assert.equal(CLEARED_RESULT.searchResult, null);
   assert.equal(CLEARED_RESULT.job, null, 'a stitch job from the old result must not persist');
   assert.equal(CLEARED_RESULT.mapData, null);
-  assert.equal(CLEARED_RESULT.openBlockId, null, 'a drawer open on a gone stay');
+  // Was `openBlockId: null`. That assertion now pins the wrong thing: which
+  // stay is open moved into the URL (day-route.js), so a key here would be a
+  // second copy of it that the page never reads — and a mode switch that
+  // spread this object would look like it had closed the drawer while the
+  // address still said it was open.
+  assert.ok(!('openBlockId' in CLEARED_RESULT), 'the open stay is an address now, cleared by navigating');
   assert.equal(CLEARED_RESULT.notice, null, 'an auto-widen notice about the old search');
 });
 

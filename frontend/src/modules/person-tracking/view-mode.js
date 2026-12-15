@@ -73,12 +73,17 @@ export function needsDiscardConfirm({ sightingCount = 0 } = {}) {
  * session's stops leaked into the next search's results.
  *
  * `resetLiveStore` is the caller's job — the rolling store is a ref, not state.
+ *
+ * Which stay is open is NOT here, though it used to be. It is an address now
+ * (/person-tracker/day/:day/stay/:stay — see day-route.js), so clearing it is
+ * a navigation rather than a setState, and nothing may put a second copy of it
+ * back in this object: two answers to "which stay is open" is how the URL and
+ * the screen start disagreeing about what is on it.
  */
 export const CLEARED_RESULT = Object.freeze({
   sightings: [],
   searchResult: null,
   job: null,
   mapData: null,
-  openBlockId: null,
   notice: null,
 });
