@@ -1,4 +1,10 @@
-// Level 1 of the results view: the whole search in six numbers.
+// Level 1 of the results view: the whole search in four numbers.
+//
+// Four, not six. "Locations" repeated the camera count from the sentence
+// directly above it, and "Raw records" repeated the count on the records
+// button directly below it — the same number twice within one screen reads as
+// two different numbers that happen to agree. What is left is two clock times
+// and the two durations, which is the only part nothing else says.
 //
 // Two of them are durations of the same day and they are deliberately both
 // here, side by side:
@@ -30,7 +36,7 @@ export default function PresenceSummary({ summary, demoMode, edge = null }) {
   if (!summary) return null;
   const {
     firstSeenMs, lastSeenMs, locationCount, siteCount, spanSec, totalSeenSec,
-    blockCount, recordCount,
+    blockCount,
   } = summary;
   const sameDay = new Date(firstSeenMs).toDateString() === new Date(lastSeenMs).toDateString();
 
@@ -57,7 +63,7 @@ export default function PresenceSummary({ summary, demoMode, edge = null }) {
         )}
       </div>
 
-      <div className="grid grid-cols-2 gap-px bg-surface-muted sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-px bg-surface-muted lg:grid-cols-4">
         {/* firstSeenMs and lastSeenMs are the min and max across the WHOLE result,
             not one day, so on a Monday-to-Wednesday search a bare "09:02" and
             "18:37" read as one person's single day. The date goes above the time
@@ -73,14 +79,12 @@ export default function PresenceSummary({ summary, demoMode, edge = null }) {
           date={sameDay ? null : shortDay(lastSeenMs)}
           value={shortTime(new Date(lastSeenMs).toISOString())}
         />
-        <Stat label="Locations" value={locationCount} />
         <Stat
           label="First to last"
           value={secondsToHuman(spanSec)}
           hint="start to end"
         />
         <Stat label="Total time seen" value={secondsToHuman(totalSeenSec)} hint="stays added up" />
-        <Stat label="Raw records" value={recordCount} />
       </div>
 
       {/* The window ends close enough to now that its last stretch may still be

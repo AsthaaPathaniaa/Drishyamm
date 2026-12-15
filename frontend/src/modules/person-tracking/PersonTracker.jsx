@@ -12,7 +12,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowUp,
+  ArrowLeft,
   BookOpen,
   CalendarRange,
   Camera as CameraIcon,
@@ -57,13 +57,7 @@ import {
   showsCircles,
   showsDayView,
 } from './view-mode';
-import {
-  isSearchLanding,
-  needsReveal,
-  prefersReducedMotion,
-  revealBehavior,
-  showsBackToSearch,
-} from './result-reveal';
+import { isSearchLanding } from './search-landing';
 import {
   LIVE_WINDOW_OPTIONS,
   LOOK_BACK_OPTIONS,
@@ -77,9 +71,12 @@ import {
 } from './kept-search';
 import {
   PERSON_TRACKER_PATH,
+  RESULTS_PAGE,
+  RESULTS_PATH,
   dayPath,
   dayRouteNotice,
   firstDayKey,
+  pageForRoute,
   parseDayRoute,
   resolveDayRoute,
 } from './day-route';
@@ -258,13 +255,6 @@ const STEPS = [
   { key: 'result', label: 'Result', icon: VideoIcon },
 ];
 
-// The app scrolls `main`, not the window (see AppLayout in App.jsx), so the
-// band to measure a result against is that element's box: `window.innerHeight`
-// would be the wrong band and `window.scrollTo` would do nothing at all.
-// Module scope because it closes over nothing — as a function rebuilt each
-// render it would be a dependency the scroll effects carry for no reason.
-const scrollportOf = (el) => el?.closest('[data-app-main]') ?? null;
-
 function phaseToStep(phase) {
   if (phase === 'reviewed') return 1;
   if (phase === 'stitching') return 2;
@@ -385,7 +375,8 @@ export default function PersonTracker() {
   const [phase, setPhase] = useState(restored?.result?.phase ?? 'idle');  // idle|searching|reviewed|stitching|ready
   // The phase as of the last commit. A search landing is a transition, not a
   // value — 'reviewed' on its own is also where the live toggle and the demo
-  // put the page, and neither of those should move it. See result-reveal.js.
+  // put the page, and neither of those is an answer the operator is waiting
+  // on. See search-landing.js.
   const prevPhaseRef = useRef(phase);
   const [error, setError] = useState(null);
   const [searchResult, setSearchResult] = useState(restored?.result?.searchResult ?? null);
@@ -727,10 +718,12 @@ export default function PersonTracker() {
     setSightings(all.slice(0, 1));
     setReplayState({ all, step: 1 });
     setPhase('reviewed');       // jump straight to the sightings step
-    // The demo never goes through applyResult, so it opens its own first day.
-    // Without this the replay would finish into a stack with every day shut,
-    // which is not what the page looks like after a real search.
-    navigate(dayPath(firstDayKey(all)), { replace: true });
+    // The demo never goes through applyResult, so it opens its own first day —
+    // and, like a real search, it opens the answer's page. Without this the
+    // replay would finish into a stack with every day shut, on the form, which
+    // is not what the page looks like after a search. A push, so the back
+    // arrow leaves a demo exactly as it leaves an answer.
+    navigate(dayPath(firstDayKey(all)));
   }, [navigate]);
 
   // ── putting the page down on purpose ───────────────────────────────
@@ -783,15 +776,21 @@ export default function PersonTracker() {
     setSearchResult(result);
     setSightings(stays);
     setPhase('reviewed');
-    // A result arriving opens its first day, unless the URL is already asking
-    // for one — which is how a link to a day gets honoured by the search that
-    // the person who followed it then runs.
+    // The answer has its own page, so a search that lands NAVIGATES to it.
+    // That push is the entry the back arrow spends to return to the form, and
+    // it is what makes Search feel like pressing a button that does something
+    // rather than one that changes a part of the page nobody can see.
     //
-    // `replace`, because nobody navigated: pushing here would put an entry
-    // between the operator and wherever they came from, so the back button
-    // would toggle the first day open and shut instead of leaving the page.
-    if (!askedRef.current.day) {
-      navigate(dayPath(firstDayKey(stays)), { replace: true });
+    // Which day opens is part of the same address: the first one, unless the
+    // URL is already asking for a day — which is how a link to a day gets
+    // honoured by the search that the person who followed it then runs.
+    //
+    // Already on the answer's address (a link, or a second search run from
+    // there)? Then correct it in place. Pushing would stack an entry per
+    // result on one page the operator never left.
+    const asking = askedRef.current;
+    if (!asking.day) {
+      navigate(dayPath(firstDayKey(stays)), { replace: Boolean(asking.onResults) });
     }
   }, [navigate]);
 
@@ -1095,29 +1094,23 @@ export default function PersonTracker() {
     hasPresence: !!presence,
   });
 
-  // Whether the results panel is on screen at all — the same condition that
-  // renders it, named so the floating way back to the form can ask it too.
+  // Whether there is an answer to put on the answer's page — the same
+  // condition that renders it, named so pageForRoute() can ask it too.
   const resultsOnScreen = liveActive || phase === 'reviewed' || phase === 'stitching' || phase === 'ready';
 
-  // ── finding the results, and finding the way back ──────────────────
+  // ── which of the two pages ─────────────────────────────────────────
   //
-  // Step 1 is tall: upload, look-back, strictness, live toggle, camera picker
-  // and Search. On a laptop the Sightings heading starts below the fold, so
-  // pressing Search spun the button, finished, and changed nothing visible —
-  // the page had answered and the operator read it as a dead button. Nothing
-  // in this file touched the scroll position, so nothing moved.
+  // The form and the answer used to be one scroll, and that was the defect:
+  // Step 1 is tall — upload, look-back, strictness, live toggle, camera picker
+  // and Search — so on a laptop the results started below the fold. Pressing
+  // Search spun the button, finished, and changed nothing the operator could
+  // see. The page had answered and was read as a dead button.
   //
-  // So: a landing search brings its own results into view, and once those
-  // results have pushed Search off screen a floating control brings the
-  // operator back to it. Both are deliberately narrow. What they must not
-  // become is a page that moves on its own while being read — live polling
-  // replaces `sightings` every few seconds, the demo replays stop by stop,
-  // and a stitch ticks a progress bar. See result-reveal.js for why the
-  // trigger is a phase transition rather than anything about the data.
-  const formRef = useRef(null);
-  const searchButtonRef = useRef(null);
-  const resultsRef = useRef(null);
-  const [searchInView, setSearchInView] = useState(true);
+  // So the answer has its own address and Search is a navigation (day-route.js
+  // builds it). The rule lives there, pure, and this is the only place that
+  // reads it: `form` renders Step 1 alone, `results` renders Steps 2 to 4
+  // alone, and the browser's own back arrow is the way between them.
+  const onResultsPage = pageForRoute(asked, { hasAnswer: resultsOnScreen }) === RESULTS_PAGE;
   // What a screen reader gets instead of the scroll. Written only on a
   // landing, for the same reason the scroll is: announcing every live poll
   // would talk over the operator exactly as re-scrolling would.
@@ -1131,24 +1124,15 @@ export default function PersonTracker() {
   // land in one commit, so the DOM only ever sees the final string.)
   const [landingSaid, setLandingSaid] = useState({ seq: 0, text: '' });
 
-  const scrollToTopOf = useCallback((el) => {
-    el?.scrollIntoView({ behavior: revealBehavior(prefersReducedMotion()), block: 'start' });
-  }, []);
-
   useEffect(() => {
     const prev = prevPhaseRef.current;
     prevPhaseRef.current = phase;
     if (!isSearchLanding(prev, phase)) return;
 
-    const heading = resultsRef.current;
-    const port = scrollportOf(heading)?.getBoundingClientRect();
-    const rect = heading?.getBoundingClientRect();
-    if (needsReveal({ headingTop: rect?.top, viewTop: port?.top, viewBottom: port?.bottom })) {
-      scrollToTopOf(heading);
-    }
-
     // Said rather than read off the panel: the counts are chips, and a chip
-    // row is not a sentence.
+    // row is not a sentence. A route change is silent to a screen reader, so
+    // this is the only thing that tells someone not watching the screen that
+    // the search is over and what came back.
     const n = sightings.length;
     setLandingSaid((said) => ({
       seq: said.seq + 1,
@@ -1156,35 +1140,17 @@ export default function PersonTracker() {
         ? `Search finished. No matches above ${Math.round(minSimilarity * 100)} percent.`
         : `Search finished. ${n} stay${n === 1 ? '' : 's'} on ${cameraCount} camera${cameraCount === 1 ? '' : 's'}.`,
     }));
-  }, [phase, sightings.length, cameraCount, minSimilarity, scrollToTopOf]);
+  }, [phase, sightings.length, cameraCount, minSimilarity]);
 
-  // The floating control asks whether Search is reachable, not how far the
-  // page has scrolled: a pixel threshold answers a different question and
-  // goes wrong the moment the card's height changes (it already changes —
-  // the look-back select becomes a live-window select). An observer rather
-  // than a scroll listener, so a long results page costs nothing to scroll.
-  useEffect(() => {
-    const el = searchButtonRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
-    const io = new IntersectionObserver(
-      ([entry]) => setSearchInView(entry.isIntersecting),
-      { root: scrollportOf(el), threshold: 0 },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, []);
-
-  // Back to Step 1. Focus moves with the scroll so a keyboard or screen
-  // reader user carries on from the form rather than from wherever in the
-  // results the control happened to sit; `preventScroll` leaves the glide
-  // above to do the moving, since focus() would otherwise jump instantly to
-  // the same place and cancel it.
+  // The way back to the form, for the control in the header. The browser's own
+  // back arrow is the other way, and the one most operators will use; this
+  // exists because a page reached by a link, a reload or a restored session
+  // may have nothing behind it to go back TO, and a dead arrow is worse than
+  // no arrow. `replace` is wrong here for the same reason — it would eat the
+  // entry the back arrow is meant to spend.
   const backToSearch = useCallback(() => {
-    const form = formRef.current;
-    if (!form) return;
-    scrollToTopOf(form);
-    form.focus({ preventScroll: true });
-  }, [scrollToTopOf]);
+    navigate(PERSON_TRACKER_PATH);
+  }, [navigate]);
 
   // ── the Live toggle ────────────────────────────────────────────────
   // Switching modes replaces the whole result, so the state goes with it: the
@@ -1202,9 +1168,15 @@ export default function PersonTracker() {
     setReplayState(null);
     setLiveMode(next);
     // The open day and stay go with the result they belonged to. They are an
-    // address, so this is a navigation and not part of CLEARED_RESULT —
-    // `replace`, because the result behind that address has just gone.
-    navigate(PERSON_TRACKER_PATH, { replace: true });
+    // address, so this is a navigation and not part of CLEARED_RESULT.
+    //
+    // A live watch is an answer like any other, so it belongs on the answer's
+    // page: turning live ON is a push, the one entry the back arrow spends.
+    // Turning it OFF replaces instead — the result behind the address the
+    // operator is standing on has just gone, and leaving an entry pointing at
+    // it would make back mean "return to a watch that stopped".
+    if (next) navigate(RESULTS_PATH);
+    else navigate(PERSON_TRACKER_PATH, { replace: true });
     // Live has to own the results panel straight away, or there is nowhere for
     // the waiting state to appear until the first poll lands.
     setPhase(next ? 'reviewed' : 'idle');
@@ -1340,16 +1312,37 @@ export default function PersonTracker() {
 
       <Stepper current={phaseToStep(phase)} />
 
+      {/* Above the split, because both halves of it have something to say and
+          neither owns the whole of it.
+          The link notice: "upload the photo and search" belongs with the form,
+          but "that day is not in this search" and "stays are grouped afresh"
+          both name the day rows, which are on the other page. Kept inside the
+          form card, two of its three sentences would appear only where the
+          thing they are about is not.
+          The error: a search fails on the form, and a clip fails to render two
+          pages later (stitch enqueue, and the job poll). An error drawn in the
+          form card would be invisible for exactly the slow operation most
+          likely to fail. */}
+      {linkNotice && (
+        <div className="mb-6 flex items-start gap-2 rounded-lg border border-info-line bg-info-soft px-3 py-2 text-body text-info-ink">
+          <CalendarRange size={16} className="mt-0.5 flex-none" />
+          <span>{linkNotice}</span>
+        </div>
+      )}
+
+      {error && (
+        <div className="mb-6 flex items-center gap-2 rounded-lg border border-danger-line bg-danger-soft px-3 py-2 text-body text-danger-ink">
+          <AlertTriangle size={16} />
+          {error}
+        </div>
+      )}
+
       {/* Step 1 — upload + filters ----------------------------------- */}
-      {/* `tabIndex={-1}` is here only so the floating "New search" control can
-          put focus back on the form; it keeps the section out of the tab
-          order, and the ring is dropped because the scroll is what says
-          "you are here" — a box drawn round the whole card says nothing. */}
-      <section
-        ref={formRef}
-        tabIndex={-1}
-        className="mb-6 scroll-mt-4 rounded-2xl border border-line bg-surface p-5 shadow-sm focus:outline-none"
-      >
+      {/* The form page. Rendered INSTEAD of the answer, never above it: the two
+          together were the defect — a tall card with the answer somewhere
+          below it. */}
+      {!onResultsPage && (
+      <section className="mb-6 rounded-2xl border border-line bg-surface p-5 shadow-sm">
         <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
           {/* upload card */}
           <div
@@ -1546,7 +1539,6 @@ export default function PersonTracker() {
             </div>
 
             <button
-              ref={searchButtonRef}
               type="button"
               disabled={!file || phase === 'searching'}
               onClick={runSearch}
@@ -1573,50 +1565,93 @@ export default function PersonTracker() {
           </div>
         )}
 
-        {/* A link asking for a day this page cannot open. Here with Step 1
-            because that is where the controls it names are — upload, Search,
-            the look-back window — and because the case it exists for has no
-            results panel to appear in: someone opening a shared link has the
-            address and nothing else. */}
-        {linkNotice && (
-          <div className="mt-4 flex items-start gap-2 rounded-lg border border-info-line bg-info-soft px-3 py-2 text-body text-info-ink">
-            <CalendarRange size={16} className="mt-0.5 flex-none" />
-            <span>{linkNotice}</span>
-          </div>
-        )}
-
-        {error && (
-          <div className="mt-4 flex items-center gap-2 rounded-lg border border-danger-line bg-danger-soft px-3 py-2 text-body text-danger-ink">
-            <AlertTriangle size={16} />
-            {error}
-          </div>
-        )}
       </section>
+      )}
 
-      {/* What the scroll says to everyone else. The region stays mounted
-          outside the panel below — a live region created at the same moment
-          as its content is one assistive technology may never read — and each
-          landing adds a freshly keyed child to it. */}
+      {/* An answer left behind the form, and the way back to it.
+          Two ways to be here: the operator pressed back to change a setting,
+          or they opened /person-tracker fresh in a tab that still holds a
+          search. Either way the answer exists and nothing else on this page
+          says so — and a live watch that is still polling with no sign of it
+          on screen is the worse half of that. */}
+      {!onResultsPage && resultsOnScreen && (
+        <button
+          type="button"
+          onClick={() => navigate(RESULTS_PATH)}
+          className={`mb-6 flex w-full items-center gap-2 rounded-xl border px-3.5 py-2.5 text-body font-semibold transition hover:brightness-95 focus-visible:outline-none focus-visible:ring-4 ${
+            liveActive
+              ? 'border-danger-line bg-danger-soft text-danger-ink focus-visible:ring-danger/25'
+              : 'border-brand-line bg-brand-soft text-brand-ink focus-visible:ring-brand/25'
+          }`}
+        >
+          {liveActive
+            ? <span className="h-2 w-2 flex-none animate-pulse rounded-full bg-danger" />
+            : <ScanFace size={16} className="flex-none" />}
+          {liveActive
+            ? 'Live tracking is running — open the watch →'
+            : 'Your search is still open — see the results →'}
+        </button>
+      )}
+
+      {/* What the page says to everyone not watching it. The region stays
+          mounted outside the panel below — a live region created at the same
+          moment as its content is one assistive technology may never read —
+          and each landing adds a freshly keyed child to it. */}
       <p role="status" aria-live="polite" className="sr-only">
         <span key={landingSaid.seq}>{landingSaid.text}</span>
       </p>
 
+      {/* The way off the answer's page, for anyone who does not reach for the
+          browser's back arrow — and for a page opened directly, where there is
+          no entry behind it to go back to. It keeps the photo and the filters:
+          the next search is usually the same face at a different strictness,
+          and a control that cleared the form would make them upload again. */}
+      {onResultsPage && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={backToSearch}
+            className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-2 text-body font-semibold text-fg-secondary transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand/25"
+          >
+            <ArrowLeft size={14} /> Back to search
+          </button>
+          {/* The Live toggle lives on the form, so without this a watch could
+              only be stopped by leaving the page it is shown on. */}
+          {liveActive && !demoMode && (
+            <button
+              type="button"
+              onClick={requestLiveMode}
+              className="inline-flex items-center gap-1.5 rounded-full border border-danger-line bg-danger-soft px-3.5 py-2 text-body font-semibold text-danger-ink transition hover:brightness-95 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-danger/25"
+            >
+              <span className="h-2 w-2 animate-pulse rounded-full bg-danger" /> Stop live tracking
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Step 2 — sightings ------------------------------------------ */}
-      {resultsOnScreen && (
-        <section ref={resultsRef} className="mb-6 scroll-mt-4 rounded-2xl border border-line bg-surface p-5 shadow-sm">
+      {/* No card around this. Every panel inside it already draws its own, so
+          the outer border only added a box around a box around a box: four
+          nested frames of the same colour by the time a stay row was reached.
+          The page itself is the frame now. */}
+      {onResultsPage && (
+        <section className="mb-6">
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="flex items-center gap-2 text-section font-semibold tracking-tight text-fg">
                 <ScanFace size={18} style={{ color: ORANGE }} /> Sightings
               </h2>
-              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                <Chip>{sightings.length} stay{sightings.length === 1 ? '' : 's'}</Chip>
-                <Chip>{cameraCount} camera{cameraCount === 1 ? '' : 's'}</Chip>
-                <Chip>{searchResult?.total_matched ?? 0} raw matches</Chip>
-                {searchResult?.query_face_quality != null && (
+              {/* Only the number that is nowhere else. The stay, camera and
+                  raw-match counts used to sit here too, and each was repeated
+                  within one screen: stays and cameras by the panel directly
+                  below ("3 stays across 2 cameras"), raw matches by the records
+                  button under it. Face quality is a property of the photo that
+                  was uploaded, not of the result, so nothing else carries it. */}
+              {searchResult?.query_face_quality != null && (
+                <div className="mt-1.5">
                   <Chip>face quality {(searchResult.query_face_quality * 100).toFixed(0)}%</Chip>
-                )}
-              </div>
+                </div>
+              )}
             </div>
             <button
               type="button"
@@ -1805,7 +1840,7 @@ export default function PersonTracker() {
       />
 
       {/* Step 3 — render progress ----------------------------------- */}
-      {phase === 'stitching' && job && (
+      {onResultsPage && phase === 'stitching' && job && (
         <section className="mb-6 rounded-2xl border border-line bg-surface p-5 shadow-sm">
           <div className="flex items-center gap-3">
             <Loader2 size={20} className="animate-spin" style={{ color: ORANGE }} />
@@ -1829,7 +1864,7 @@ export default function PersonTracker() {
       )}
 
       {/* Step 4 — final outputs ------------------------------------- */}
-      {phase === 'ready' && job && (
+      {onResultsPage && phase === 'ready' && job && (
         <>
           <section className="mb-6 rounded-2xl border border-line bg-surface p-5 shadow-sm">
             <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1886,29 +1921,6 @@ export default function PersonTracker() {
         </>
       )}
 
-      {/* The way back to Step 1.
-          Appears only once the results have pushed Search off screen, and it
-          scrolls rather than resetting anything: the operator usually wants
-          the same photo at a different look-back or strictness, and a control
-          that cleared the form would make them re-upload to change one
-          setting.
-          Sticky, not fixed. `fixed` is measured from the viewport, so on a
-          wide screen it would sit over the sidebar — the page is a column
-          inside `main`, and this belongs in that column. It hangs on the left
-          because the toast host owns bottom-right (fixed, z-60, 430px wide);
-          a control the operator reaches for repeatedly must not be the one an
-          AI alert covers. */}
-      {showsBackToSearch({ hasResults: resultsOnScreen, searchInView }) && (
-        <div className="pointer-events-none sticky bottom-4 z-30 flex justify-start print:hidden">
-          <button
-            type="button"
-            onClick={backToSearch}
-            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-2 text-body font-semibold text-fg-secondary shadow-lg transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand/25"
-          >
-            <ArrowUp size={14} /> New search
-          </button>
-        </div>
-      )}
     </div>
   );
 }
