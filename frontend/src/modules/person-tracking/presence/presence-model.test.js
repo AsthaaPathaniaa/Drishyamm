@@ -1051,3 +1051,27 @@ test('a long stay with a short one inside it stays one group', () => {
   assert.equal(out.length, 1, 'all three are one visit');
   assert.equal(out[0].durationSec, 660);
 });
+
+test('a merged stay keeps every camera\u2019s sighting, so its clip is whole', () => {
+  // The clip and the report are built from block.sightings. A merged stay that
+  // carried only its cover\u2019s would render a video of one camera and call it
+  // the visit -- evidence lost by the very step meant to stop losing it.
+  const recs = [];
+  for (let i = 0; i <= 4; i += 1) {
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-a' }));
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-b', sim: 0.9 }));
+  }
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  const stay = model.blocks[0];
+  assert.equal(stay.sightings.length, 2, 'both service sightings survive the merge');
+  assert.deepEqual(
+    stay.sightings.map((s) => s.camera_id).sort(),
+    ['cam-a', 'cam-b'],
+  );
+  // An unmerged stay is the same shape, so no caller has to ask which it is.
+  const solo = buildPresence(
+    collapse([cand(DAY_START, { cam: 'cam-a' })], PRESENCE_GAP_SEC),
+    [cand(DAY_START, { cam: 'cam-a' })], {},
+  );
+  assert.equal(solo.blocks[0].sightings.length, 1);
+});

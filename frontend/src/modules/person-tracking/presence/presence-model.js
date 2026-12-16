@@ -325,6 +325,9 @@ function fuse(group, breakGapSec) {
     cameraLabel: best.cameraLabel,
     site: best.site,
     records,
+    // Not the cover's alone. `...best` would have spread one sighting here and
+    // the clip for a two-camera visit would have played one camera's footage.
+    sightings: group.flatMap((b) => b.sightings ?? (b.sighting ? [b.sighting] : [])),
     candidateCount: group.reduce((n, b) => n + (b.candidateCount ?? 0), 0),
     breaks: countBreaks(records, breakGapSec),
     // The earliest save time in the group: the visit became searchable when
@@ -536,6 +539,11 @@ export function buildPresence(
     return {
       id: String(s.sighting_id),
       sighting: s,
+      // Every service sighting behind this stay. One for an ordinary stay, and
+      // for a merged one every camera's -- the clip and the report are built
+      // from these, so a merged stay carrying only its cover's would render a
+      // video missing the other camera entirely.
+      sightings: [s],
       site: (siteOf ? siteOf(s) : null) || NO_SITE,
       cameraKey: String(s.camera_id),
       cameraLabel: (cameraNameOf ? cameraNameOf(s) : null) || cameraLabelOf(s),

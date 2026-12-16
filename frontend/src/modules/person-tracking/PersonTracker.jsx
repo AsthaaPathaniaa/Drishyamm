@@ -1063,7 +1063,8 @@ export default function PersonTracker() {
   const playBlockClip = useCallback(
     (block) => {
       closeStay();                 // close the drawer so the render progress is visible
-      runStitch([block.sighting]);
+      // Every camera that saw this visit, not just the one on the cover.
+      runStitch(block.sightings ?? [block.sighting]);
     },
     [closeStay, runStitch],
   );
@@ -1073,7 +1074,7 @@ export default function PersonTracker() {
   const playDayClip = useCallback(
     (day) => {
       closeStay();
-      runStitch(day.blocks.map((b) => b.sighting));
+      runStitch(day.blocks.flatMap((b) => b.sightings ?? [b.sighting]));
     },
     [closeStay, runStitch],
   );
