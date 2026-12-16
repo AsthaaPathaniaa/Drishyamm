@@ -84,6 +84,7 @@ import { ConfirmDialog } from '@/core/ui/confirm-dialog';
 import PresenceSummary from './presence/PresenceSummary';
 import DayTimeline from './presence/DayTimeline';
 import DayPanel from './presence/DayPanel';
+import StopPhoto from './presence/StopPhoto';
 import RawRecords from './presence/RawRecords';
 import { formatTime, secondsToHuman, shortTime } from './time-format';
 
@@ -1995,16 +1996,38 @@ function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null
     for (const s of ordered) {
       const label = s.camera_name || s.camera_code || s.camera_id?.slice(0, 8) || '?';
       const sim = s.best_similarity || 0;
-      const snap = s.cover || s.best_snapshot_uri || null;
+      // Several crops, best first, not one. If the best one will not load the
+      // next-best frame of the same visit is still a photograph of the person,
+      // and the operator is here to recognise them.
+      const snaps = [s.cover, s.best_snapshot_uri, s.first_snapshot_uri, s.last_snapshot_uri]
+        .filter(Boolean);
       const prev = stops[stops.length - 1];
       if (prev && prev.label === label) {
         prev.end = s.ended_at || s.started_at;
         prev.count += 1;
-        if (sim > prev.bestSim) { prev.bestSim = sim; prev.snapshot = snap; }
+        if (sim > prev.bestSim) { prev.bestSim = sim; prev.snapshots = [...snaps, ...prev.snapshots]; }
+        else prev.snapshots = [...prev.snapshots, ...snaps];
       } else {
-        stops.push({ label, start: s.started_at, end: s.ended_at || s.started_at, count: 1, bestSim: sim, snapshot: snap });
+        stops.push({
+          // The stay's own id, which the service derives from the stay's
+          // opening record and so repeats on every poll. The fallback is for a
+          // stay that reached us without one; it is built from the two facts
+          // that do not change while the stay grows, never from the index,
+          // which shifts the moment an earlier stay arrives.
+          id: s.sighting_id || `${label}@${s.started_at}`,
+          label,
+          start: s.started_at,
+          end: s.ended_at || s.started_at,
+          count: 1,
+          bestSim: sim,
+          snapshots: snaps,
+        });
       }
     }
+    // Capped: every URL past the first is a request that only happens if the
+    // one before it failed, and four is already more attempts than a working
+    // camera needs.
+    for (const stop of stops) stop.snapshots = [...new Set(stop.snapshots)].slice(0, 4);
     return { first, last, cams, spanSec, stops };
   }, [sightings]);
 
@@ -2065,34 +2088,31 @@ function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null
             const isFirst = i === 0;
             const isLast = i === stops.length - 1;
             const staleSec = liveWindowMs && liveNowMs ? staleAgeSec(v.end, liveNowMs, liveWindowMs) : null;
-            const cover = demoMode ? v.snapshot : personTrackerService.snapshotUrl(v.snapshot);
+            // Demo crops are inline data URIs; real ones go through the
+            // backend's snapshot proxy.
+            const covers = demoMode
+              ? v.snapshots
+              : v.snapshots.map((u) => personTrackerService.snapshotUrl(u)).filter(Boolean);
             return (
-              <Fragment key={`${v.label}-${i}`}>
+              // Keyed by the stay, not by its position. On a positional key a
+              // stay arriving mid-list shifts every key after it, so React
+              // reuses each circle for the NEXT stop's data: the photo, the
+              // zoom and the ping all move one place down the timeline.
+              <Fragment key={v.id}>
                 <li className="flex w-32 shrink-0 flex-col items-center text-center">
                   <span className="text-caption font-medium tabular-nums text-fg-subtle">{shortTime(v.start)}</span>
                   {/* matched face photo for this stop (number as a badge) */}
                   <div className="relative my-1.5">
-                    {cover ? (
-                      <img
-                        src={cover}
-                        alt={v.label}
-                        loading="lazy"
-                        onClick={() => setLightbox(cover)}
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none';
-                          if (e.currentTarget.nextSibling) e.currentTarget.nextSibling.style.display = 'flex';
-                        }}
-                        className="h-12 w-12 cursor-zoom-in rounded-full object-cover shadow-sm ring-2 ring-brand-line hover:ring-brand"
-                      />
-                    ) : null}
-                    <span
-                      className={`h-12 w-12 items-center justify-center rounded-full text-white shadow-sm ring-2 ${
+                    <StopPhoto
+                      sources={covers}
+                      alt={v.label}
+                      onZoom={setLightbox}
+                      className="h-12 w-12 cursor-zoom-in rounded-full object-cover shadow-sm ring-2 ring-brand-line hover:ring-brand"
+                      fallbackClassName={`flex h-12 w-12 items-center justify-center rounded-full text-white shadow-sm ring-2 ${
                         isLast && live ? 'ring-danger' : 'ring-brand-line'
                       }`}
-                      style={{ background: ORANGE, display: cover ? 'none' : 'flex' }}
-                    >
-                      <CameraIcon size={18} />
-                    </span>
+                      fallbackStyle={{ background: ORANGE }}
+                    />
                     {isLast && live && (
                       <span className="absolute inset-0 animate-ping rounded-full ring-2 ring-danger" />
                     )}
@@ -2227,19 +2247,18 @@ function PathMap({ data }) {
           <Polyline positions={data.path} pathOptions={{ color: ORANGE, weight: 4, opacity: 0.85 }} />
         )}
         {pinned.map((s, i) => {
-          const thumb = s.cover || personTrackerService.snapshotUrl(s.snapshot_uri);
+          const thumbs = [s.cover, personTrackerService.snapshotUrl(s.snapshot_uri)].filter(Boolean);
           return (
             <Marker key={s.sighting_id || i} position={[s.lat, s.lng]}>
               <Popup>
                 <div className="text-small">
-                  {thumb ? (
-                    <img
-                      src={thumb}
-                      alt=""
-                      className="mb-1.5 h-16 w-24 rounded object-cover"
-                      onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                    />
-                  ) : null}
+                  <StopPhoto
+                    sources={thumbs}
+                    alt=""
+                    className="mb-1.5 h-16 w-24 rounded object-cover"
+                    fallbackClassName="mb-1.5 flex h-16 w-24 items-center justify-center rounded bg-surface-sunken text-fg-muted"
+                    iconSize={16}
+                  />
                   <div className="font-medium">{s.name || s.camera_name || s.camera_code}</div>
                   <div className="text-fg-muted">{formatTime(s.time)}</div>
                 </div>

@@ -495,3 +495,58 @@ class ThinByTime(unittest.TestCase):
         group = self._stay(start=0, n=1240, dense_until=90)
         kept, _ = thin_by_time([group], budget=40)
         self.assertEqual(kept, sorted(kept, key=lambda c: c.similarity, reverse=True))
+
+
+# ── the id of a stay ────────────────────────────────────────────────────────
+class StayIdentityTest(unittest.TestCase):
+    """A stay's id has to survive the next poll, or the live view rebuilds
+    every circle in its timeline three times a minute."""
+
+    def test_the_same_records_produce_the_same_id(self):
+        records = [cand(0), cand(20), cand(45)]
+        first = collapse_blocks(records, window_sec=300)
+        # Searched again, records in a different order — Qdrant does not promise
+        # one, and an id that depended on it would be stable only by luck.
+        second = collapse_blocks(list(reversed(records)), window_sec=300)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0].sighting_id, second[0].sighting_id)
+
+    def test_a_stay_that_has_grown_keeps_its_id(self):
+        """The live case: the person is still there, so the next poll returns
+        the same stay with more records in it. Same visit, same id."""
+        opening = [cand(0), cand(20)]
+        before = collapse_blocks(opening, window_sec=300)
+        after = collapse_blocks(opening + [cand(60), cand(95)], window_sec=300)
+        self.assertEqual(len(before), 1)
+        self.assertEqual(len(after), 1)
+        self.assertGreater(after[0].ended_at, before[0].ended_at)
+        self.assertEqual(before[0].sighting_id, after[0].sighting_id)
+
+    def test_a_better_crop_arriving_does_not_rename_the_stay(self):
+        """The cover can change while the stay runs — a clearer face at minute
+        four — and the id must not follow it."""
+        opening = [cand(0, sim=0.40), cand(20, sim=0.45)]
+        before = collapse_blocks(opening, window_sec=300)
+        after = collapse_blocks(opening + [cand(60, sim=0.99, snap="clear.jpg")], window_sec=300)
+        self.assertEqual(after[0].best_snapshot_uri, "clear.jpg")
+        self.assertEqual(before[0].sighting_id, after[0].sighting_id)
+
+    def test_two_different_stays_do_not_share_an_id(self):
+        """The premise of the whole thing: ids must still tell stays apart."""
+        blocks = collapse_blocks(
+            [cand(0), cand(20), cand(4000), cand(4020), cand(0, cam=CAM_B)],
+            window_sec=300,
+        )
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(len({b.sighting_id for b in blocks}), 3)
+
+    def test_sightings_and_blocks_agree_on_the_id(self):
+        """collapse() and collapse_blocks() group identically; they must also
+        name identically, or the map's pin and the day's stay are two things."""
+        records = [cand(0), cand(20), cand(45)]
+        sightings = collapse(records, window_sec=300)
+        blocks = collapse_blocks(records, window_sec=300)
+        self.assertEqual(
+            [s.sighting_id for s in sightings],
+            [b.sighting_id for b in blocks],
+        )
