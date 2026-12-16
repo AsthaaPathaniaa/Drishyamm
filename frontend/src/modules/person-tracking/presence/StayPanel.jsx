@@ -1,8 +1,9 @@
-// Level 4 of the results view: the frames behind one stay.
+// The stay level of the results panel: the frames behind one stay.
 //
-// Built on the shared Sheet (Radix dialog) rather than a hand-rolled panel, so
-// it inherits focus trapping, Escape-to-close and scroll locking — the parts a
-// custom drawer usually misses.
+// The body only -- the Sheet itself belongs to DayPanel, which hosts this and
+// the day level in ONE panel. It used to open its own Sheet on top of the
+// day's, and two stacked dialogs is how an operator ends up pressing Escape
+// twice, or closing the wrong one and losing the day they were reading.
 //
 // The filmstrip is sampled, not complete: first frame, last frame, and the
 // best-matching frame of each ten-minute slice (see sampleFilmstrip). A stay of
@@ -12,8 +13,8 @@
 import { useState } from 'react';
 import { Camera as CameraIcon, PauseCircle, PlayCircle } from 'lucide-react';
 
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/core/ui/sheet';
-import { sampleFilmstrip, saveDelaySec } from './presence-model';
+import { SheetDescription, SheetTitle } from '@/core/ui/sheet';
+import { sampleFilmstrip, saveDelaySec, stayLabel } from './presence-model';
 import { formatTime, secondsToHuman, shortDay, shortTime } from '../time-format';
 
 function Frame({ record, src, label, onZoom }) {
@@ -49,7 +50,7 @@ function Frame({ record, src, label, onZoom }) {
   );
 }
 
-export default function BlockDrawer({ block, open, onClose, resolveFrame, resolveCover, onPlayClip, stitching }) {
+export default function StayPanel({ block, resolveFrame, resolveCover, onPlayClip, stitching }) {
   const [zoom, setZoom] = useState(null);
   if (!block) return null;
 
@@ -57,14 +58,10 @@ export default function BlockDrawer({ block, open, onClose, resolveFrame, resolv
   const lastIndex = frames.length - 1;
 
   return (
-    <Sheet open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <SheetContent
-        side="right"
-        className="w-[560px] max-w-[calc(var(--app-vw)*0.95)] gap-0 overflow-y-auto p-0"
-      >
+    <>
         <header className="border-b border-line bg-surface-sunken/70 px-5 py-4">
           <SheetTitle className="flex items-center gap-2 text-fg">
-            <CameraIcon size={16} className="text-brand" /> {block.cameraLabel}
+            <CameraIcon size={16} className="flex-none text-brand" /> {stayLabel(block)}
           </SheetTitle>
           <SheetDescription className="mt-1">
             {shortDay(block.startMs)} ·{' '}
@@ -83,8 +80,6 @@ export default function BlockDrawer({ block, open, onClose, resolveFrame, resolv
             </p>
           )}
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-fg-muted">
-            <span>{block.site}</span>
-            <span>·</span>
             <span>{Math.round((block.bestSimilarity || 0) * 100)}% best match</span>
             {block.records.length > 0 && (
               <>
@@ -186,7 +181,6 @@ export default function BlockDrawer({ block, open, onClose, resolveFrame, resolv
             <img src={zoom} alt="Frame, full size" className="max-h-[90%] max-w-[94%] rounded-lg object-contain shadow-2xl" />
           </div>
         )}
-      </SheetContent>
-    </Sheet>
+    </>
   );
 }

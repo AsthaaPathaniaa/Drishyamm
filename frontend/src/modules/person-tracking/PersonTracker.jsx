@@ -82,8 +82,11 @@ import {
 } from './day-route';
 import { ConfirmDialog } from '@/core/ui/confirm-dialog';
 import PresenceSummary from './presence/PresenceSummary';
+import { cameraCoverage, coverageNotice } from './camera-coverage.js';
+import CoverageNotice from './presence/CoverageNotice';
 import DayTimeline from './presence/DayTimeline';
-import BlockDrawer from './presence/BlockDrawer';
+import DayPanel from './presence/DayPanel';
+import StopPhoto from './presence/StopPhoto';
 import RawRecords from './presence/RawRecords';
 import { formatTime, secondsToHuman, shortTime } from './time-format';
 
@@ -388,6 +391,10 @@ export default function PersonTracker() {
   // what did not, so a search restored without its results — or a watch that
   // was never going to be restored — is never left looking whole.
   const [notice, setNotice] = useState(() => keptSearchNotice(restored));
+  // When the result on screen was found. Restored with the result it belongs
+  // to, so a search kept overnight can say its own age instead of reading as
+  // though it had just run.
+  const [resultAt, setResultAt] = useState(restored?.result?.at ?? null);
   // ── live tracking ──────────────────────────────────────────────────
   const [liveMode, setLiveMode] = useState(false);   // poll for new sightings as they happen
   const [liveLastUpdate, setLiveLastUpdate] = useState(null);
@@ -433,6 +440,18 @@ export default function PersonTracker() {
             code: c.monitorId || c.code || '',
             // ON for person tracking unless journeyMapping is explicitly false.
             enabled: (c.ai?.journeyMapping ?? c.journeyMapping) !== false,
+            // Carried for the coverage line, which has to say WHY a camera
+            // could not have answered, not just that it could not. Each is
+            // left undefined when the payload did not send it: an unknown
+            // switch must never be reported as an off one.
+            faceOn: c.ai?.faceRecognition,
+            // Needed to link a named camera to its own switches: /ai-feed is
+            // keyed by monitorId, not by the camera's database id.
+            monitorId: c.monitorId || c.code || null,
+            aiOn: c.ai?.enabled,
+            // Whether the pipeline is up RIGHT NOW. Reported as such and never
+            // concluded from -- see camera-coverage.js on certain vs current.
+            running: c.runtime?.running,
           }))
           .filter((c) => c.id);
         if (alive) setCameras(list);
@@ -474,11 +493,11 @@ export default function PersonTracker() {
   useEffect(() => {
     writeKeptSearch(buildKeptSearch({
       demoMode, liveMode, photo, windowDays, minSimilarity, liveWindowMin,
-      phase, sightings, searchResult, job, mapData,
+      phase, sightings, searchResult, job, mapData, resultAt,
     }));
   }, [
     demoMode, liveMode, photo, windowDays, minSimilarity, liveWindowMin,
-    phase, sightings, searchResult, job, mapData,
+    phase, sightings, searchResult, job, mapData, resultAt,
   ]);
 
   // ── polling effect while a stitch job is in flight ─────────────────
@@ -752,6 +771,7 @@ export default function PersonTracker() {
     setPhoto(null);
     setSearchResult(null);
     setSightings([]);
+    setResultAt(null);
     setJob(null);
     setMapData(null);
     setError(null);
@@ -775,6 +795,7 @@ export default function PersonTracker() {
       : await personTrackerService.clusterSightings(result.candidates, PRESENCE_GAP_SEC);
     setSearchResult(result);
     setSightings(stays);
+    setResultAt(Date.now());
     setPhase('reviewed');
     // The answer has its own page, so a search that lands NAVIGATES to it.
     // That push is the entry the back arrow spends to return to the form, and
@@ -996,6 +1017,22 @@ export default function PersonTracker() {
     () => presence?.blocks.find((b) => b.id === shown.stay) ?? null,
     [presence, shown.stay],
   );
+  // The day the panel is showing. Found by key rather than held in state: the
+  // address is the one answer to "which day is open", and a filtered-away or
+  // mistyped day resolves to null here instead of to a panel with nothing in
+  // it.
+  const openDayData = useMemo(
+    () => presence?.days.find((d) => d.day === shown.day) ?? null,
+    [presence, shown.day],
+  );
+  // How much of the estate the result is out of. Not shown in demo mode: the
+  // demo's stops are fixtures and the camera list is this operator's real
+  // one, so comparing them would report a coverage gap that does not exist.
+  const coverage = useMemo(() => {
+    if (demoMode || !presence) return null;
+    const seen = new Set(presence.days.flatMap((d) => d.cameras.map((c) => c.cameraKey)));
+    return coverageNotice(cameraCoverage(cameras, seen));
+  }, [demoMode, presence, cameras]);
   // One line about a link that could not be fully honoured, derived rather
   // than stored: it has to disappear the moment the ask becomes answerable —
   // the search lands, or the operator opens a day themselves — and a piece of
@@ -1043,6 +1080,13 @@ export default function PersonTracker() {
     navigate(dayPath(askedRef.current.day), { replace: true });
   }, [navigate]);
 
+  // Closing the panel leaves the day entirely, from either level. The X and
+  // Escape mean "I am done with this day"; the back arrow is the one gesture
+  // that means "up a level", and it is a separate control for exactly that
+  // reason. So closing from a stay drops the stay AND the day in one
+  // navigation, rather than making the operator dismiss the same panel twice.
+  const closePanel = useCallback(() => { navigate(dayPath(null)); }, [navigate]);
+
   // Demo crops are inline data URIs; real ones resolve through the backend's
   // snapshot proxy.
   const resolveCover = useCallback(
@@ -1057,7 +1101,8 @@ export default function PersonTracker() {
   const playBlockClip = useCallback(
     (block) => {
       closeStay();                 // close the drawer so the render progress is visible
-      runStitch([block.sighting]);
+      // Every camera that saw this visit, not just the one on the cover.
+      runStitch(block.sightings ?? [block.sighting]);
     },
     [closeStay, runStitch],
   );
@@ -1067,7 +1112,7 @@ export default function PersonTracker() {
   const playDayClip = useCallback(
     (day) => {
       closeStay();
-      runStitch(day.blocks.map((b) => b.sighting));
+      runStitch(day.blocks.flatMap((b) => b.sightings ?? [b.sighting]));
     },
     [closeStay, runStitch],
   );
@@ -1251,6 +1296,14 @@ export default function PersonTracker() {
   // ───────────────────────────────────────────────────────────────────
   return (
     <div className="page-inset">
+      {/* The form's own furniture: the title, the demo and clear controls, and
+          the four-step rail. All of it describes getting a search started, so
+          none of it belongs over the answer — on the results page it pushed the
+          sightings below the fold to repeat what the user had just done. The
+          render progress is not lost with the rail: the render panel carries
+          its own bar, message and percentage. */}
+      {!onResultsPage && (
+      <>
       <header className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
         <div className="flex items-start gap-3.5">
           <PageIcon icon={ScanSearch} />
@@ -1311,6 +1364,8 @@ export default function PersonTracker() {
       </header>
 
       <Stepper current={phaseToStep(phase)} />
+      </>
+      )}
 
       {/* Above the split, because both halves of it have something to say and
           neither owns the whole of it.
@@ -1638,9 +1693,11 @@ export default function PersonTracker() {
         <section className="mb-6">
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
-              <h2 className="flex items-center gap-2 text-section font-semibold tracking-tight text-fg">
+              {/* h1, not h2: Step 2 renders only on the results page, so this
+                  is that page's title now that the form's header is gone. */}
+              <h1 className="flex items-center gap-2 text-section font-semibold tracking-tight text-fg">
                 <ScanFace size={18} style={{ color: ORANGE }} /> Sightings
-              </h2>
+              </h1>
               {/* Only the number that is nowhere else. The stay, camera and
                   raw-match counts used to sit here too, and each was repeated
                   within one screen: stays and cameras by the panel directly
@@ -1730,9 +1787,14 @@ export default function PersonTracker() {
             <div className="mb-3 flex items-start gap-2 rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-body text-warning-ink">
               <AlertTriangle size={16} className="mt-0.5 flex-none" />
               <span>
+                {/* "of N stays" would be the wrong unit now. total_blocks counts
+                    what the SERVICE returned, one per camera, and the rows
+                    below are merged — a visit two cameras saw is two there and
+                    one here. Counting them in camera sightings is a thing the
+                    service and the page still agree about. */}
                 {blocksTruncated
                   ? `Showing the first ${searchResult.blocks.length.toLocaleString()} of ` +
-                    `${searchResult.total_blocks.toLocaleString()} stays.`
+                    `${searchResult.total_blocks.toLocaleString()} camera sightings.`
                   : `Showing the ${SEARCH_RESULT_CAP.toLocaleString()} best matches.`}
                 {' '}Narrow the time window or cameras for a complete day.
               </span>
@@ -1782,6 +1844,10 @@ export default function PersonTracker() {
                 demoMode={demoMode}
                 edge={windowEdgeNotice}
               />
+              {/* 1b — and how much of the estate those numbers are out of.
+                  Under the figures because it qualifies them, not beside the
+                  days, which it is not about. */}
+              <CoverageNotice notice={coverage} />
               {/* 2 and 3 — a day at a time: one bar carrying every camera, then
                   the stays in the order they happened */}
               <DayTimeline
@@ -1791,8 +1857,6 @@ export default function PersonTracker() {
                 resultAxis={presence.resultAxis}
                 openDay={shown.day}
                 onToggleDay={showDay}
-                onOpen={openStay}
-                resolveCover={resolveCover}
                 onPlayDay={playDayClip}
                 stitching={phase === 'stitching'}
               />
@@ -1828,13 +1892,16 @@ export default function PersonTracker() {
         }}
       />
 
-      {/* 4 — the frames behind one stay */}
-      <BlockDrawer
+      {/* 3 and 4 — one day, and one stay inside it, in one panel */}
+      <DayPanel
+        day={openDayData}
         block={openBlock}
-        open={!!openBlock}
-        onClose={closeStay}
+        onClose={closePanel}
+        onBackToDay={closeStay}
+        onOpenStay={openStay}
         resolveCover={resolveCover}
         resolveFrame={resolveFrame}
+        onPlayDay={playDayClip}
         onPlayClip={playBlockClip}
         stitching={phase === 'stitching'}
       />
@@ -1955,16 +2022,38 @@ function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null
     for (const s of ordered) {
       const label = s.camera_name || s.camera_code || s.camera_id?.slice(0, 8) || '?';
       const sim = s.best_similarity || 0;
-      const snap = s.cover || s.best_snapshot_uri || null;
+      // Several crops, best first, not one. If the best one will not load the
+      // next-best frame of the same visit is still a photograph of the person,
+      // and the operator is here to recognise them.
+      const snaps = [s.cover, s.best_snapshot_uri, s.first_snapshot_uri, s.last_snapshot_uri]
+        .filter(Boolean);
       const prev = stops[stops.length - 1];
       if (prev && prev.label === label) {
         prev.end = s.ended_at || s.started_at;
         prev.count += 1;
-        if (sim > prev.bestSim) { prev.bestSim = sim; prev.snapshot = snap; }
+        if (sim > prev.bestSim) { prev.bestSim = sim; prev.snapshots = [...snaps, ...prev.snapshots]; }
+        else prev.snapshots = [...prev.snapshots, ...snaps];
       } else {
-        stops.push({ label, start: s.started_at, end: s.ended_at || s.started_at, count: 1, bestSim: sim, snapshot: snap });
+        stops.push({
+          // The stay's own id, which the service derives from the stay's
+          // opening record and so repeats on every poll. The fallback is for a
+          // stay that reached us without one; it is built from the two facts
+          // that do not change while the stay grows, never from the index,
+          // which shifts the moment an earlier stay arrives.
+          id: s.sighting_id || `${label}@${s.started_at}`,
+          label,
+          start: s.started_at,
+          end: s.ended_at || s.started_at,
+          count: 1,
+          bestSim: sim,
+          snapshots: snaps,
+        });
       }
     }
+    // Capped: every URL past the first is a request that only happens if the
+    // one before it failed, and four is already more attempts than a working
+    // camera needs.
+    for (const stop of stops) stop.snapshots = [...new Set(stop.snapshots)].slice(0, 4);
     return { first, last, cams, spanSec, stops };
   }, [sightings]);
 
@@ -2025,34 +2114,31 @@ function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null
             const isFirst = i === 0;
             const isLast = i === stops.length - 1;
             const staleSec = liveWindowMs && liveNowMs ? staleAgeSec(v.end, liveNowMs, liveWindowMs) : null;
-            const cover = demoMode ? v.snapshot : personTrackerService.snapshotUrl(v.snapshot);
+            // Demo crops are inline data URIs; real ones go through the
+            // backend's snapshot proxy.
+            const covers = demoMode
+              ? v.snapshots
+              : v.snapshots.map((u) => personTrackerService.snapshotUrl(u)).filter(Boolean);
             return (
-              <Fragment key={`${v.label}-${i}`}>
+              // Keyed by the stay, not by its position. On a positional key a
+              // stay arriving mid-list shifts every key after it, so React
+              // reuses each circle for the NEXT stop's data: the photo, the
+              // zoom and the ping all move one place down the timeline.
+              <Fragment key={v.id}>
                 <li className="flex w-32 shrink-0 flex-col items-center text-center">
                   <span className="text-caption font-medium tabular-nums text-fg-subtle">{shortTime(v.start)}</span>
                   {/* matched face photo for this stop (number as a badge) */}
                   <div className="relative my-1.5">
-                    {cover ? (
-                      <img
-                        src={cover}
-                        alt={v.label}
-                        loading="lazy"
-                        onClick={() => setLightbox(cover)}
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none';
-                          if (e.currentTarget.nextSibling) e.currentTarget.nextSibling.style.display = 'flex';
-                        }}
-                        className="h-12 w-12 cursor-zoom-in rounded-full object-cover shadow-sm ring-2 ring-brand-line hover:ring-brand"
-                      />
-                    ) : null}
-                    <span
-                      className={`h-12 w-12 items-center justify-center rounded-full text-white shadow-sm ring-2 ${
+                    <StopPhoto
+                      sources={covers}
+                      alt={v.label}
+                      onZoom={setLightbox}
+                      className="h-12 w-12 cursor-zoom-in rounded-full object-cover shadow-sm ring-2 ring-brand-line hover:ring-brand"
+                      fallbackClassName={`flex h-12 w-12 items-center justify-center rounded-full text-white shadow-sm ring-2 ${
                         isLast && live ? 'ring-danger' : 'ring-brand-line'
                       }`}
-                      style={{ background: ORANGE, display: cover ? 'none' : 'flex' }}
-                    >
-                      <CameraIcon size={18} />
-                    </span>
+                      fallbackStyle={{ background: ORANGE }}
+                    />
                     {isLast && live && (
                       <span className="absolute inset-0 animate-ping rounded-full ring-2 ring-danger" />
                     )}
@@ -2187,19 +2273,18 @@ function PathMap({ data }) {
           <Polyline positions={data.path} pathOptions={{ color: ORANGE, weight: 4, opacity: 0.85 }} />
         )}
         {pinned.map((s, i) => {
-          const thumb = s.cover || personTrackerService.snapshotUrl(s.snapshot_uri);
+          const thumbs = [s.cover, personTrackerService.snapshotUrl(s.snapshot_uri)].filter(Boolean);
           return (
             <Marker key={s.sighting_id || i} position={[s.lat, s.lng]}>
               <Popup>
                 <div className="text-small">
-                  {thumb ? (
-                    <img
-                      src={thumb}
-                      alt=""
-                      className="mb-1.5 h-16 w-24 rounded object-cover"
-                      onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                    />
-                  ) : null}
+                  <StopPhoto
+                    sources={thumbs}
+                    alt=""
+                    className="mb-1.5 h-16 w-24 rounded object-cover"
+                    fallbackClassName="mb-1.5 flex h-16 w-24 items-center justify-center rounded bg-surface-sunken text-fg-muted"
+                    iconSize={16}
+                  />
                   <div className="font-medium">{s.name || s.camera_name || s.camera_code}</div>
                   <div className="text-fg-muted">{formatTime(s.time)}</div>
                 </div>

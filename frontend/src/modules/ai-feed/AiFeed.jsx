@@ -386,9 +386,25 @@ export default function AiFeed() {
     return () => clearInterval(t);
   }, [aiRows, demo, ensureCameraLifecycle]);
 
-  // First load: focus the most recently configured AI camera (no drawer).
+  // First load: focus the camera the link named, or the most recently
+  // configured AI camera (no drawer).
+  //
+  // `?camera=<monitorId>` is how another page sends an operator HERE to fix
+  // something it could only report -- the person tracker's coverage line names
+  // a camera with face matching off and links to it. Without this the link
+  // would open the page on whatever camera happened to sort first, which is
+  // advice dressed up as a fix: the operator arrives at a switch, just not the
+  // one they were sent for. Ignored when it names a camera this operator does
+  // not have, rather than selecting nothing.
   useEffect(() => {
     if (selectedId || autoSelectedRef.current || cameras.length === 0) return;
+    const asked = searchParams.get('camera');
+    const named = asked ? cameras.find((camera) => String(camera.monitorId) === asked) : null;
+    if (named?.monitorId) {
+      autoSelectedRef.current = true;
+      handleSelect(named.monitorId);
+      return;
+    }
     const configured = cameras
       .filter((camera) => demo || aiByMonitor.get(camera.monitorId)?.ai?.enabled)
       .sort((a, b) => (Date.parse(aiByMonitor.get(b.monitorId)?.ai?.updatedAt || '') || 0) - (Date.parse(aiByMonitor.get(a.monitorId)?.ai?.updatedAt || '') || 0))[0];
@@ -396,7 +412,7 @@ export default function AiFeed() {
     if (!first?.monitorId) return;
     autoSelectedRef.current = true;
     handleSelect(first.monitorId);
-  }, [cameras, aiByMonitor, selectedId, demo, handleSelect]);
+  }, [cameras, aiByMonitor, selectedId, demo, handleSelect, searchParams]);
 
   // ── Events: history + live socket (+ sample ticker) ──────────────────────
   const [rawEvents, setRawEvents] = useState([]);

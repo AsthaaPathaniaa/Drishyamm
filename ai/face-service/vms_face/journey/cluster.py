@@ -52,6 +52,39 @@ def _opening_record(cluster: list[Candidate]) -> Candidate:
     return min(cluster, key=lambda c: c.occurred_at)
 
 
+# A fixed namespace, so the id of a stay is the same in every process, on
+# every machine and after every restart. Written out rather than generated,
+# because a namespace that changed would make every id change with it.
+_STAY_NAMESPACE = uuid.UUID("4f2d9ad1-6a1e-5c47-9f3b-0d7c8e5a1b62")
+
+
+def _stay_id(cluster: list[Candidate]) -> uuid.UUID:
+    """The id of a stay, derived from the stay rather than invented for it.
+
+    This used to be uuid4(), and the live view is what made that a defect: the
+    page re-searches every few seconds, so the same four-minute visit came back
+    with a new id on every poll. React keys off the id, so every circle in the
+    timeline was torn down and rebuilt three times a minute -- the snapshot
+    reloaded, any image that had failed retried, the zoom closed -- and nothing
+    the operator was looking at survived a poll. It also meant a stay could not
+    be referred to: an id in a link, a note or a case was already stale.
+
+    Derived from the OPENING record, not the cover and not the span. A live
+    stay grows: its last record, its duration and its best-matching crop all
+    change while the person is still standing there, and an id built from any
+    of those would change with them -- which is the bug, not a smaller version
+    of it. The earliest record of a stay is the one fact about it that cannot
+    change while the stay continues.
+
+    Two searches that find the same visit therefore agree on its id, which is
+    the point. A stay whose opening record has aged out of the look-back window
+    gets a new id, correctly: what is left is a different stay, starting
+    somewhere in the middle of the old one.
+    """
+    opening = _opening_record(cluster)
+    return uuid.uuid5(_STAY_NAMESPACE, f"{opening.camera_id}:{opening.appearance_id}")
+
+
 def _finalise(cluster: list[Candidate]) -> Sighting:
     cover = _cover(cluster)
     # best_similarity stays the strongest match in the stay, which is not
@@ -60,7 +93,7 @@ def _finalise(cluster: list[Candidate]) -> Sighting:
     # like. Conflating the two would quietly lower every match percentage.
     best_similarity = max(c.similarity for c in cluster)
     return Sighting(
-        sighting_id=uuid.uuid4(),
+        sighting_id=_stay_id(cluster),
         camera_id=cover.camera_id,
         camera_code=cover.camera_code,
         camera_name=cover.camera_name,
@@ -167,7 +200,7 @@ def _finalise_block(cluster: list[Candidate], *, break_gap_sec: int | None) -> B
     in_time = sorted(cluster, key=lambda c: c.occurred_at)
     cover = _cover(cluster)
     return Block(
-        sighting_id=uuid.uuid4(),
+        sighting_id=_stay_id(cluster),
         camera_id=cover.camera_id,
         camera_code=cover.camera_code,
         camera_name=cover.camera_name,
