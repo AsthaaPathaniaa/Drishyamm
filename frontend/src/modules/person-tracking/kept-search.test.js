@@ -19,6 +19,8 @@ import {
   fileFromPhoto,
   fromKeptSearch,
   keptSearchNotice,
+  searchAge,
+  STALE_AFTER_SEC,
   photoFromFile,
   readKeptSearch,
   writeKeptSearch,
@@ -256,6 +258,71 @@ test('a restored watch says why its stops are not there', () => {
 });
 
 test('a restored search says it is the one that was left open', () => {
-  assert.match(keptSearchNotice(fromKeptSearch(snapshot())), /search you left open/);
+  const at = Date.UTC(2026, 11, 15, 14, 0, 0);
+  const back = fromKeptSearch(snapshot({ resultAt: at }));
+  assert.match(keptSearchNotice(back, at + 60_000), /search you left open/);
   assert.equal(keptSearchNotice(null), null);
+});
+
+// ── how old the restored answer is ───────────────────────────────────────
+//
+// The premise first: before this, a search restored two minutes after it ran
+// and one restored fifteen hours later produced the SAME sentence. The tests
+// below are only meaningful because that was true.
+
+test('a fresh restore names its time; a stale one leads with its age', () => {
+  const at = Date.UTC(2026, 11, 15, 14, 0, 0);
+  const fresh = fromKeptSearch(snapshot({ resultAt: at }));
+
+  // Half an hour later: still the reassuring wording, but now dated.
+  const soon = keptSearchNotice(fresh, at + 30 * 60_000);
+  assert.match(soon, /search you left open/);
+  assert.match(soon, /found at /, 'a fresh restore still says when');
+
+  // Next morning: the age comes first, because that is the news.
+  const later = keptSearchNotice(fresh, at + 19 * 3600_000);
+  assert.match(later, /^These results are from yesterday at /);
+  assert.match(later, /do not include anything since/);
+  assert.doesNotMatch(later, /search you left open/,
+    'a day-old answer must not open by reassuring the reader it is theirs');
+});
+
+test('two hours is the line, and it is the time that decides, not the date', () => {
+  const at = Date.UTC(2026, 11, 15, 23, 50, 0);
+  // Twenty past midnight: a different calendar day, half an hour old. A
+  // date-based rule would call this stale, which would be wrong.
+  assert.equal(searchAge(at, at + 30 * 60_000).stale, false);
+  // Two hours exactly, same day: stale.
+  assert.equal(searchAge(at, at + STALE_AFTER_SEC * 1000).stale, true);
+  assert.equal(searchAge(at, at + STALE_AFTER_SEC * 1000 - 1).stale, false);
+});
+
+test('an unknown age is reported as unknown, never as just now', () => {
+  // A snapshot written by the build before the stamp existed.
+  const old = fromKeptSearch({ ...snapshot(), result: { ...snapshot().result, at: undefined } });
+  assert.equal(old.result.at, null);
+  const age = searchAge(old.result.at);
+  assert.equal(age.known, false);
+  assert.equal(age.stale, true, 'if we cannot date it we must not vouch for it');
+  assert.match(keptSearchNotice(old), /from earlier/);
+});
+
+test('a clock that has gone backwards does not produce a future search', () => {
+  const now = Date.UTC(2026, 11, 15, 14, 0, 0);
+  const age = searchAge(now + 6 * 3600_000, now);
+  assert.equal(age.known, false, 'a result stamped in the future is not a fresh one');
+  assert.equal(age.stale, true);
+});
+
+test('the stamp follows the result, not the snapshot', () => {
+  const at = Date.UTC(2026, 11, 15, 9, 0, 0);
+  // The page rewrites its snapshot whenever anything changes. Moving the
+  // strictness slider the next morning must not restamp yesterday's answer:
+  // that is the exact bug that would make a stale result read as current.
+  const nudged = buildKeptSearch({
+    photo: PHOTO, ...FILTERS, minSimilarity: 0.55,
+    phase: 'reviewed', sightings: SIGHTINGS, searchResult: { total_matched: 3 },
+    resultAt: at,
+  });
+  assert.equal(fromKeptSearch(nudged).result.at, at);
 });

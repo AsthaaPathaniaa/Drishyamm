@@ -388,6 +388,10 @@ export default function PersonTracker() {
   // what did not, so a search restored without its results — or a watch that
   // was never going to be restored — is never left looking whole.
   const [notice, setNotice] = useState(() => keptSearchNotice(restored));
+  // When the result on screen was found. Restored with the result it belongs
+  // to, so a search kept overnight can say its own age instead of reading as
+  // though it had just run.
+  const [resultAt, setResultAt] = useState(restored?.result?.at ?? null);
   // ── live tracking ──────────────────────────────────────────────────
   const [liveMode, setLiveMode] = useState(false);   // poll for new sightings as they happen
   const [liveLastUpdate, setLiveLastUpdate] = useState(null);
@@ -474,11 +478,11 @@ export default function PersonTracker() {
   useEffect(() => {
     writeKeptSearch(buildKeptSearch({
       demoMode, liveMode, photo, windowDays, minSimilarity, liveWindowMin,
-      phase, sightings, searchResult, job, mapData,
+      phase, sightings, searchResult, job, mapData, resultAt,
     }));
   }, [
     demoMode, liveMode, photo, windowDays, minSimilarity, liveWindowMin,
-    phase, sightings, searchResult, job, mapData,
+    phase, sightings, searchResult, job, mapData, resultAt,
   ]);
 
   // ── polling effect while a stitch job is in flight ─────────────────
@@ -752,6 +756,7 @@ export default function PersonTracker() {
     setPhoto(null);
     setSearchResult(null);
     setSightings([]);
+    setResultAt(null);
     setJob(null);
     setMapData(null);
     setError(null);
@@ -775,6 +780,7 @@ export default function PersonTracker() {
       : await personTrackerService.clusterSightings(result.candidates, PRESENCE_GAP_SEC);
     setSearchResult(result);
     setSightings(stays);
+    setResultAt(Date.now());
     setPhase('reviewed');
     // The answer has its own page, so a search that lands NAVIGATES to it.
     // That push is the entry the back arrow spends to return to the form, and
@@ -1251,6 +1257,14 @@ export default function PersonTracker() {
   // ───────────────────────────────────────────────────────────────────
   return (
     <div className="page-inset">
+      {/* The form's own furniture: the title, the demo and clear controls, and
+          the four-step rail. All of it describes getting a search started, so
+          none of it belongs over the answer — on the results page it pushed the
+          sightings below the fold to repeat what the user had just done. The
+          render progress is not lost with the rail: the render panel carries
+          its own bar, message and percentage. */}
+      {!onResultsPage && (
+      <>
       <header className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
         <div className="flex items-start gap-3.5">
           <PageIcon icon={ScanSearch} />
@@ -1311,6 +1325,8 @@ export default function PersonTracker() {
       </header>
 
       <Stepper current={phaseToStep(phase)} />
+      </>
+      )}
 
       {/* Above the split, because both halves of it have something to say and
           neither owns the whole of it.
@@ -1638,9 +1654,11 @@ export default function PersonTracker() {
         <section className="mb-6">
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
-              <h2 className="flex items-center gap-2 text-section font-semibold tracking-tight text-fg">
+              {/* h1, not h2: Step 2 renders only on the results page, so this
+                  is that page's title now that the form's header is gone. */}
+              <h1 className="flex items-center gap-2 text-section font-semibold tracking-tight text-fg">
                 <ScanFace size={18} style={{ color: ORANGE }} /> Sightings
-              </h2>
+              </h1>
               {/* Only the number that is nowhere else. The stay, camera and
                   raw-match counts used to sit here too, and each was repeated
                   within one screen: stays and cameras by the panel directly

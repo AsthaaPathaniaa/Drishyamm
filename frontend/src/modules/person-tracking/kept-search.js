@@ -66,8 +66,47 @@
  * node --test can exercise the parts that must not go wrong silently.
  */
 
+import { shortDay, shortTime } from './time-format.js';
+
 export const KEPT_SEARCH_KEY = 'personTracker.search.v1';
 const VERSION = 1;
+
+/**
+ * How long a restored search may go unqualified.
+ *
+ * The page already said a result was the one left open. It never said WHEN,
+ * and timeless is the wrong tense for evidence: a search run two minutes ago
+ * and one run fifteen hours ago restored identically, and read identically.
+ * An operator coming in at 09:00 to a tab left open overnight sees a full
+ * day's findings with nothing to suggest they end at yesterday teatime.
+ *
+ * Two hours, because the unit that matters is a shift rather than a day: a
+ * calendar-day rule would call 23:50 stale at 00:30, half an hour later, and
+ * would call 08:00 fresh at 19:00. Time since the search is the honest test.
+ */
+export const STALE_AFTER_SEC = 7200;
+
+/**
+ * When a restored result was found, and whether that is long enough ago to say
+ * so plainly. `at` is null for a result written before this was stored, which
+ * is not the same as "just now": an unknown age is reported as unknown.
+ */
+export function searchAge(at, now = Date.now()) {
+  if (!Number.isFinite(at) || at > now + 60_000) return { known: false, stale: true, label: 'earlier' };
+  const agoSec = Math.max(0, Math.floor((now - at) / 1000));
+  const sameDay = new Date(at).toDateString() === new Date(now).toDateString();
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const wasYesterday = new Date(at).toDateString() === yesterday.toDateString();
+
+  let label;
+  if (agoSec < 60) label = 'a moment ago';
+  else if (sameDay) label = `at ${shortTime(new Date(at).toISOString())} today`;
+  else if (wasYesterday) label = `yesterday at ${shortTime(new Date(at).toISOString())}`;
+  else label = `on ${shortDay(at)} at ${shortTime(new Date(at).toISOString())}`;
+
+  return { known: true, stale: agoSec >= STALE_AFTER_SEC, label, agoSec };
+}
 
 // The filter choices the controls actually offer. Both the <select>s and the
 // validator below read these, so a new window length cannot be added to one
@@ -168,6 +207,12 @@ export function buildKeptSearch({
   searchResult = null,
   job = null,
   mapData = null,
+  // When the search that produced `sightings` actually answered. The page owns
+  // this, and it must NOT be Date.now() here: buildKeptSearch runs on every
+  // change to the page -- a nudge of the strictness slider rewrites the
+  // snapshot -- so a clock read at write time would stamp a fifteen-hour-old
+  // result as fresh the moment anything was touched.
+  resultAt = null,
 } = {}) {
   const filters = { windowDays, minSimilarity, liveWindowMin };
 
@@ -197,7 +242,7 @@ export function buildKeptSearch({
     v: VERSION,
     photo,
     filters,
-    result: keepResult ? { phase, sightings, searchResult, job, mapData } : null,
+    result: keepResult ? { phase, sightings, searchResult, job, mapData, at: resultAt } : null,
     liveWasOn: Boolean(liveMode),
   };
 }
@@ -257,12 +302,17 @@ function validResult(r) {
   if (!phase) return null;
   const hasJob = typeof r.job?.job_id === 'string' && r.job.job_id.length > 0;
   const renders = phase === 'stitching' || phase === 'ready';
+  // A missing or unusable stamp becomes null rather than a guess. The notice
+  // then says "earlier" instead of naming a time it does not know, which is
+  // the one thing worse than saying nothing.
+  const at = Number.isFinite(r.at) && r.at > 0 ? r.at : null;
   return {
     phase: renders && !hasJob ? 'reviewed' : phase,
     sightings: r.sightings,
     searchResult: r.searchResult ?? null,
     job: hasJob ? r.job : null,
     mapData: hasJob ? (r.mapData ?? null) : null,
+    at,
   };
 }
 
@@ -308,7 +358,7 @@ export function readKeptSearch(storage = browserSession()) {
  * toggle — because a banner describing a gap with no way to close it is just
  * the page complaining.
  */
-export function keptSearchNotice(restored) {
+export function keptSearchNotice(restored, now = Date.now()) {
   if (!restored) return null;
   if (restored.dropped === 'photo') {
     return 'The photo was too large for this browser to keep while you were away. '
@@ -323,7 +373,15 @@ export function keptSearchNotice(restored) {
       + 'The photo and filters are as you left them — turn Live tracking back on to start a new watch.';
   }
   if (restored.result) {
-    return 'This is the search you left open, kept while this tab is open. '
+    const age = searchAge(restored.result.at, now);
+    // Stale first, because the order is the message. "This is the search you
+    // left open" leads with reassurance; an operator reading a day-old answer
+    // needs to be told its age before being told it is theirs.
+    if (age.stale) {
+      return `These results are from ${age.label} and do not include anything since. `
+        + 'Search cameras again to bring them up to date.';
+    }
+    return `This is the search you left open, found ${age.label} and kept while this tab is open. `
       + 'Search cameras again for anything that has happened since.';
   }
   return null;
