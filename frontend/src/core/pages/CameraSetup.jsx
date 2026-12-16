@@ -45,8 +45,15 @@ export default function CameraSetup() {
   const [params, setParams] = useSearchParams();
   // VMS-only accounts have no AI tier, so the AI Detection tab is hidden
   // (its API answers 403 for them) and a stale ?tab=ai-detection falls back.
-  const aiOn = makeEntitlement(useAuthStore((s) => s.user)).aiOn;
-  const active = normalizeTab(params.get('tab'), aiOn);
+  //
+  // Areas is hidden by the same rule and for the same reason: every /spaces
+  // route sits behind requireFeature('headcount'), so without it the tab opens
+  // on an error state for a feature the account does not have -- which reads as
+  // the product being broken rather than as a tier it was never sold.
+  const entitlement = makeEntitlement(useAuthStore((s) => s.user));
+  const aiOn = entitlement.aiOn;
+  const areasOn = entitlement.has('headcount');
+  const active = normalizeTab(params.get('tab'), aiOn, areasOn);
   const summary = useSetupSummary();
 
   // Switch tab, optionally with tab-specific filters (?status=offline from
@@ -66,9 +73,9 @@ export default function CameraSetup() {
     { id: 'sites',        label: 'Sites',        Icon: Building2, count: summary.sites },
     { id: 'devices',      label: 'Devices',      Icon: Network,   count: summary.devices },
     { id: 'cameras',      label: 'Cameras',      Icon: Camera,    count: summary.cameras },
-    { id: 'areas',        label: 'Areas',        Icon: LayoutGrid, count: summary.areas },
+    ...(areasOn ? [{ id: 'areas', label: 'Areas', Icon: LayoutGrid, count: summary.areas }] : []),
     ...(aiOn ? [{ id: 'ai-detection', label: 'AI Detection', Icon: Brain, count: summary.aiOn }] : []),
-  ]), [summary, aiOn]);
+  ]), [summary, aiOn, areasOn]);
 
   return (
     <OperationsPage>
@@ -174,8 +181,9 @@ function LicenceUsage() {
   );
 }
 
-function normalizeTab(value, aiOn) {
-  if (value === 'devices' || value === 'cameras' || value === 'areas') return value;
+function normalizeTab(value, aiOn, areasOn) {
+  if (value === 'devices' || value === 'cameras') return value;
+  if (value === 'areas' && areasOn) return value;
   if (value === 'ai-detection' && aiOn) return value;
   return 'sites';
 }
