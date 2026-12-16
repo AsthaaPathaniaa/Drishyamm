@@ -7,6 +7,7 @@ import {
   Cctv,
   Brain,
   Network,
+  LayoutGrid,
 } from 'lucide-react';
 import {
   OperationsPage,
@@ -17,12 +18,14 @@ import {
 import { useCameras, useGroups } from '@/core/hooks/useQueries';
 import { siteService } from '@/core/services/site';
 import { aiService } from '@/core/services/ai';
+import { spaceService } from '@/core/services/space';
 import api from '@/core/services/api';
 import { useAuthStore } from '@/core/store/authStore';
 import { makeEntitlement } from '@/core/nav/entitlements';
 import Sites from '@/core/pages/Sites';
 import CameraGroups from '@/core/pages/CameraGroups';
 import Cameras from '@/core/pages/Cameras';
+import Areas from '@/core/pages/Areas';
 import AiDetectionSetup from '@/core/pages/AiDetectionSetup';
 
 /**
@@ -63,6 +66,7 @@ export default function CameraSetup() {
     { id: 'sites',        label: 'Sites',        Icon: Building2, count: summary.sites },
     { id: 'devices',      label: 'Devices',      Icon: Network,   count: summary.devices },
     { id: 'cameras',      label: 'Cameras',      Icon: Camera,    count: summary.cameras },
+    { id: 'areas',        label: 'Areas',        Icon: LayoutGrid, count: summary.areas },
     ...(aiOn ? [{ id: 'ai-detection', label: 'AI Detection', Icon: Brain, count: summary.aiOn }] : []),
   ]), [summary, aiOn]);
 
@@ -80,6 +84,7 @@ export default function CameraSetup() {
         {active === 'sites' ? <Sites summary={summary} onNavigate={setActive} /> : null}
         {active === 'devices' ? <CameraGroups onNavigate={setActive} /> : null}
         {active === 'cameras' ? <Cameras onNavigate={setActive} /> : null}
+        {active === 'areas' ? <Areas onNavigate={setActive} /> : null}
         {active === 'ai-detection' ? <AiDetectionSetup onNavigate={setActive} /> : null}
       </PageContent>
     </OperationsPage>
@@ -104,6 +109,15 @@ function useSetupSummary() {
     queryFn: () => siteService.list().then((r) => r.data || []),
     staleTime: 30_000,
   });
+  // Areas live behind the headcount feature, like the rest of /spaces. A
+  // tenant without it gets a 403, so the count stays undefined and the tab
+  // simply shows no pill rather than a zero that reads as "no areas yet".
+  const { data: areas } = useQuery({
+    queryKey: ['spaces'],
+    queryFn: () => spaceService.list(),
+    staleTime: 30_000,
+    retry: false,
+  });
   // Basic-VMS accounts have no AI tier; /ai/cameras answers 403 for them.
   const aiOn = makeEntitlement(useAuthStore((s) => s.user)).aiOn;
   const { data: ai } = useQuery({
@@ -119,8 +133,9 @@ function useSetupSummary() {
     devices:       groups ? groups.length : undefined,
     cameras:       cameras ? cameras.length : undefined,
     camerasOnline: cameras ? cameras.filter((c) => c.mode === 'start').length : undefined,
+    areas:         areas ? areas.length : undefined,
     aiOn:          ai ? (ai.enabled || 0) : undefined,
-  }), [sites, groups, cameras, ai]);
+  }), [sites, groups, cameras, areas, ai]);
 }
 
 /**
@@ -160,7 +175,7 @@ function LicenceUsage() {
 }
 
 function normalizeTab(value, aiOn) {
-  if (value === 'devices' || value === 'cameras') return value;
+  if (value === 'devices' || value === 'cameras' || value === 'areas') return value;
   if (value === 'ai-detection' && aiOn) return value;
   return 'sites';
 }
