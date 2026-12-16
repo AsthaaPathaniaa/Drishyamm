@@ -22,97 +22,19 @@
 //   open       dayAxis — the day's own range, with its own hour ticks. An open
 //              day is being read, not compared, and shrinking it into the
 //              shared range would waste the space it was opened for.
-import { CalendarDays, ChevronDown, ChevronRight, Film } from 'lucide-react';
+import { CalendarDays, ChevronDown, Film, SearchX } from 'lucide-react';
+import { useState } from 'react';
 
 import { NO_SITE, axisForDay, stayLabel } from './presence-model';
+import DayBar from './DayBar';
+import DayCard from './DayCard';
+import DayGridRow, { DayGridHeader } from './DayGrid';
+import DayToolbar from './DayToolbar';
 import { seriesClass } from './series-color';
 import StayRow from './StayRow';
+import { clampRange, dayBounds, emptyFilterNotice, filterDays } from '../day-filter.js';
+import { CARDS, GRID, offersViewChoice, readViewMode, writeViewMode } from '../day-view-mode.js';
 import { secondsToHuman, shortDay, shortTime } from '../time-format';
-
-const HOUR_MS = 3600_000;
-
-const stopLabel = (b) => stayLabel(b);
-
-// Hour ticks across the axis, thinned so a long day's labels do not collide.
-function hourTicks(axis) {
-  const hours = Math.round((axis.endMs - axis.startMs) / HOUR_MS);
-  const step = hours <= 6 ? 1 : hours <= 14 ? 2 : 3;
-  const ticks = [];
-  for (let h = 0; h <= hours; h += step) {
-    const t = new Date(axis.startMs);
-    t.setHours(t.getHours() + h);
-    ticks.push({ ms: t.getTime(), pct: ((t.getTime() - axis.startMs) / (axis.endMs - axis.startMs)) * 100 });
-  }
-  return ticks;
-}
-
-function blockGeometry(block, axis) {
-  const span = axis.endMs - axis.startMs;
-  return {
-    left: `${((block.startMs - axis.startMs) / span) * 100}%`,
-    // A three-second stay is still evidence: give it a sliver wide enough to
-    // see and to hit, rather than rounding it out of existence.
-    width: `max(4px, ${((block.endMs - block.startMs) / span) * 100}%)`,
-  };
-}
-
-/**
- * The day's bar. `compact` is the sparkline on a collapsed day, drawn on the
- * shared axis so its length means something next to the day above it.
- */
-function DayBar({ day, onOpen, compact = false, sharedAxis = null }) {
-  if (compact) {
-    // Falls back to the day's own axis when no shared one was passed, so a bar
-    // is never drawn on an axis that does not contain it.
-    const axis = sharedAxis ? axisForDay(day, sharedAxis) : day.axis;
-    return (
-      <span className="relative block h-2.5 w-full overflow-hidden rounded-full border border-line-subtle bg-surface-sunken" aria-hidden>
-        {day.blocks.map((b) => (
-          <span
-            key={b.id}
-            className={`absolute top-0 h-full rounded-sm ${seriesClass(b.colorIndex)}`}
-            style={blockGeometry(b, axis)}
-          />
-        ))}
-      </span>
-    );
-  }
-
-  return (
-    <div>
-      <div className="relative h-9 overflow-hidden rounded-lg border border-line bg-surface-sunken">
-        {hourTicks(day.axis).map((t) => (
-          <span key={t.ms} className="absolute top-0 h-full w-px bg-line" style={{ left: t.pct + '%' }} aria-hidden />
-        ))}
-        {day.blocks.map((b) => {
-          const startIso = new Date(b.startMs).toISOString();
-          const endIso = new Date(b.endMs).toISOString();
-          return (
-            <button
-              key={b.id}
-              type="button"
-              onClick={() => onOpen(b)}
-              title={`${stopLabel(b)} · ${shortTime(startIso)} – ${shortTime(endIso)} · ${
-                b.durationSec > 0 ? secondsToHuman(b.durationSec) : 'single frame'
-              }`}
-              aria-label={`${stopLabel(b)}, ${shortTime(startIso)} to ${shortTime(endIso)}`}
-              // The ring is the surface colour, so two stays that run back to
-              // back read as two blocks instead of one long one.
-              className={`absolute top-1.5 h-6 rounded-[4px] ring-2 ring-surface-sunken transition hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand ${seriesClass(
-                b.colorIndex,
-              )}`}
-              style={blockGeometry(b, day.axis)}
-            />
-          );
-        })}
-      </div>
-      <div className="mt-1 flex items-center justify-between text-micro tabular-nums text-fg-subtle">
-        <span>{shortTime(new Date(day.axis.startMs).toISOString())}</span>
-        <span>{shortTime(new Date(day.axis.endMs).toISOString())}</span>
-      </div>
-    </div>
-  );
-}
 
 /** Which camera is which colour. Always shown: colour alone never identifies. */
 function CameraLegend({ cameras }) {
@@ -122,7 +44,7 @@ function CameraLegend({ cameras }) {
       {cameras.map((c) => (
         <li key={c.cameraKey} className="flex items-center gap-1.5 text-caption text-fg-secondary">
           <span className={`h-2.5 w-2.5 flex-none rounded-sm ${seriesClass(c.colorIndex)}`} aria-hidden />
-          <span className="font-medium text-fg">{stopLabel(c)}</span>
+          <span className="font-medium text-fg">{stayLabel(c)}</span>
           <span className="text-fg-muted">
             {c.stays} stay{c.stays === 1 ? '' : 's'} · {secondsToHuman(c.seenSec)}
           </span>
@@ -140,13 +62,19 @@ function CameraLegend({ cameras }) {
   );
 }
 
-// `open` is a prop rather than this component's own state because which day is
-// open is an address now — /person-tracker/day/2026-12-12 — so the back button
-// closes a day, a reload reopens the one that was being read, and "look at the
-// 12th" can be sent as a link. A useState here would be a second, private
-// answer to the same question, and the two would drift the first time a day
-// was opened any way other than by clicking this row.
-function DaySection({ day, open, onToggle, onOpen, resolveCover, onPlayDay, stitching, sharedAxis }) {
+// The one open day, expanded in place where its card or its row was.
+//
+// Which day is open is a prop rather than this component's own state because
+// it is an address — /person-tracker/results/day/2026-12-12 — so the back
+// button closes a day, a reload reopens the one that was being read, and "look
+// at the 12th" can be sent as a link. A useState here would be a second,
+// private answer to the same question, and the two would drift the first time
+// a day was opened any way other than by clicking a card.
+//
+// It draws its bar on the day's OWN axis, unlike the cards and rows above it.
+// An open day is being read, not compared, and shrinking it into the shared
+// range would waste the space it was opened for.
+function OpenDay({ day, onToggle, onOpen, resolveCover, onPlayDay, stitching }) {
   const stays = day.blocks.length;
   const first = new Date(day.blocks[0].startMs).toISOString();
   const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
@@ -160,32 +88,6 @@ function DaySection({ day, open, onToggle, onOpen, resolveCover, onPlayDay, stit
     day.continuesFromPreviousDay && 'a stay carries on from the day before',
     day.continuesIntoNextDay && 'a stay runs past midnight',
   ].filter(Boolean).join(' · ');
-
-  if (!open) {
-    return (
-      <button
-        type="button"
-        onClick={() => onToggle(true)}
-        aria-expanded={false}
-        aria-label={`Open ${shortDay(day.startMs)} — ${meta}${crossing ? ` — ${crossing}` : ''}`}
-        className="flex w-full items-center gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-left transition hover:border-brand-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
-      >
-        <ChevronRight size={16} className="flex-none text-fg-subtle" />
-        <span className="flex-none text-body font-semibold text-fg">{shortDay(day.startMs)}</span>
-        <span className="truncate text-small text-fg-muted">{meta}</span>
-        {crossing && (
-          <span className="flex-none rounded-full bg-surface-sunken px-2 py-0.5 text-micro font-medium text-fg-muted">
-            {crossing}
-          </span>
-        )}
-        {/* The day's shape, without opening it — on the shared scale, so its
-            length can be read against the other days in the stack. */}
-        <span className="ml-auto hidden w-60 flex-none sm:block">
-          <DayBar day={day} onOpen={onOpen} compact sharedAxis={sharedAxis} />
-        </span>
-      </button>
-    );
-  }
 
   return (
     <section className="rounded-xl border border-line bg-surface p-4">
@@ -240,50 +142,120 @@ function DaySection({ day, open, onToggle, onOpen, resolveCover, onPlayDay, stit
  */
 function SharedScale({ day, axis }) {
   const bounds = axisForDay(day, axis);
-  const endsNextDay = axis.endHour > 24;
   return (
-    <div className="hidden items-center gap-3 px-4 sm:flex">
-      <span className="text-micro text-fg-subtle">
-        Collapsed days share one scale, so a short day looks short
+    <p className="px-1 text-micro text-fg-subtle">
+      Every closed day is drawn on one scale,{' '}
+      <span className="tabular-nums">
+        {shortTime(new Date(bounds.startMs).toISOString())} to{' '}
+        {shortTime(new Date(bounds.endMs).toISOString())}
+        {/* A result with a stay past midnight runs the scale past 24:00. Said
+            plainly, or the second time reads as earlier than the first. */}
+        {axis.endHour > 24 && ' next day'}
       </span>
-      <span className="ml-auto flex w-60 flex-none items-center justify-between text-micro tabular-nums text-fg-subtle">
-        <span>{shortTime(new Date(bounds.startMs).toISOString())}</span>
-        <span>
-          {shortTime(new Date(bounds.endMs).toISOString())}
-          {/* A result with a stay past midnight runs the scale past 24:00. Said
-              plainly, or the right-hand label reads as an earlier time than the
-              left-hand one. */}
-          {endsNextDay && ' next day'}
-        </span>
-      </span>
-    </div>
+      , so a short day looks short.
+    </p>
   );
 }
 
 export default function DayTimeline({
   days, resultAxis, openDay, onToggleDay, onOpen, resolveCover, onPlayDay, stitching,
 }) {
+  // Read once, on the first render, rather than on every one: localStorage is
+  // synchronous and this component re-renders on every day that is opened.
+  const [mode, setMode] = useState(readViewMode);
+  const [range, setRange] = useState({ from: null, to: null });
+
+  const bounds = dayBounds(days);
+  const shownDays = filterDays(days, range);
+  const empty = shownDays.length === 0 ? emptyFilterNotice(range, bounds) : null;
+
+  function changeMode(next) {
+    setMode(next);
+    // Best effort. A browser that refuses storage still gets the layout it was
+    // just asked for; it only forgets it tomorrow.
+    writeViewMode(next);
+  }
+
+  function changeRange(next) {
+    const clamped = clampRange(next, bounds);
+    setRange(clamped);
+    // Closed here, in the same gesture, rather than in an effect watching the
+    // range: filtering away the day you are reading must not leave the address
+    // pointing at a day that is no longer on the page.
+    if (openDay && !filterDays(days, clamped).some((d) => d.day === openDay)) onToggleDay(null);
+  }
+
+  const dayProps = (day) => ({
+    key: day.day,
+    day,
+    // One at a time, and the URL says which. One day open is enough to show
+    // the shape of the view, and one is also all an address can name, so the
+    // two agree instead of the URL describing a part of what is on screen.
+    onOpenDay: () => onToggleDay(day.day),
+    sharedAxis: resultAxis,
+  });
+  const openDayProps = (day) => ({
+    key: day.day,
+    day,
+    onToggle: () => onToggleDay(null),
+    onOpen,
+    resolveCover,
+    onPlayDay,
+    stitching,
+  });
+
   return (
-    <div className="space-y-3">
-      {resultAxis && days.length > 1 && <SharedScale day={days[0]} axis={resultAxis} />}
-      {days.map((day) => (
-        <DaySection
-          key={day.day}
-          day={day}
-          // One at a time, and the URL says which. One day open is enough to
-          // show the shape of the view — a week of expanded days is the wall
-          // of cards this replaced — and one is also all an address can name,
-          // so the two agree instead of the URL describing a part of what is
-          // on screen.
-          open={day.day === openDay}
-          onToggle={(next) => onToggleDay(next ? day.day : null)}
-          onOpen={onOpen}
-          resolveCover={resolveCover}
-          onPlayDay={onPlayDay}
-          stitching={stitching}
-          sharedAxis={resultAxis}
-        />
-      ))}
+    <div>
+      <DayToolbar
+        mode={mode}
+        onMode={changeMode}
+        offersModes={offersViewChoice(days.length)}
+        range={range}
+        onRange={changeRange}
+        bounds={bounds}
+        total={days.length}
+        shown={shownDays.length}
+      />
+
+      {empty ? (
+        <div className="rounded-xl border border-line bg-surface px-4 py-6 text-center">
+          <SearchX size={18} className="mx-auto mb-2 text-fg-subtle" aria-hidden />
+          <p className="text-small font-semibold text-fg">No days in that range</p>
+          {/* Never "nothing found": this search did find days, just not these.
+              The difference decides whether the operator searches again or
+              reports that the person was not there. */}
+          <p className="mt-1 text-caption text-fg-muted">
+            This search covers {empty.searched.from} to {empty.searched.to}
+            {empty.reach === 'outside'
+              ? ' and never looked at the dates you asked for. Widen the look-back window and search again.'
+              : ', and found nothing between the dates you asked for.'}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {resultAxis && shownDays.length > 1 && <SharedScale day={shownDays[0]} axis={resultAxis} />}
+
+          {mode === GRID && (
+            <div className="space-y-1.5">
+              {shownDays.length > 1 && <DayGridHeader />}
+              {shownDays.map((day) => (day.day === openDay
+                ? <OpenDay {...openDayProps(day)} />
+                : <DayGridRow {...dayProps(day)} />))}
+            </div>
+          )}
+
+          {mode === CARDS && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {shownDays.map((day) => (day.day === openDay
+                // The open day takes the full width of the grid rather than
+                // one cell: it holds the hour ticks, the legend and every stay
+                // in the day, none of which fit a third of a row.
+                ? <div key={day.day} className="sm:col-span-2 xl:col-span-3"><OpenDay {...openDayProps(day)} /></div>
+                : <DayCard {...dayProps(day)} onPlayDay={onPlayDay} stitching={stitching} />))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
