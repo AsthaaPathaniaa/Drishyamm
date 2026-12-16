@@ -43,6 +43,19 @@ export const PRESENCE_GAP_SEC = 300;
 // instead of marking a break in it.
 export const BREAK_GAP_SEC = 60;
 
+// How close two stays on DIFFERENT cameras have to be to be one visit.
+//
+// The service groups by camera before it compares any times
+// (journey/cluster.py: by_camera.setdefault(...) comes first), so two cameras
+// watching one doorway can never report one stay however simultaneous they
+// are. Three visits past two overlapping cameras arrive as six stays, and
+// every total built from them counts the same minutes twice.
+//
+// Five seconds, matching the live timeline's own merge window, so the two
+// views cannot disagree about what one visit is. Two constants for one idea is
+// how they drift apart.
+export const OVERLAP_MERGE_SEC = 5;
+
 // A record is captured, then written to the search index a moment later. Past
 // this much lag the two are different facts worth showing separately: a search
 // run at 14:03 cannot return a 14:02 sighting that lands at 14:06, and an
@@ -145,6 +158,27 @@ export const placeLabel = (site, camera) => (
   site && site !== NO_SITE ? `${site} > ${camera}` : camera
 );
 
+/**
+ * What a stay is called, however many cameras reported it.
+ *
+ * A merged stay that named only the camera whose picture is on screen would
+ * have quietly dropped the other one, which is the single thing a merge must
+ * not do: the operator would have no way to tell a one-camera visit from a
+ * two-camera one, and no way to know the second camera's frames are in the
+ * drawer. Where the cameras share a site the site is said once -- "Lobby >
+ * Front Door + Side Door", not "Lobby > Front Door + Lobby > Side Door".
+ */
+export function stayLabel(block) {
+  const cams = block?.cameras?.length ? block.cameras : null;
+  if (!cams) return placeLabel(block?.site, block?.cameraLabel);
+  if (cams.length === 1) return placeLabel(cams[0].site, cams[0].cameraLabel);
+
+  const sites = new Set(cams.map((c) => c.site));
+  const names = cams.map((c) => c.cameraLabel).join(' + ');
+  if (sites.size === 1) return placeLabel([...sites][0], names);
+  return cams.map((c) => placeLabel(c.site, c.cameraLabel)).join(' + ');
+}
+
 const ms = (iso) => {
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : null;
@@ -200,6 +234,106 @@ export function countBreaks(records, gapSec = BREAK_GAP_SEC) {
     if (times[i] - times[i - 1] > gapSec * 1000) breaks += 1;
   }
   return breaks;
+}
+
+/**
+ * Stays that overlap in time become one stay, whatever camera reported them.
+ *
+ * The defect this exists for: the service files every hit under its camera
+ * before it compares a single timestamp, so two cameras pointed at one
+ * doorway cannot produce one stay however simultaneous they are. An operator
+ * with two cameras saw six stays for three visits, and "Total time seen" --
+ * the stays added up -- reported eight minutes for one four-minute visit.
+ *
+ * Transitive on purpose: A overlaps B, B overlaps C, and all three are one
+ * place even where A and C never touch. Three cameras on one door is a real
+ * arrangement, and merging only in pairs would leave it reading as two.
+ *
+ * What a merged stay must NOT do is hide the evidence it was built from. It
+ * names every camera, pools every record in time order and recounts its
+ * breaks over the pool -- a gap one camera did not see, because the other one
+ * did, was never a break in the visit.
+ *
+ * Never across a day boundary. A stay spanning midnight would undo the
+ * boundary pairing that exists to stop one visit reading as two arrivals, and
+ * there is no real case for it: a visit straddling midnight is already two
+ * stays at ONE camera, which is a different rule.
+ */
+export function mergeOverlapping(blocks, mergeSec = OVERLAP_MERGE_SEC, breakGapSec = BREAK_GAP_SEC) {
+  if (!blocks || blocks.length < 2) return blocks ? [...blocks] : [];
+
+  const ordered = [...blocks].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const groups = [];
+  let group = [ordered[0]];
+  // `reach` is the group's furthest end, not its last member's. Sorting is by
+  // start, so a long stay followed by a short one inside it would otherwise
+  // pull the reach backwards and split a group that is one visit.
+  let reach = ordered[0].endMs;
+
+  for (let i = 1; i < ordered.length; i += 1) {
+    const b = ordered[i];
+    const touches = b.startMs - reach <= mergeSec * 1000;
+    if (touches && dayKey(b.startMs) === dayKey(group[0].startMs)) {
+      group.push(b);
+      reach = Math.max(reach, b.endMs);
+    } else {
+      groups.push(group);
+      group = [b];
+      reach = b.endMs;
+    }
+  }
+  groups.push(group);
+
+  return groups.map((g) => (g.length === 1 ? g[0] : fuse(g, breakGapSec)));
+}
+
+/** One stay out of several that were the same visit. */
+function fuse(group, breakGapSec) {
+  const startMs = Math.min(...group.map((b) => b.startMs));
+  const endMs = Math.max(...group.map((b) => b.endMs));
+  // The cover is the clearest look at the face, which is not necessarily the
+  // camera the merged stay is filed under -- so the two are chosen separately
+  // and the cover carries its own camera's label where it is shown.
+  const best = group.reduce((a, b) => (b.bestSimilarity > a.bestSimilarity ? b : a));
+
+  const cameras = [];
+  for (const b of group) {
+    if (!cameras.some((c) => c.cameraKey === b.cameraKey)) {
+      cameras.push({ cameraKey: b.cameraKey, cameraLabel: b.cameraLabel, site: b.site });
+    }
+  }
+
+  const records = group
+    .flatMap((b) => b.records)
+    .sort((a, b) => (ms(a.occurred_at) ?? 0) - (ms(b.occurred_at) ?? 0));
+
+  return {
+    ...best,
+    // The id must be derived from the group, not borrowed from one member:
+    // an address like /stay/:id has to name the stay that is on screen, and
+    // reusing the cover's id would make two different merges collide the
+    // moment the cover changed.
+    id: group.map((b) => b.id).sort().join('+'),
+    startMs,
+    endMs,
+    durationSec: Math.round((endMs - startMs) / 1000),
+    cameras,
+    // Kept as the cover's, so everything already reading these two fields --
+    // the colour slot, the day legend, the stay row's fallback label -- keeps
+    // working and shows the camera whose picture is on screen.
+    cameraKey: best.cameraKey,
+    cameraLabel: best.cameraLabel,
+    site: best.site,
+    records,
+    candidateCount: group.reduce((n, b) => n + (b.candidateCount ?? 0), 0),
+    breaks: countBreaks(records, breakGapSec),
+    // The earliest save time in the group: the visit became searchable when
+    // its first record did, not when its slowest camera caught up.
+    savedAtMs: group.map((b) => b.savedAtMs).filter((x) => x != null).sort((a, b) => a - b)[0] ?? null,
+    continuesIntoNextDay: group.some((b) => b.continuesIntoNextDay),
+    continuesFromPreviousDay: group.some((b) => b.continuesFromPreviousDay),
+    mergedFrom: group.length,
+  };
 }
 
 /**
@@ -405,6 +539,14 @@ export function buildPresence(
       site: (siteOf ? siteOf(s) : null) || NO_SITE,
       cameraKey: String(s.camera_id),
       cameraLabel: (cameraNameOf ? cameraNameOf(s) : null) || cameraLabelOf(s),
+      // Always a list, even of one. A merged stay names several cameras, and
+      // a consumer that had to check whether the field existed would read the
+      // unmerged case as "no camera" rather than "one camera".
+      cameras: [{
+        cameraKey: String(s.camera_id),
+        cameraLabel: (cameraNameOf ? cameraNameOf(s) : null) || cameraLabelOf(s),
+        site: (siteOf ? siteOf(s) : null) || NO_SITE,
+      }],
       startMs,
       endMs,
       // When the stay's opening record became searchable. null on records
@@ -428,6 +570,14 @@ export function buildPresence(
     };
   });
 
+  // ── One place, however many cameras saw it ──────────────────────────
+  //
+  // Done here, before the day-boundary pairing, the colour slots and the day
+  // grouping, because every one of those counts stays: a merge afterwards
+  // would leave a colour slot for a camera that no longer has a row of its
+  // own, and a day holding two halves of one visit.
+  const merged = mergeOverlapping(blocks, OVERLAP_MERGE_SEC, breakGap);
+
   // The other way a visit meets the boundary: it arrives already split. A query
   // bounded at midnight, or a service that clusters a day at a time, hands back
   // two stays at one camera — one ending just before the line, one starting
@@ -440,7 +590,7 @@ export function buildPresence(
   // exactly as they were, because which of the two days the time belongs to is
   // not ours to decide.
   const byCameraBlocks = new Map();
-  for (const b of blocks) {
+  for (const b of merged) {
     if (!byCameraBlocks.has(b.cameraKey)) byCameraBlocks.set(b.cameraKey, []);
     byCameraBlocks.get(b.cameraKey).push(b);
   }
@@ -462,10 +612,16 @@ export function buildPresence(
   // camera whenever a filter changed the set, so the same door would be a
   // different colour on two searches of the same week.
   const cameraOrder = [];
-  for (const b of [...blocks].sort((x, y) => x.startMs - y.startMs)) {
-    if (!cameraOrder.includes(b.cameraKey)) cameraOrder.push(b.cameraKey);
+  for (const b of [...merged].sort((x, y) => x.startMs - y.startMs)) {
+    for (const c of b.cameras) {
+      if (!cameraOrder.includes(c.cameraKey)) cameraOrder.push(c.cameraKey);
+    }
   }
-  for (const b of blocks) {
+  const slotOf = (key) => {
+    const i = cameraOrder.indexOf(key);
+    return i >= 0 && i < SERIES_SLOTS ? i : -1;
+  };
+  for (const b of merged) {
     const slot = cameraOrder.indexOf(b.cameraKey);
     // -1 is the shared neutral slot. The legend still names the camera and
     // every stay carries it as text, so nothing rests on telling two greys
@@ -478,7 +634,7 @@ export function buildPresence(
   // gate", and that is a sentence about one day across cameras — not a
   // separate history per door, which is what grouping by camera produced.
   const dayMap = new Map();
-  for (const b of blocks) {
+  for (const b of merged) {
     const k = dayKey(b.startMs);
     if (!dayMap.has(k)) dayMap.set(k, []);
     dayMap.get(k).push(b);
@@ -492,19 +648,25 @@ export function buildPresence(
       // legend walks the day in the same direction as the bar.
       const cams = new Map();
       for (const b of ordered) {
-        if (!cams.has(b.cameraKey)) {
-          cams.set(b.cameraKey, {
-            cameraKey: b.cameraKey,
-            cameraLabel: b.cameraLabel,
-            site: b.site,
-            colorIndex: b.colorIndex,
-            stays: 0,
-            seenSec: 0,
-          });
+        for (const c of b.cameras) {
+          if (!cams.has(c.cameraKey)) {
+            cams.set(c.cameraKey, {
+              cameraKey: c.cameraKey,
+              cameraLabel: c.cameraLabel,
+              site: c.site,
+              colorIndex: slotOf(c.cameraKey),
+              stays: 0,
+              seenSec: 0,
+            });
+          }
+          const cam = cams.get(c.cameraKey);
+          cam.stays += 1;
+          // The stay's own duration, not a share of it. Two cameras that
+          // watched the same four minutes each watched four minutes; it is
+          // the DAY total that must not add them twice, and that is taken
+          // from the stays, not from here.
+          cam.seenSec += b.durationSec;
         }
-        const cam = cams.get(b.cameraKey);
-        cam.stays += 1;
-        cam.seenSec += b.durationSec;
       }
       return {
         day,
@@ -526,23 +688,35 @@ export function buildPresence(
 
   return {
     summary: {
-      firstSeenMs: Math.min(...blocks.map((b) => b.startMs)),
-      lastSeenMs: Math.max(...blocks.map((b) => b.endMs)),
+      // Every figure here is taken from `merged`, not from `blocks`. The
+      // difference is the whole point: two cameras on one four-minute visit
+      // arrive as two stays, and `blocks.reduce(... durationSec)` reported
+      // eight minutes for it. The stay count at least looked odd enough to
+      // question; eight minutes just looked like an answer.
+      firstSeenMs: Math.min(...merged.map((b) => b.startMs)),
+      lastSeenMs: Math.max(...merged.map((b) => b.endMs)),
       // First sighting to last, gaps included — NOT time on camera. Kept
       // beside totalSeenSec rather than instead of it: they answer different
       // questions ("how long were they around" against "how long did a camera
       // actually see them"), and the two were showing up in different places
       // on the page, each unlabelled, reading as a contradiction.
       spanSec: Math.round(
-        (Math.max(...blocks.map((b) => b.endMs)) - Math.min(...blocks.map((b) => b.startMs))) / 1000,
+        (Math.max(...merged.map((b) => b.endMs)) - Math.min(...merged.map((b) => b.startMs))) / 1000,
       ),
-      locationCount: new Set(blocks.map((b) => b.cameraKey)).size,
-      siteCount: new Set(blocks.filter((b) => b.site !== NO_SITE).map((b) => b.site)).size,
+      // Cameras, still — one per distinct camera across every merged stay, so
+      // a merge does not make a door disappear from the count. It is called
+      // Locations on screen and it counts cameras, which is honest only while
+      // one camera is one place; the place grouping that would fix that is
+      // chapter 26's change 6 and needs data the product does not hold.
+      locationCount: new Set(merged.flatMap((b) => b.cameras.map((c) => c.cameraKey))).size,
+      siteCount: new Set(
+        merged.flatMap((b) => b.cameras.map((c) => c.site)).filter((x) => x !== NO_SITE),
+      ).size,
       dayCount: days.length,
       // Time the person was actually in view: the stays added up, NOT the span
       // from first to last, which would also count the hours they were away.
-      totalSeenSec: blocks.reduce((n, b) => n + b.durationSec, 0),
-      blockCount: blocks.length,
+      totalSeenSec: merged.reduce((n, b) => n + b.durationSec, 0),
+      blockCount: merged.length,
       recordCount: allRecords.length,
       breakGapSec: breakGap,
       // The slowest any stay in this result took to become searchable. Carried
@@ -550,7 +724,7 @@ export function buildPresence(
       // up without asking the service anything. Null when no record carried a
       // save time, which is why absent is not the same as zero.
       worstSaveDelaySec: (() => {
-        const seen = blocks
+        const seen = merged
           .map((b) => saveDelaySec(b, 0))
           .filter((d) => d != null && d > 0);
         return seen.length ? Math.max(...seen) : null;
@@ -560,7 +734,7 @@ export function buildPresence(
     // One scale for every day, so collapsed rows can be compared. Days are
     // already built, so this is measured off their real blocks and anchors.
     resultAxis: resultAxis(days),
-    blocks,
+    blocks: merged,
     records: allRecords,
   };
 }

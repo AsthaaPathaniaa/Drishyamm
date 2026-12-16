@@ -9,12 +9,23 @@ import { useState } from 'react';
 import { Camera as CameraIcon, ChevronRight, Images, PauseCircle } from 'lucide-react';
 
 import { seriesClass } from './series-color';
-import { NO_SITE, placeLabel, saveDelaySec } from './presence-model';
+import { NO_SITE, saveDelaySec, stayLabel } from './presence-model';
 import { secondsToHuman, shortTime } from '../time-format';
 
 export default function StayRow({ block, cover, onOpen }) {
   const [imgState, setImgState] = useState(cover ? 'loading' : 'none');
   const pct = Math.round((block.bestSimilarity || 0) * 100);
+  // Always a list, even of one: buildPresence gives every stay a `cameras`
+  // array, and the fallback is only for a block built elsewhere.
+  const cameras = block.cameras?.length
+    ? block.cameras
+    : [{ cameraKey: block.cameraKey, cameraLabel: block.cameraLabel, site: block.site }];
+  // One site said once when the cameras share it; each named when they do not,
+  // because then the site is the thing that distinguishes them.
+  const sites = [...new Set(cameras.map((c) => c.site))];
+  const siteLine = sites.length === 1
+    ? (sites[0] === NO_SITE ? 'not in a camera group' : sites[0])
+    : sites.map((x) => (x === NO_SITE ? 'no group' : x)).join(' + ');
   const startIso = new Date(block.startMs).toISOString();
   const endIso = new Date(block.endMs).toISOString();
   // A stay built from one frame has no measurable length. Saying "0s" invites
@@ -31,7 +42,7 @@ export default function StayRow({ block, cover, onOpen }) {
       type="button"
       onClick={() => onOpen(block)}
       aria-label={
-        `${placeLabel(block.site, block.cameraLabel)}, ${shortTime(startIso)} to ${shortTime(endIso)}, ${length}.`
+        `${stayLabel(block)}, ${shortTime(startIso)} to ${shortTime(endIso)}, ${length}.`
         + (savedIso ? ` Captured ${shortTime(startIso)}, searchable from ${shortTime(savedIso)}.` : '')
         + ' Open the frames for this stay.'
       }
@@ -70,10 +81,24 @@ export default function StayRow({ block, cover, onOpen }) {
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-2">
           <span className={`h-2.5 w-2.5 flex-none rounded-sm ${seriesClass(block.colorIndex)}`} aria-hidden />
-          <span className="truncate text-body font-semibold text-fg">{block.cameraLabel}</span>
+          {/* Every camera that saw this visit, not just the one whose crop is
+              on the left. A merged stay naming one camera would hide that the
+              other one's frames are in the drawer. */}
+          <span className="truncate text-body font-semibold text-fg">
+            {cameras.map((c) => c.cameraLabel).join(' + ')}
+          </span>
+          {cameras.length > 1 && (
+            <span
+              className="flex-none rounded-full border border-line bg-surface-sunken px-1.5 py-0.5 text-micro font-semibold text-fg-muted"
+              title={'Two or more cameras saw this person at the same time, so this is one visit '
+                   + 'rather than one stay each. Their frames are pooled in the drawer.'}
+            >
+              {cameras.length} cameras
+            </span>
+          )}
         </span>
         <span className="mt-0.5 block truncate text-caption text-fg-muted">
-          {block.site === NO_SITE ? 'not in a camera group' : block.site} · {pct}% match
+          {siteLine} · {pct}% match
         </span>
         {savedIso && (
           <span

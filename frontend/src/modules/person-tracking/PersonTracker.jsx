@@ -1748,9 +1748,14 @@ export default function PersonTracker() {
             <div className="mb-3 flex items-start gap-2 rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-body text-warning-ink">
               <AlertTriangle size={16} className="mt-0.5 flex-none" />
               <span>
+                {/* "of N stays" would be the wrong unit now. total_blocks counts
+                    what the SERVICE returned, one per camera, and the rows
+                    below are merged — a visit two cameras saw is two there and
+                    one here. Counting them in camera sightings is a thing the
+                    service and the page still agree about. */}
                 {blocksTruncated
                   ? `Showing the first ${searchResult.blocks.length.toLocaleString()} of ` +
-                    `${searchResult.total_blocks.toLocaleString()} stays.`
+                    `${searchResult.total_blocks.toLocaleString()} camera sightings.`
                   : `Showing the ${SEARCH_RESULT_CAP.toLocaleString()} best matches.`}
                 {' '}Narrow the time window or cameras for a complete day.
               </span>

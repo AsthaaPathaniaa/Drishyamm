@@ -21,6 +21,8 @@ import {
   dayKey,
   dayStartMs,
   hoursIntoDay,
+  mergeOverlapping,
+  OVERLAP_MERGE_SEC,
   sampleFilmstrip,
   saveDelaySec,
   windowEdge,
@@ -356,7 +358,9 @@ test("a day's stays read in the order they happened, across cameras", () => {
 });
 
 test('a camera with no site still names its stays, and the site count ignores it', () => {
-  const recs = [cand(DAY_START, { cam: 'cam-a' }), cand(DAY_START, { cam: 'cam-b' })];
+  // An hour apart, so these are two stays and not one visit two cameras saw:
+  // this test is about sites, and overlap has its own.
+  const recs = [cand(DAY_START, { cam: 'cam-a' }), cand(DAY_START + 3_600_000, { cam: 'cam-b' })];
   const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {
     siteOf: (s) => (s.camera_code === 'DOOR-02' ? 'Warehouse' : null),
   });
@@ -882,4 +886,168 @@ test('a result where nothing recorded a save time reports no delay rather than z
   const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
   assert.equal(model.summary.worstSaveDelaySec, null,
     'absent is not the same as instant');
+});
+
+// ── one place, however many cameras saw it ───────────────────────────────
+//
+// The premise, asserted first because everything below is only interesting
+// while it holds: the service groups by camera BEFORE it compares any time
+// (journey/cluster.py, by_camera.setdefault), so two cameras watching one
+// doorway hand back two stays for one visit and no amount of correct
+// clustering downstream can put them back together.
+
+test('the premise: the service reports one visit twice when two cameras see it', () => {
+  // One person, in view of both cameras, for the same four minutes.
+  const recs = [];
+  for (let i = 0; i <= 4; i += 1) {
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-a' }));
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-b', sim: 0.9 }));
+  }
+  const stays = collapse(recs, PRESENCE_GAP_SEC);
+  assert.equal(stays.length, 2, 'the service really does report this as two stays');
+});
+
+test('two cameras over the same minutes are one stay naming both', () => {
+  const recs = [];
+  for (let i = 0; i <= 4; i += 1) {
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-a' }));
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-b', sim: 0.9 }));
+  }
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+
+  assert.equal(model.summary.blockCount, 1, 'one visit is one stay');
+  const stay = model.blocks[0];
+  assert.deepEqual(
+    stay.cameras.map((c) => c.cameraLabel).sort(),
+    ['Back Door', 'Main Gate'],
+    'a merged stay names every camera that saw it',
+  );
+  // The clearest face wins the cover, and it is cam-b here (0.9 against 0.5).
+  assert.equal(stay.cameraLabel, 'Back Door');
+  assert.equal(stay.records.length, recs.length, 'no camera\u2019s records are dropped');
+  // In time order across both cameras, not one camera\u2019s then the other\u2019s.
+  const times = stay.records.map((r) => Date.parse(r.occurred_at));
+  assert.deepEqual(times, [...times].sort((a, b) => a - b));
+});
+
+test('total time seen counts the minutes once, not once per camera', () => {
+  const recs = [];
+  for (let i = 0; i <= 4; i += 1) {
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-a' }));
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-b' }));
+  }
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  // Four minutes of visit. Before the merge this reported eight.
+  assert.equal(model.summary.totalSeenSec, 240);
+  assert.equal(model.summary.spanSec, 240, 'the span was always right and must stay right');
+});
+
+test('three cameras on one door merge transitively, even where the ends do not touch', () => {
+  // A 09:00-09:04, B 09:03-09:07, C 09:06-09:10. A and C never overlap.
+  const recs = [];
+  for (let i = 0; i <= 4; i += 1) recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-a' }));
+  for (let i = 3; i <= 7; i += 1) recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-b' }));
+  for (let i = 6; i <= 10; i += 1) recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-c' }));
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.equal(model.summary.blockCount, 1);
+  assert.equal(model.blocks[0].cameras.length, 3);
+  assert.equal(model.summary.totalSeenSec, 600, 'ten minutes, not eighteen');
+});
+
+test('genuine returns are left alone: a real gap is still two stays', () => {
+  const recs = [
+    cand(DAY_START, { cam: 'cam-a' }),
+    cand(DAY_START + 60_000, { cam: 'cam-a' }),
+    cand(DAY_START + 3 * 3_600_000, { cam: 'cam-b' }),
+    cand(DAY_START + 3 * 3_600_000 + 60_000, { cam: 'cam-b' }),
+  ];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.equal(model.summary.blockCount, 2, 'leaving and coming back is two stays');
+  assert.equal(model.summary.totalSeenSec, 120);
+});
+
+test('every camera keeps its place in the day legend after a merge', () => {
+  // The merge must not hide evidence. A camera that never wins the cover
+  // still watched the day and still belongs in its legend, with a colour.
+  const recs = [];
+  for (let i = 0; i <= 4; i += 1) {
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-a' }));
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-b', sim: 0.9 }));
+  }
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  const legend = model.days[0].cameras;
+  assert.equal(legend.length, 2);
+  assert.deepEqual(legend.map((c) => c.cameraLabel).sort(), ['Back Door', 'Main Gate']);
+  assert.deepEqual(legend.map((c) => c.colorIndex).sort(), [0, 1], 'each gets its own colour');
+  assert.equal(model.summary.locationCount, 2, 'a merge does not make a camera disappear');
+});
+
+test('a merged stay has an id of its own, not one borrowed from its cover', () => {
+  // /stay/:id has to name the stay on screen. Borrowing the cover's id would
+  // make two merges collide the moment the clearest face changed camera.
+  const recs = [];
+  for (let i = 0; i <= 4; i += 1) {
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-a' }));
+    recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-b', sim: 0.9 }));
+  }
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  const stay = model.blocks[0];
+  assert.match(stay.id, /\+/, 'the id names every stay it was built from');
+  assert.equal(stay.mergedFrom, 2);
+});
+
+test('a gap one camera did not see is not a break, because the other camera did', () => {
+  // cam-a goes quiet for two minutes -- longer than BREAK_GAP_SEC -- while
+  // cam-b has the person in view throughout. Counting breaks on cam-a alone
+  // would report an absence that never happened.
+  const recs = [];
+  recs.push(cand(DAY_START, { cam: 'cam-a' }));
+  recs.push(cand(DAY_START + 180_000, { cam: 'cam-a' }));
+  for (let i = 0; i <= 3; i += 1) recs.push(cand(DAY_START + i * 60_000, { cam: 'cam-b' }));
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  assert.equal(model.summary.blockCount, 1);
+  assert.equal(model.blocks[0].breaks, 0, 'the pooled records have no gap over the threshold');
+});
+
+test('mergeOverlapping never joins two stays that start on different days', () => {
+  // One ends at 23:59:58, the next starts at 00:00:01 -- three seconds apart,
+  // well inside the merge window, and on opposite sides of midnight. Merging
+  // them would file one stay under the 5th and leave the 6th with nothing,
+  // which is a day quietly deleted from the result.
+  const a0 = new Date(2026, 10, 5, 23, 59, 50).getTime();
+  const b0 = new Date(2026, 10, 6, 0, 0, 1).getTime();
+  const blocks = [
+    { id: 'a', startMs: a0, endMs: a0 + 8_000, durationSec: 8,
+      cameraKey: 'cam-a', cameraLabel: 'A', site: NO_SITE, bestSimilarity: 0.5,
+      cameras: [{ cameraKey: 'cam-a', cameraLabel: 'A', site: NO_SITE }], records: [] },
+    { id: 'b', startMs: b0, endMs: b0 + 29_000, durationSec: 29,
+      cameraKey: 'cam-b', cameraLabel: 'B', site: NO_SITE, bestSimilarity: 0.9,
+      cameras: [{ cameraKey: 'cam-b', cameraLabel: 'B', site: NO_SITE }], records: [] },
+  ];
+  assert.equal(mergeOverlapping(blocks).length, 2);
+  // Same two stays an hour into one day DO merge: it is the date that stops
+  // them, not the closeness.
+  const sameDay = blocks.map((b, i) => ({ ...b, startMs: DAY_START + i * 9_000, endMs: DAY_START + i * 9_000 + 8_000 }));
+  assert.equal(mergeOverlapping(sameDay).length, 1);
+});
+
+test('a long stay with a short one inside it stays one group', () => {
+  // Sorted by start, the short stay ends first. Taking the reach from the
+  // LAST member rather than the furthest end would end the group here and
+  // split one visit in two.
+  const base = DAY_START;
+  const blocks = [
+    { id: 'long', startMs: base, endMs: base + 600_000, durationSec: 600,
+      cameraKey: 'cam-a', cameraLabel: 'A', site: NO_SITE, bestSimilarity: 0.9,
+      cameras: [{ cameraKey: 'cam-a', cameraLabel: 'A', site: NO_SITE }], records: [] },
+    { id: 'short', startMs: base + 60_000, endMs: base + 120_000, durationSec: 60,
+      cameraKey: 'cam-b', cameraLabel: 'B', site: NO_SITE, bestSimilarity: 0.5,
+      cameras: [{ cameraKey: 'cam-b', cameraLabel: 'B', site: NO_SITE }], records: [] },
+    { id: 'tail', startMs: base + 601_000, endMs: base + 660_000, durationSec: 59,
+      cameraKey: 'cam-c', cameraLabel: 'C', site: NO_SITE, bestSimilarity: 0.4,
+      cameras: [{ cameraKey: 'cam-c', cameraLabel: 'C', site: NO_SITE }], records: [] },
+  ];
+  const out = mergeOverlapping(blocks);
+  assert.equal(out.length, 1, 'all three are one visit');
+  assert.equal(out[0].durationSec, 660);
 });

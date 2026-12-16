@@ -24,14 +24,14 @@
 //              shared range would waste the space it was opened for.
 import { CalendarDays, ChevronDown, ChevronRight, Film } from 'lucide-react';
 
-import { NO_SITE, axisForDay, placeLabel } from './presence-model';
+import { NO_SITE, axisForDay, stayLabel } from './presence-model';
 import { seriesClass } from './series-color';
 import StayRow from './StayRow';
 import { secondsToHuman, shortDay, shortTime } from '../time-format';
 
 const HOUR_MS = 3600_000;
 
-const stopLabel = (b) => placeLabel(b.site, b.cameraLabel);
+const stopLabel = (b) => stayLabel(b);
 
 // Hour ticks across the axis, thinned so a long day's labels do not collide.
 function hourTicks(axis) {
