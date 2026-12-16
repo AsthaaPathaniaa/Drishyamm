@@ -82,6 +82,8 @@ import {
 } from './day-route';
 import { ConfirmDialog } from '@/core/ui/confirm-dialog';
 import PresenceSummary from './presence/PresenceSummary';
+import { cameraCoverage, coverageNotice } from './camera-coverage.js';
+import CoverageNotice from './presence/CoverageNotice';
 import DayTimeline from './presence/DayTimeline';
 import DayPanel from './presence/DayPanel';
 import StopPhoto from './presence/StopPhoto';
@@ -438,6 +440,18 @@ export default function PersonTracker() {
             code: c.monitorId || c.code || '',
             // ON for person tracking unless journeyMapping is explicitly false.
             enabled: (c.ai?.journeyMapping ?? c.journeyMapping) !== false,
+            // Carried for the coverage line, which has to say WHY a camera
+            // could not have answered, not just that it could not. Each is
+            // left undefined when the payload did not send it: an unknown
+            // switch must never be reported as an off one.
+            faceOn: c.ai?.faceRecognition,
+            // Needed to link a named camera to its own switches: /ai-feed is
+            // keyed by monitorId, not by the camera's database id.
+            monitorId: c.monitorId || c.code || null,
+            aiOn: c.ai?.enabled,
+            // Whether the pipeline is up RIGHT NOW. Reported as such and never
+            // concluded from -- see camera-coverage.js on certain vs current.
+            running: c.runtime?.running,
           }))
           .filter((c) => c.id);
         if (alive) setCameras(list);
@@ -1011,6 +1025,14 @@ export default function PersonTracker() {
     () => presence?.days.find((d) => d.day === shown.day) ?? null,
     [presence, shown.day],
   );
+  // How much of the estate the result is out of. Not shown in demo mode: the
+  // demo's stops are fixtures and the camera list is this operator's real
+  // one, so comparing them would report a coverage gap that does not exist.
+  const coverage = useMemo(() => {
+    if (demoMode || !presence) return null;
+    const seen = new Set(presence.days.flatMap((d) => d.cameras.map((c) => c.cameraKey)));
+    return coverageNotice(cameraCoverage(cameras, seen));
+  }, [demoMode, presence, cameras]);
   // One line about a link that could not be fully honoured, derived rather
   // than stored: it has to disappear the moment the ask becomes answerable —
   // the search lands, or the operator opens a day themselves — and a piece of
@@ -1822,6 +1844,10 @@ export default function PersonTracker() {
                 demoMode={demoMode}
                 edge={windowEdgeNotice}
               />
+              {/* 1b — and how much of the estate those numbers are out of.
+                  Under the figures because it qualifies them, not beside the
+                  days, which it is not about. */}
+              <CoverageNotice notice={coverage} />
               {/* 2 and 3 — a day at a time: one bar carrying every camera, then
                   the stays in the order they happened */}
               <DayTimeline
