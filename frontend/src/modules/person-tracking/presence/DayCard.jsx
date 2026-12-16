@@ -20,7 +20,7 @@ import { stayLabel } from './presence-model';
 import { seriesClass } from './series-color';
 import { secondsToHuman, shortDay, shortTime } from '../time-format';
 
-export default function DayCard({ day, onOpenDay, onPlayDay, stitching, sharedAxis }) {
+export default function DayCard({ day, onOpenDay, onPlayDay, stitching, sharedAxis, selected = false }) {
   const stays = day.blocks.length;
   const first = new Date(day.blocks[0].startMs).toISOString();
   const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
@@ -39,7 +39,11 @@ export default function DayCard({ day, onOpenDay, onPlayDay, stitching, sharedAx
     // and a button inside a button is invalid markup that browsers resolve by
     // dropping one of the two click targets -- usually the inner one, the one
     // that was aimed at.
-    <article className="group relative flex flex-col gap-3 rounded-xl border border-line bg-surface p-4 transition focus-within:border-brand-line hover:border-brand-line">
+    <article
+      className={`group relative flex flex-col gap-3 rounded-xl border bg-surface p-4 transition focus-within:border-brand-line hover:border-brand-line ${
+        selected ? 'border-brand ring-2 ring-brand/30' : 'border-line'
+      }`}
+    >
       <header className="flex items-start gap-2">
         <CalendarDays size={15} className="mt-0.5 flex-none text-brand" aria-hidden />
         <div className="min-w-0">
@@ -47,7 +51,8 @@ export default function DayCard({ day, onOpenDay, onPlayDay, stitching, sharedAx
             <button
               type="button"
               onClick={() => onOpenDay(day)}
-              aria-label={`Open ${shortDay(day.startMs)} — ${meta}${crossing ? ` — ${crossing}` : ''}`}
+              aria-current={selected ? 'true' : undefined}
+              aria-label={`${selected ? 'Showing' : 'Open'} ${shortDay(day.startMs)} — ${meta}${crossing ? ` — ${crossing}` : ''}`}
               // Stretched over the card so the whole thing is the hit area,
               // while the real control stays one focusable link to one day.
               className="text-left after:absolute after:inset-0 after:rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"

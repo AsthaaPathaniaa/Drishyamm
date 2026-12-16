@@ -34,7 +34,7 @@ export function DayGridHeader() {
   );
 }
 
-export default function DayGridRow({ day, onOpenDay, sharedAxis }) {
+export default function DayGridRow({ day, onOpenDay, sharedAxis, selected = false }) {
   const stays = day.blocks.length;
   const first = new Date(day.blocks[0].startMs).toISOString();
   const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
@@ -50,8 +50,11 @@ export default function DayGridRow({ day, onOpenDay, sharedAxis }) {
     <button
       type="button"
       onClick={() => onOpenDay(day)}
-      aria-label={`Open ${shortDay(day.startMs)} — ${meta}${crossing ? ` — ${crossing}` : ''}`}
-      className={`${COLS} w-full items-center rounded-lg border border-line bg-surface px-4 py-2.5 text-left transition hover:border-brand-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand`}
+      aria-current={selected ? 'true' : undefined}
+      aria-label={`${selected ? 'Showing' : 'Open'} ${shortDay(day.startMs)} — ${meta}${crossing ? ` — ${crossing}` : ''}`}
+      className={`${COLS} w-full items-center rounded-lg border bg-surface px-4 py-2.5 text-left transition hover:border-brand-line focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand ${
+        selected ? 'border-brand ring-2 ring-brand/30' : 'border-line'
+      }`}
     >
       <span className="min-w-0">
         <span className="block truncate text-small font-semibold text-fg">{shortDay(day.startMs)}</span>

@@ -83,7 +83,7 @@ import {
 import { ConfirmDialog } from '@/core/ui/confirm-dialog';
 import PresenceSummary from './presence/PresenceSummary';
 import DayTimeline from './presence/DayTimeline';
-import BlockDrawer from './presence/BlockDrawer';
+import DayPanel from './presence/DayPanel';
 import RawRecords from './presence/RawRecords';
 import { formatTime, secondsToHuman, shortTime } from './time-format';
 
@@ -1002,6 +1002,14 @@ export default function PersonTracker() {
     () => presence?.blocks.find((b) => b.id === shown.stay) ?? null,
     [presence, shown.stay],
   );
+  // The day the panel is showing. Found by key rather than held in state: the
+  // address is the one answer to "which day is open", and a filtered-away or
+  // mistyped day resolves to null here instead of to a panel with nothing in
+  // it.
+  const openDayData = useMemo(
+    () => presence?.days.find((d) => d.day === shown.day) ?? null,
+    [presence, shown.day],
+  );
   // One line about a link that could not be fully honoured, derived rather
   // than stored: it has to disappear the moment the ask becomes answerable —
   // the search lands, or the operator opens a day themselves — and a piece of
@@ -1048,6 +1056,13 @@ export default function PersonTracker() {
     }
     navigate(dayPath(askedRef.current.day), { replace: true });
   }, [navigate]);
+
+  // Closing the panel leaves the day entirely, from either level. The X and
+  // Escape mean "I am done with this day"; the back arrow is the one gesture
+  // that means "up a level", and it is a separate control for exactly that
+  // reason. So closing from a stay drops the stay AND the day in one
+  // navigation, rather than making the operator dismiss the same panel twice.
+  const closePanel = useCallback(() => { navigate(dayPath(null)); }, [navigate]);
 
   // Demo crops are inline data URIs; real ones resolve through the backend's
   // snapshot proxy.
@@ -1815,8 +1830,6 @@ export default function PersonTracker() {
                 resultAxis={presence.resultAxis}
                 openDay={shown.day}
                 onToggleDay={showDay}
-                onOpen={openStay}
-                resolveCover={resolveCover}
                 onPlayDay={playDayClip}
                 stitching={phase === 'stitching'}
               />
@@ -1852,13 +1865,16 @@ export default function PersonTracker() {
         }}
       />
 
-      {/* 4 — the frames behind one stay */}
-      <BlockDrawer
+      {/* 3 and 4 — one day, and one stay inside it, in one panel */}
+      <DayPanel
+        day={openDayData}
         block={openBlock}
-        open={!!openBlock}
-        onClose={closeStay}
+        onClose={closePanel}
+        onBackToDay={closeStay}
+        onOpenStay={openStay}
         resolveCover={resolveCover}
         resolveFrame={resolveFrame}
+        onPlayDay={playDayClip}
         onPlayClip={playBlockClip}
         stitching={phase === 'stitching'}
       />
