@@ -36,6 +36,7 @@ import DayGridRow, { DayGridHeader } from './DayGrid';
 import DayToolbar from './DayToolbar';
 import { axisForDay } from './presence-model';
 import { clampRange, dayBounds, emptyFilterNotice, filterDays } from '../day-filter.js';
+import { DEFAULT_SORT, nextSort, sortDays } from '../day-sort.js';
 import { CARDS, GRID, offersViewChoice, readViewMode, writeViewMode } from '../day-view-mode.js';
 import { shortTime } from '../time-format';
 
@@ -71,9 +72,15 @@ export default function DayTimeline({
   // synchronous and this component re-renders on every day that is opened.
   const [mode, setMode] = useState(readViewMode);
   const [range, setRange] = useState({ from: null, to: null });
+  // Not persisted, unlike the layout: the order is a question about this
+  // result ("which of these days was longest"), and the next search is a
+  // different set of days that the last question need not be asked of.
+  const [sort, setSort] = useState(DEFAULT_SORT);
 
   const bounds = dayBounds(days);
-  const shownDays = filterDays(days, range);
+  // Filter, then order: the count beside the control says how many days are
+  // shown, and ordering cannot change that number.
+  const shownDays = sortDays(filterDays(days, range), sort);
   const empty = shownDays.length === 0 ? emptyFilterNotice(range, bounds) : null;
 
   function changeMode(next) {
@@ -81,6 +88,13 @@ export default function DayTimeline({
     // Best effort. A browser that refuses storage still gets the layout it was
     // just asked for; it only forgets it tomorrow.
     writeViewMode(next);
+  }
+
+  // The open day stays open and simply moves: the order is how the list is
+  // read, not what is in it, so re-ordering must never close what is being
+  // looked at the way filtering has to.
+  function changeSort(key) {
+    setSort((now) => nextSort(now, key));
   }
 
   function changeRange(next) {
@@ -116,6 +130,9 @@ export default function DayTimeline({
         bounds={bounds}
         total={days.length}
         shown={shownDays.length}
+        sort={sort}
+        onSort={changeSort}
+        offersSort={days.length > 1}
       />
 
       {empty ? (
@@ -134,11 +151,15 @@ export default function DayTimeline({
         </div>
       ) : (
         <div className="space-y-3">
-          {resultAxis && shownDays.length > 1 && <SharedScale day={shownDays[0]} axis={resultAxis} />}
+          {/* Anchored on the result's first day, not the list's: the sort
+              decides which day is drawn first, and the scale it is drawn on
+              must not move when the operator reorders the list. Only the clock
+              times are shown, which are the same for any day on this axis. */}
+          {resultAxis && shownDays.length > 1 && <SharedScale day={days[0]} axis={resultAxis} />}
 
           {mode === GRID && (
             <div className="space-y-1.5">
-              {shownDays.length > 1 && <DayGridHeader />}
+              {shownDays.length > 1 && <DayGridHeader sort={sort} />}
               {shownDays.map((day) => <DayGridRow {...dayProps(day)} />)}
             </div>
           )}

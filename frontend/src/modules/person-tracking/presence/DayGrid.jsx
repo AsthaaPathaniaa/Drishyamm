@@ -13,7 +13,10 @@
  * in it -- a screen reader reading the headings as well would hear the column
  * names once and then no longer know which cell it was in.
  */
+import { ArrowDown, ArrowUp } from 'lucide-react';
+
 import DayBar from './DayBar';
+import { ASC, BY_CAMERAS, BY_DAY, BY_SEEN, BY_STAYS } from '../day-sort.js';
 import { seriesClass } from './series-color';
 import { secondsToHuman, shortDay, shortTime } from '../time-format';
 
@@ -21,13 +24,33 @@ import { secondsToHuman, shortDay, shortTime } from '../time-format';
 // columns drift apart, which is the only thing this layout is for.
 const COLS = 'grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 sm:grid-cols-[minmax(7rem,1.1fr)_5rem_4rem_5rem_minmax(8rem,1.3fr)] sm:gap-x-4';
 
-export function DayGridHeader() {
+/**
+ * The headings mark which column the list is ordered by; they are not the
+ * control that orders it. That lives in the toolbar, which is reachable at
+ * every width and in both layouts -- these headings disappear below `sm`, and
+ * a focusable button inside an aria-hidden row is hidden from a screen reader
+ * while still catching its Tab key, which is worse than having no button.
+ */
+function Marker({ sort, col }) {
+  if (sort?.key !== col) return null;
+  const Arrow = sort.dir === ASC ? ArrowUp : ArrowDown;
+  return <Arrow size={10} className="ml-0.5 inline-block align-middle text-brand" />;
+}
+
+export function DayGridHeader({ sort }) {
+  const on = (col) => (sort?.key === col ? 'text-brand' : undefined);
   return (
     <div aria-hidden className={`${COLS} px-4 pb-1 text-micro uppercase tracking-wide text-fg-subtle`}>
-      <span>Day</span>
-      <span className="hidden text-right sm:block">Seen</span>
-      <span className="hidden text-right sm:block">Stays</span>
-      <span className="hidden text-right sm:block">Cameras</span>
+      <span className={on(BY_DAY)}>Day<Marker sort={sort} col={BY_DAY} /></span>
+      <span className={`hidden text-right sm:block ${on(BY_SEEN) ?? ''}`}>
+        Seen<Marker sort={sort} col={BY_SEEN} />
+      </span>
+      <span className={`hidden text-right sm:block ${on(BY_STAYS) ?? ''}`}>
+        Stays<Marker sort={sort} col={BY_STAYS} />
+      </span>
+      <span className={`hidden text-right sm:block ${on(BY_CAMERAS) ?? ''}`}>
+        Cameras<Marker sort={sort} col={BY_CAMERAS} />
+      </span>
       <span className="hidden sm:block">When, on the shared scale</span>
       <span className="sm:hidden" aria-hidden />
     </div>
