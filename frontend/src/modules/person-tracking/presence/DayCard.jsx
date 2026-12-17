@@ -24,13 +24,13 @@ export default function DayCard({ day, onOpenDay, onPlayDay, stitching, sharedAx
   const stays = day.blocks.length;
   const first = new Date(day.blocks[0].startMs).toISOString();
   const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
-  // Said on the card, because the times alone cannot say it: a stay listed as
-  // ending 00:20 under Monday ended on Tuesday.
+  // Said on the card, because the times alone cannot say it: an appearance
+  // listed as ending 00:20 under Monday ended on Tuesday.
   const crossing = [
     day.continuesFromPreviousDay && 'carries on from the day before',
     day.continuesIntoNextDay && 'runs past midnight',
   ].filter(Boolean).join(' · ');
-  const meta = `${stays} stay${stays === 1 ? '' : 's'} · ${day.cameras.length} camera${
+  const meta = `${stays} appearance${stays === 1 ? '' : 's'} · ${day.cameras.length} camera${
     day.cameras.length === 1 ? '' : 's'
   } · ${secondsToHuman(day.seenSec)} seen · ${shortTime(first)} to ${shortTime(last)}`;
 
@@ -76,7 +76,7 @@ export default function DayCard({ day, onOpenDay, onPlayDay, stitching, sharedAx
       <DayBar day={day} compact sharedAxis={sharedAxis} />
 
       <p className="text-caption text-fg-muted">
-        {stays} stay{stays === 1 ? '' : 's'} · {day.cameras.length} camera
+        {stays} appearance{stays === 1 ? '' : 's'} · {day.cameras.length} camera
         {day.cameras.length === 1 ? '' : 's'}
       </p>
 

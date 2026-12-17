@@ -60,16 +60,17 @@ export default function RawRecords({ records, capped, trimmed = false, totalMatc
             <Table2 size={16} className="text-fg-subtle" /> All records
           </DialogTitle>
           <DialogDescription>
-            Every frame this search matched, in the order they happened — the rows the stays on the
-            page were built from. {countLabel}.
+            Every frame this search matched, in the order they happened — the rows the appearances
+            on the page were built from. {countLabel}.
           </DialogDescription>
         </DialogHeader>
 
         {/* Two different shortfalls, and an investigator needs to tell them
-            apart. `capped` means the window was not fully searched, so a stay
-            could be missing from the timeline on the page. `trimmed` means
-            every stay is there and only these frame-level rows were sampled
-            down — nothing is missing, so it must not read like a warning. */}
+            apart. `capped` means the window was not fully searched, so an
+            appearance could be missing from the timeline on the page.
+            `trimmed` means every appearance is there and only these
+            frame-level rows were sampled down — nothing is missing, so it
+            must not read like a warning. */}
         {capped && (
           <p className="border-b border-warning-line bg-warning-soft px-5 py-2 text-small text-warning-ink">
             The search hit its limit, so these {records.length.toLocaleString()} records are the
@@ -80,7 +81,7 @@ export default function RawRecords({ records, capped, trimmed = false, totalMatc
         {!capped && trimmed && (
           <p className="border-b border-line-subtle bg-surface-sunken px-5 py-2 text-small text-fg-muted">
             Showing {records.length.toLocaleString()} of {totalMatched.toLocaleString()} records,
-            spread evenly across each stay. Every stay on the page is complete — only this
+            spread evenly across each appearance. Every appearance on the page is complete — only this
             frame-by-frame list is a sample. Search a single day to see all of its records.
           </p>
         )}
