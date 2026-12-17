@@ -278,37 +278,73 @@ const STEP_ICON = {
  * current but NOT busy keeps its icon: it is waiting for the operator, and a
  * spinner there would tell them to wait for something waiting for them.
  */
-function StepMark({ state }) {
-  if (state.status === DONE) return <Check size={16} />;
-  if (state.busy) return <Loader2 size={16} className="animate-spin" />;
+function StepMark({ state, size = 16 }) {
+  if (state.status === DONE) return <Check size={size} />;
+  if (state.busy) return <Loader2 size={size} className="animate-spin" />;
   const Icon = STEP_ICON[state.key];
-  return <Icon size={16} />;
+  return <Icon size={size} />;
 }
 
-function Stepper({ states }) {
+/**
+ * The rail.
+ *
+ * ── Why there is a compact variant ──────────────────────────────────────
+ *
+ * The full rail is the form page's. The results page gets the compact one, and
+ * it has to be compact for the reason the rail was taken off that page in the
+ * first place (see the note above the form's header): what pushed the sightings
+ * below the fold was the form's furniture — a title, the demo and clear
+ * controls, and a rail with four labels under it. The objection was to the
+ * height, not to the rail, so the fix is to cost almost none: smaller circles,
+ * one label instead of four, and no notes.
+ *
+ * Without it, Render and Result could never go from grey to lit. Stitching and
+ * the finished video both happen on the results page, so a rail that is only
+ * ever on the form page shows two steps that advance and two that are painted
+ * on — and an operator who waits through a render watching a grey "Render"
+ * step learns that the rail does not mean anything.
+ *
+ * ── Why the compact one drops the notes ─────────────────────────────────
+ *
+ * Everything they would say is already on the results page, next to the thing
+ * it is about: "Rendering video" against the render panel's own bar, message
+ * and percentage, and the live status against the LIVE banner. Repeating
+ * either a few pixels away is the same fact twice on one screen, which is how
+ * the heading above it came to be two headings.
+ */
+function Stepper({ states, compact = false }) {
+  const dot = compact ? 'h-7 w-7' : 'h-9 w-9';
   return (
-    <ol className="mb-6 flex items-center">
+    <ol className={`flex items-center ${compact ? '' : 'mb-6'}`}>
       {states.map((s, i) => {
+        const current = s.status === CURRENT;
+        // Compact shows the name of the step the operator is on and no other.
+        // Four labels is the width the compact rail exists to not spend, and
+        // the three it drops are the ones they are not waiting on.
+        const showsLabel = !compact || current;
         return (
           <Fragment key={s.key}>
-            {/* aria-current is the only thing that told a screen reader which
-                step is the operator's; the old rail carried colour and nothing
-                else, so the whole indicator was invisible without sight. */}
-            <li className="flex items-center gap-2.5" aria-current={s.status === CURRENT ? 'step' : undefined}>
+            {/* aria-current is the only thing that tells a screen reader which
+                step is the operator's; the old rail carried status in colour
+                and nothing else, so the whole indicator was invisible without
+                sight. The label is hidden from sight in compact mode but never
+                from the accessibility tree — sr-only, not removed, or the rail
+                would announce four unnamed steps. */}
+            <li className="flex items-center gap-2.5" aria-current={current ? 'step' : undefined}>
               <span
-                className={`flex h-9 w-9 flex-none items-center justify-center rounded-full text-small font-bold ring-1 transition ${
-                  s.status === CURRENT
+                className={`flex ${dot} flex-none items-center justify-center rounded-full text-small font-bold ring-1 transition ${
+                  current
                     ? 'bg-linear-to-br from-brand to-brand-active text-white shadow-md shadow-brand/20 ring-transparent'
                     : s.status === DONE
                     ? 'bg-linear-to-br from-brand to-brand-active text-white ring-transparent'
                     : 'bg-surface text-fg-subtle ring-line'
                 }`}
               >
-                <StepMark state={s} />
+                <StepMark state={s} size={compact ? 14 : 16} />
               </span>
-              <span className="hidden sm:block">
-                <span className={`block text-body font-medium ${
-                  s.status === CURRENT ? 'text-fg' : s.status === DONE ? 'text-fg-secondary' : 'text-fg-subtle'
+              <span className={showsLabel ? 'hidden sm:block' : 'sr-only'}>
+                <span className={`block font-medium ${compact ? 'text-small' : 'text-body'} ${
+                  current ? 'text-fg' : s.status === DONE ? 'text-fg-secondary' : 'text-fg-subtle'
                 }`}
                 >
                   {s.label}
@@ -320,16 +356,16 @@ function Stepper({ states }) {
                     tracking toggle on this same page already pulses, and one
                     fact drawn twice on one screen reads as two. The words
                     carry it instead. */}
-                {s.note && (
+                {!compact && s.note && (
                   <span className="block text-micro text-fg-muted">{s.note}</span>
                 )}
               </span>
             </li>
             {i < states.length - 1 && (
               <span
-                className={`mx-2 h-0.5 flex-1 rounded-full transition sm:mx-3 ${
-                  connectorFilled(states, i) ? 'bg-brand-line' : 'bg-line'
-                }`}
+                className={`h-0.5 flex-1 rounded-full transition ${
+                  compact ? 'mx-1.5 sm:mx-2' : 'mx-2 sm:mx-3'
+                } ${connectorFilled(states, i) ? 'bg-brand-line' : 'bg-line'}`}
                 // Decoration: the <li> beside it already says the same thing.
                 aria-hidden
               />
@@ -1708,13 +1744,26 @@ export default function PersonTracker() {
           and a control that cleared the form would make them upload again. */}
       {onResultsPage && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={backToSearch}
-            className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-2 text-body font-semibold text-fg-secondary transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand/25"
-          >
-            <ArrowLeft size={14} /> Back to search
-          </button>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-5 gap-y-2">
+            <button
+              type="button"
+              onClick={backToSearch}
+              className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-2 text-body font-semibold text-fg-secondary transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand/25"
+            >
+              <ArrowLeft size={14} /> Back to search
+            </button>
+            {/* The rail, on the page where the last two steps actually happen.
+                It rides in this row rather than getting one of its own, so it
+                costs no height: the row is already here for Back to search and
+                was going to be drawn whatever this did. That matters because
+                height is the whole reason the full rail is not on this page —
+                see the note above the form's header. Bounded width, or the
+                connectors' flex-1 would stretch it across the screen and make
+                a thin progress rail the widest thing on the results page. */}
+            <div className="min-w-[11rem] max-w-[20rem] flex-1">
+              <Stepper states={stepStates({ phase, liveMode })} compact />
+            </div>
+          </div>
           {/* The Live toggle lives on the form, so without this a watch could
               only be stopped by leaving the page it is shown on. */}
           {liveActive && !demoMode && (
