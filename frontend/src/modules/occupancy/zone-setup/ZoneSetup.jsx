@@ -126,6 +126,10 @@ import { useZoneDetections } from './useZoneDetections';
 import { savedSummary } from './rule-enforcement';
 import { COUNTING_ONLY_AI, countingAiGate, zoneSaveProblems } from './save-problems';
 import { alarmsOnEntry, defaultAccess } from './access-data';
+// The whitelist's suggestion list, and what to say when the enrolled half of
+// it could not be read. Pure, and covered by `npm test`.
+import { enrolledNote, suggestPeople } from './whitelist-suggestions';
+import { FAILURE, aiFailure } from '@/core/services/ai-failure';
 import {
   GUARD, KINDS, accessForKind, kindFromParam, needsKindChoice,
 } from './zone-kind';
@@ -808,21 +812,46 @@ function ZoneEditorPage({
   }, [regionZones, draft.floor]);
 
   // Names the whitelist can offer: whoever the cameras have recognised in this
-  // frame, plus anyone enrolled on this browser. Both are real; neither is a
-  // directory, and the access panel says so.
-  const suggestions = useMemo(() => {
-    const out = new Map();
-    for (const b of frame?.boxes || []) {
-      if (!b.unknown && !out.has(b.name)) out.set(b.name, { name: b.name, id: '', source: 'seen now' });
-    }
-    try {
-      const roster = JSON.parse(localStorage.getItem('ai-watchlist-roster') || '[]');
-      for (const r of roster) {
-        if (r?.name && !out.has(r.name)) out.set(r.name, { name: r.name, id: r.id || '', source: 'enrolled' });
-      }
-    } catch { /* no roster on this browser */ }
-    return [...out.values()];
-  }, [frame]);
+  // frame, plus everyone enrolled in the ORGANISATION's watchlist, read from
+  // the server. Both are real; neither is a staff directory, and the access
+  // panel says so.
+  //
+  // The enrolled half used to be read from this browser's localStorage, which
+  // the Known people page writes one upload at a time. That made the list a
+  // record of what this browser had done: two hundred faces loaded by ZIP
+  // wrote nothing to it, a colleague's enrolments were missing, and the same
+  // operator on a second machine got an empty list and typed names from
+  // memory. A name typed with one letter wrong is somebody who is not on the
+  // whitelist and has no idea.
+  const [faces, setFaces] = useState([]);
+  const [facesFailure, setFacesFailure] = useState('');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    aiService.listFaces({ signal: controller.signal })
+      .then((data) => {
+        setFaces(Array.isArray(data?.faces) ? data.faces : []);
+        setFacesFailure('');
+      })
+      .catch((err) => {
+        const failure = aiFailure(err);
+        if (failure.kind === FAILURE.ABORTED) return;
+        // Whoever the cameras can see is still offered, and a name can still
+        // be typed — so this is a note beside the search, not a page error.
+        // GET /ai/watchlist also needs a face feature, which an account that
+        // only bought no-entry zones does not have: that is a 403, and it is
+        // not an outage to wait out.
+        setFaces([]);
+        setFacesFailure(failure.kind === FAILURE.ACCESS ? 'access' : 'failed');
+      });
+    return () => controller.abort();
+  }, []);
+
+  const suggestions = useMemo(
+    () => suggestPeople({ boxes: frame?.boxes, faces }),
+    [frame, faces],
+  );
+  const suggestionsNote = useMemo(() => enrolledNote(facesFailure), [facesFailure]);
 
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
 
@@ -1058,6 +1087,7 @@ function ZoneEditorPage({
               openSection={openSection}
               set={set}
               suggestions={suggestions}
+              suggestionsNote={suggestionsNote}
               zonesHere={zonesHere}
             />
             {isSaved ? (

@@ -49,7 +49,7 @@ const writeOpen = (set) => {
 };
 
 export default function RuleSections({
-  draft, set, access, lockedOut, suggestions, locked = false,
+  draft, set, access, lockedOut, suggestions, suggestionsNote = '', locked = false,
   // The camera this zone's rules run on, and the one action the access step
   // can take on it. Passed through rather than fetched here: ZoneSetup already
   // holds the AI camera registry, and a second reader of it could disagree
@@ -105,6 +105,7 @@ export default function RuleSections({
           onRule={set}
           severity={draft.severity || 'critical'}
           suggestions={suggestions}
+          suggestionsNote={suggestionsNote}
         />
       ),
     },
