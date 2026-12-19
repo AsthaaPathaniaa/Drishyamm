@@ -1,0 +1,51 @@
+/* Smart Parking — page-scoped polish: scrollbars, live pulse, sheen.
+ * Everything is under .pk so nothing leaks into the rest of the console. */
+
+/* Overlay-style scrollbars: hairline track, a rounded thumb that darkens on
+ * hover. Standard props for Firefox; webkit rules for Chromium/Safari. */
+.pk-scroll,
+.pk .pk-scroll {
+  scrollbar-gutter: stable;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .pk-scroll { scrollbar-width: thin; scrollbar-color: color-mix(in oklab, var(--text-muted) 45%, transparent) transparent; }
+}
+.pk-scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+.pk-scroll::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+.pk-scroll::-webkit-scrollbar-track { background: transparent; }
+.pk-scroll::-webkit-scrollbar-corner { background: transparent; }
+.pk-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  background-color: color-mix(in oklab, var(--text-muted) 30%, transparent);
+}
+.pk-scroll:hover::-webkit-scrollbar-thumb { background-color: color-mix(in oklab, var(--text-muted) 55%, transparent); }
+.pk-scroll::-webkit-scrollbar-thumb:active { background-color: color-mix(in oklab, var(--text-primary) 60%, transparent); }
+
+/* Live pulse ring for the "Live" dot. */
+@keyframes pk-ping { 0% { transform: scale(1); opacity: .55; } 80%, 100% { transform: scale(2.4); opacity: 0; } }
+.pk-ping { animation: pk-ping 1.6s cubic-bezier(0, 0, .2, 1) infinite; }
+
+/* Row that just arrived in a live list. */
+@keyframes pk-arrive { from { background-color: color-mix(in oklab, var(--brand) 14%, transparent); } to { background-color: transparent; } }
+.pk-arrive { animation: pk-arrive 2.4s ease-out 1; }
+
+/* Primary button sheen on hover. */
+.pk-sheen { position: relative; overflow: hidden; isolation: isolate; }
+.pk-sheen::after {
+  content: ''; position: absolute; inset: 0; z-index: -1;
+  background: linear-gradient(110deg, transparent 30%, rgb(255 255 255 / .18) 50%, transparent 70%);
+  transform: translateX(-120%); transition: transform .7s ease;
+}
+.pk-sheen:hover::after { transform: translateX(120%); }
+
+/* Ticker: a horizontally scrolling strip that pauses on hover. */
+@keyframes pk-marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+.pk-marquee { animation: pk-marquee 60s linear infinite; }
+.pk-marquee:hover { animation-play-state: paused; }
+
+@media (prefers-reduced-motion: reduce) {
+  .pk-ping, .pk-arrive, .pk-marquee { animation: none !important; }
+  .pk-sheen::after { display: none; }
+}

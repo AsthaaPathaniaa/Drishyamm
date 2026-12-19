@@ -130,6 +130,8 @@ const AggressionRouter    = lazy(() => import('@/ai-analytics/components/Aggress
 const FireDetectionRouter = lazy(() => import('@/ai-analytics/components/FireDetectionRouter'));
 const FaceWatchListRouter = lazy(() => import('@/ai-analytics/components/FaceWatchListRouter'));
 const Productivity        = lazy(() => import('@/ai-analytics/components/Productivity/index'));
+// AI Smart Parking — DEMO, front end only (sample data + live simulation).
+const ParkingHub          = lazy(() => import('@/modules/parking/ParkingHub'));
 
 // Only ever written by an explicit toggle, so the automatic collapse that
 // happens on narrow screens cannot overwrite what the user chose on desktop.
@@ -459,6 +461,7 @@ export default function App() {
           is kept as a redirect so existing bookmarks and any link still
           spelling it the old way keep working. */}
       <Route path="/event-logs" element={<ProtectedRoute>{wrap(<EventLog />)}</ProtectedRoute>} />
+      <Route path="/parking" element={<ProtectedRoute>{wrap(<ParkingHub />)}</ProtectedRoute>} />
       <Route path="/event-log" element={<Navigate to="/event-logs" replace />} />
 
       {/* Retail Analytics — the charts that used to sit at the bottom of the
