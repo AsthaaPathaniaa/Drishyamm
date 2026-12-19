@@ -48,7 +48,7 @@ export const DEFAULT_ON_KEYS = [
  * a full account (features NULL) does not get them. The admin console switches
  * one on per account for a demo. Mirror of featureCatalog.js (`demo: true`).
  */
-export const DEMO_KEYS = ['weapon', 'fire', 'aggression', 'anpr', 'activity'];
+export const DEMO_KEYS = ['weapon', 'fire', 'aggression', 'anpr', 'activity', 'parking'];
 
 /**
  * New real features shipped dark: on ONLY when listed, like DEMO_KEYS, but
@@ -99,7 +99,7 @@ export function makeEntitlement(user) {
 // AI keys (need the AI+VMS tier). Mirror of featureCatalog.js AI groups.
 const AI_KEYS = new Set([
   'face_watchlist', 'face_detection', 'person_search', 'person_tracker', 'journey_map',
-  'headcount', 'restricted_zone', 'activity', 'weapon', 'fire', 'aggression', 'anpr', 'ai_feed',
+  'headcount', 'restricted_zone', 'activity', 'weapon', 'fire', 'aggression', 'anpr', 'ai_feed', 'parking',
   'investigate_search', 'investigate_ask', 'investigate_audio', 'investigate_gender',
   // Activity history only lists AI detections today (User / System sources are
   // not recorded yet), so a VMS-only account (aiEnabled false) would only ever
