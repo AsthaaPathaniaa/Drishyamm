@@ -173,8 +173,8 @@ function Wheelchair({ x, y }) {
   );
 }
 
-const AISLE_TYPES = new Set(['blocking_aisle', 'fire_lane', 'no_parking']);
-const hash = (s) => { let h = 7; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) % 100003; return h; };
+export const AISLE_TYPES = new Set(['blocking_aisle', 'fire_lane', 'no_parking']);
+export const hash = (s) => { let h = 7; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) % 100003; return h; };
 
 /* ─────────────────────────────── FloorPlan ────────────────────────────── */
 export function FloorPlan({ level, occ, tickets, onOpen }) {
