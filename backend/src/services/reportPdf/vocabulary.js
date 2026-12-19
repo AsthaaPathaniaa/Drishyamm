@@ -71,6 +71,22 @@ function isPersonSubject(evt) {
   return Boolean(p.personId) && !/^zone:/i.test(String(p.personId)) && !p.zoneName;
 }
 
+/** Whether this event's subject was on a list at all. */
+function isWatched(p) {
+  return p.role === 'blacklist' || p.role === 'watchlist' || p.kind === 'alert';
+}
+
+/**
+ * Which list, in print. A report is read after the fact, often by someone who
+ * was not there, so "Watchlist" where it should say "Blacklist" is not a
+ * cosmetic difference -- it is the difference between a person being watched
+ * and a person being barred. A missing level reads as Blacklist because every
+ * alert raised before levels existed was one.
+ */
+function watchListName(p) {
+  return String(p.watchLevel || p.role || '') === 'watchlist' ? 'Watchlist' : 'Blacklist';
+}
+
 /** The one-line "what exactly" under the event type: which zone, who, how many. */
 function eventDetail(evt) {
   const p = evt?.payload && typeof evt.payload === 'object' ? evt.payload : {};
@@ -79,7 +95,7 @@ function eventDetail(evt) {
   const bits = [];
   if (p.zoneName) bits.push(`Zone: ${p.zoneName}`);
   if (subject) {
-    bits.push(person && (p.role === 'blacklist' || p.kind === 'alert') ? `${subject} · Watchlist` : subject);
+    bits.push(person && isWatched(p) ? `${subject} \u00b7 ${watchListName(p)}` : subject);
   } else if (p.kind === 'unknown') {
     bits.push('Face not enrolled');
   }
@@ -182,6 +198,7 @@ const pct = (v) => (v == null || Number.isNaN(Number(v)) ? null
   : `${Math.round(Number(v) <= 1 ? Number(v) * 100 : Number(v))}%`);
 
 module.exports = {
-  EVENT_LABELS, eventLabel, eventDetail, isFaceEvent, isPersonSubject, SEVERITY, severityOf, reportCode,
+  EVENT_LABELS, eventLabel, eventDetail, isFaceEvent, isPersonSubject, isWatched, watchListName,
+  SEVERITY, severityOf, reportCode,
   offsetMinutes, localParts, fmtDate, fmtTime, fmtDateTime, fmtPeriod, fmtOsd, tzLabel, nf, pct,
 };

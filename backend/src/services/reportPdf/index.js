@@ -123,7 +123,7 @@ function evidenceSection(ctx) {
     const subject = p.matchedName ? String(p.matchedName).trim() : null;
     if (subject && V.isPersonSubject(e)) {
       const bits = [subject];
-      if (p.role === 'blacklist' || p.kind === 'alert') bits.push('Watchlist');
+      if (V.isWatched(p)) bits.push(V.watchListName(p));
       if (p.similarity != null) bits.push(`similarity ${V.pct(p.similarity)}`);
       full.push({ dt: 'Matched', dd: bits.join(' · '), key: 'M', wrap: true });
     } else if (p.zoneName) {

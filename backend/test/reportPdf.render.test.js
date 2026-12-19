@@ -96,7 +96,15 @@ describe('reportPdf vocabulary', () => {
   });
 
   test('event detail names the zone, the person or the count', () => {
-    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', role: 'blacklist' } })).toBe('Vikram Sethi · Watchlist');
+    // Which list, not just "on a list". This used to print "Watchlist" for
+    // everybody, so a report could not tell a reader whether the person was
+    // being watched or was barred from the site -- and a report is read after
+    // the fact by someone who was not there.
+    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', role: 'blacklist' } })).toBe('Vikram Sethi · Blacklist');
+    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', kind: 'alert', watchLevel: 'watchlist' } })).toBe('Vikram Sethi · Watchlist');
+    // An alert from before watch levels existed: every one of those was a
+    // blacklist hit, so it must not soften to "Watchlist" in print.
+    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', kind: 'alert' } })).toBe('Vikram Sethi · Blacklist');
     expect(V.eventDetail({ eventType: 'zone.intrusion', payload: { zoneName: 'Loading Bay' } })).toBe('Zone: Loading Bay');
     // The zone guard reuses matchedName as a dedup subject ("1 person"): it is
     // printed as a count, never flagged as a watchlist identity.
