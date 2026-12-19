@@ -39,6 +39,7 @@ import {
   AudioLines,
   ShieldCheck,
   LifeBuoy,
+  SquareParking,
 } from 'lucide-react';
 import logo from '@/assets/drishyam-logo.svg';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/core/ui/tooltip';
@@ -138,6 +139,9 @@ const NAV_SECTIONS = [
       // One row: the vehicle tabs (find, live, outside, records, check) live
       // inside the page's own tab strip.
       { to: '/ai-analytics/vehicle', label: 'Number plates', icon: Car, feature: 'anpr', hint: 'Vehicles and number plates at your gates' },
+      // AI Smart Parking demo (front end only, sample data): a DEMO key, so it
+      // shows only where Manage account switches 'parking' on.
+      { to: '/parking', label: 'Smart parking', icon: SquareParking, feature: 'parking', hint: 'Parking violations, tickets and bay occupancy' },
       // Children are filled in per vertical below (core/nav/activityPages.js).
       { id: 'staff', to: '/activity-monitoring', label: 'Staff activity', icon: Activity, feature: 'activity', hint: 'Activity log, attendance and staff performance', activity: true },
       { to: '/ai-feed', label: 'Live detections', icon: Rss, feature: 'ai_feed', hint: 'Everything the cameras detect, as it happens' },
