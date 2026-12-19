@@ -9,10 +9,13 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import Text, cast, desc, distinct, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vms_face.api.deps import current_tenant_id, db_session, operator_id
+from vms_face.api.deps import bus, current_tenant_id, db_session, operator_id
+from vms_face.config import settings
 from vms_face.domain.enums import EventKind, PersonRole
 from vms_face.domain.models import Camera, DetectionEvent, FaceEnrollment, Person
+from vms_face.infra.redis_bus import RedisBus
 from vms_face.services import audit as audit_log
+from vms_face.services import audit_throttle
 
 router = APIRouter(prefix="/personnel", tags=["personnel"])
 
@@ -27,6 +30,7 @@ async def search_personnel(
     session: AsyncSession = Depends(db_session),
     actor: str = Depends(operator_id),
     tenant_id: uuid.UUID = Depends(current_tenant_id),
+    rbus: RedisBus = Depends(bus),
 ) -> dict[str, Any]:
     started = time.perf_counter()
     query = _clean_query(q)
@@ -74,22 +78,48 @@ async def search_personnel(
     search_ms = round((time.perf_counter() - started) * 1000, 1)
     stats["search_ms"] = search_ms
 
-    await audit_log.record(
+    # One row per distinct search per window, not one per refresh. The page
+    # re-runs this every 5 seconds, and a paged list re-reads each of its pages
+    # on the same tick — all of it the same question, asked again.
+    #
+    # The identity below is the SEARCH, so `limit` and `offset` are left out on
+    # purpose: paging is asking for more of one answer, and counting the page
+    # number would put an idle 120-person list back to three rows a minute.
+    # A different q or role is a different question and writes immediately.
+    #
+    # Redis trouble resolves to writing (services/audit_throttle.py).
+    audited = await audit_throttle.should_record(
+        getattr(rbus, "client", None),
         actor=f"user:{actor}",
-        actor_kind="user",
-        action="personnel_search",
         tenant_id=tenant_id,
-        target_type="personnel",
-        reason="personnel name search",
-        metadata={
+        action="personnel_search",
+        params={
             "q": query,
             "role": role.value if role else None,
             "active_only": active_only,
-            "result_count": len(items),
-            "total": total,
-            "search_ms": search_ms,
         },
     )
+    if audited:
+        await audit_log.record(
+            actor=f"user:{actor}",
+            actor_kind="user",
+            action="personnel_search",
+            tenant_id=tenant_id,
+            target_type="personnel",
+            reason="personnel name search",
+            metadata={
+                "q": query,
+                "role": role.value if role else None,
+                "active_only": active_only,
+                "result_count": len(items),
+                "total": total,
+                "search_ms": search_ms,
+                # This row stands for every identical search by this user in the
+                # next audit_search_dedupe_sec, so a reader does not mistake one
+                # row for one read.
+                "dedupe_window_sec": int(settings.audit_search_dedupe_sec),
+            },
+        )
 
     return {
         "query": query,

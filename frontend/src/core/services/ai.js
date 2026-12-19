@@ -296,6 +296,40 @@ export const aiService = {
     return api.delete(`/ai/watchlist/${encodeURIComponent(name)}`).then((r) => r.data);
   },
 
+  /**
+   * The organisation's enrolled watchlist people: `{ faces: [{ person_id,
+   * name, role, images }] }`, scoped to the caller's tenant by the backend.
+   *
+   * The server's list, not this browser's. Known people keeps a local mirror
+   * in `localStorage['ai-watchlist-roster']` as it uploads one face at a time,
+   * but that mirror is a record of what THIS BROWSER did: a bulk ZIP upload
+   * never writes it, and a colleague's enrolments are not in it.
+   */
+  listFaces(options = {}) {
+    return api.get('/ai/watchlist', { signal: options.signal }).then((r) => r.data);
+  },
+  /**
+   * Find a person — the organisation's enrolled people with their last
+   * sighting. Through the backend, never at the AI service directly: the AI
+   * reads the tenant off the organisation JWT the backend mints, and a call
+   * from the browser carries no such token, so it was not answering for the
+   * organisation whose operator was looking at the screen.
+   *
+   * `signal` is passed straight through, so the debounce and the 5-second poll
+   * can abort a request in flight rather than letting a slow earlier answer
+   * land on top of a newer one.
+   */
+  searchPersonnel(params = {}, { signal } = {}) {
+    return api.get('/ai/personnel/search', { params, signal }).then((r) => r.data);
+  },
+  /**
+   * Where they went — one person's route, as stops and a timeline. Same
+   * reasoning as searchPersonnel; accepts person_id, camera_id + track_id,
+   * q, since_hours and limit, and the backend forwards only those.
+   */
+  journeyMap(params = {}, { signal } = {}) {
+    return api.get('/ai/journey/map', { params, signal }).then((r) => r.data);
+  },
   updateCameraSettings(cameraId, ai) {
     return api.put(`/ai/cameras/${cameraId}/settings`, { ai }).then((r) => r.data);
   },

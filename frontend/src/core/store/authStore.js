@@ -6,6 +6,7 @@ import { queryClient } from '../lib/queryClient';
 import { useNotificationStore } from './notificationStore';
 import { useInvestigationStore } from './investigationStore';
 import { clearKeptSearch } from '@/modules/person-tracking/kept-search';
+import { forgetPersonPhotos } from '@/modules/face/person-photo-cache';
 
 // Everything one account fetched or collected in this tab. Cleared at logout
 // and again at login, so the next account never sees the last one's cameras,
@@ -20,6 +21,11 @@ function clearUserData() {
   // to sign in at the same machine opens that page on the last operator's
   // investigation — their face, their stays, their cameras.
   try { clearKeptSearch(); } catch { /* ignore */ }
+  // Known people keeps each person's enrolled photograph in this tab's memory
+  // so a search or a tab switch does not re-download faces already on screen.
+  // Those are photographs of identified people: the next operator to sign in
+  // at the same machine must not be handed the last organisation's faces.
+  try { forgetPersonPhotos(); } catch { /* ignore */ }
 }
 
 export const useAuthStore = create((set) => ({

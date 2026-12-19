@@ -1946,6 +1946,97 @@ const listWatchlist = asyncHandler(async (req, res) => {
   }
 });
 
+// The query parameters each route forwards. A list, not `req.query` verbatim:
+// these routes reach an API whose other parameters (max_depth, and anything it
+// grows) are not the browser's to set, and a page that could pass arbitrary
+// query to the AI is a page that can ask it questions this gate never saw.
+const PERSONNEL_SEARCH_PARAMS = ['q', 'role', 'limit', 'offset', 'active_only'];
+const JOURNEY_MAP_PARAMS = ['person_id', 'camera_id', 'track_id', 'q', 'since_hours', 'limit'];
+
+/** Only the named parameters, as strings; blanks dropped so the AI defaults them. */
+function pickParams(query, allowed) {
+  const out = {};
+  for (const key of allowed) {
+    const value = query?.[key];
+    if (value === undefined || value === null || value === '') continue;
+    out[key] = String(value);
+  }
+  return out;
+}
+
+// Statuses smart-cam-ai decided itself and the operator must see as themselves:
+// who you are (401), what your organisation may read (403), a person or seed
+// camera that is not there (404), and a parameter it refused (422). Anything
+// else — a timeout, a refused connection, a 500 — is this deployment's problem
+// and not the operator's, so it becomes a 502 and the page says "not reachable"
+// rather than "no access". The two readings ask for different things: one is
+// waited out, the other needs an administrator.
+// 409 and 429 are here for the person-edit route: the face service refuses a
+// rename while attendance still identifies people by name (409) and rations it
+// once allowed (429). Both are decisions the operator has to be told about
+// verbatim, not outages to be turned into a 502.
+const AI_PASS_THROUGH = new Set([401, 403, 404, 409, 422, 429]);
+
+// A refusal the page must act on differently from every other refusal of the
+// same status: both of these mean "every field EXCEPT the name was saved", and
+// a screen that said "save failed" would be lying about what is on disk.
+const AI_REFUSAL_CODES = { 409: 'PERSON_RENAME_DISABLED', 429: 'PERSON_RENAME_TOO_SOON' };
+
+function aiProxyError(err, where, codes = AI_REFUSAL_CODES) {
+  const status = err.response?.status;
+  const detail = err.response?.data?.detail;
+  logger.warn('ai proxy failed', { where, status, error: err.message });
+  if (AI_PASS_THROUGH.has(status)) {
+    // FastAPI's 422 detail is a list of validation objects, not a sentence —
+    // only a string is fit to show, so anything else gets our own wording.
+    // The rename refusals send an object whose own `detail` IS the sentence,
+    // so that one is unwrapped rather than thrown away.
+    const sentence = typeof detail === 'string'
+      ? detail
+      : (detail && typeof detail.detail === 'string' ? detail.detail : '');
+    const message = sentence || `${where} was refused by the AI service.`;
+    // The AI service's own code wins where it sends one: a 409 means
+    // different things on different routes, and the page branches on it.
+    const code = (detail && typeof detail.code === 'string' ? detail.code : null) || codes[status];
+    return new AppError(message, status, code);
+  }
+  return new AppError(`${where} failed — the AI service may be offline.`, 502);
+}
+
+// GET /api/ai/personnel/search → the organisation's enrolled people, with their
+// last sighting. Response relayed verbatim ({ items, total, stats, ... }) — the
+// page reads the same shape it read when it called the AI itself.
+const searchPersonnel = asyncHandler(async (req, res) => {
+  if (!AI_BASE) throw new AppError('AI service URL is not configured', 502);
+  try {
+    const { data } = await axios.get(`${AI_BASE}/personnel/search`, {
+      headers: proxyHeaders(req),
+      params: pickParams(req.query, PERSONNEL_SEARCH_PARAMS),
+      timeout: 10_000,
+    });
+    res.json(data);
+  } catch (err) {
+    throw aiProxyError(err, 'Person search');
+  }
+});
+
+// GET /api/ai/journey/map → one person's route (stops + timeline). Slower than
+// the search: it walks up to `limit` detection events and, for a track seed,
+// expands the identity across cameras first.
+const journeyMap = asyncHandler(async (req, res) => {
+  if (!AI_BASE) throw new AppError('AI service URL is not configured', 502);
+  try {
+    const { data } = await axios.get(`${AI_BASE}/journey/map`, {
+      headers: proxyHeaders(req),
+      params: pickParams(req.query, JOURNEY_MAP_PARAMS),
+      timeout: 20_000,
+    });
+    res.json(data);
+  } catch (err) {
+    throw aiProxyError(err, 'Journey');
+  }
+});
+
 /* ─────────────────── ACTIVITY MONITOR (productivity) ─────────────────── */
 // Proxies to the activity-monitor service. That service is single-tenant — its
 // store aggregates every monitored camera globally — so WITHOUT the scoping
@@ -2866,4 +2957,6 @@ module.exports = {
   completeChunkedDataset,
   listDatasets,
   listWatchlist,
+  searchPersonnel,
+  journeyMap,
 };

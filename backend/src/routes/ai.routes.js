@@ -131,4 +131,12 @@ router.put   ('/cameras/:id/headcount',    HEADCOUNT, ai.setCameraHeadcount);
 // Turn cameras on/off for person tracking (checked in the Person Tracker dropdown).
 router.post  ('/person-tracker-cameras',   TRACKING, ai.setPersonTrackerCameras);
 
+// Find a person, and where they went. Both pages called smart-cam-ai straight
+// from the browser with no login on the request, so the AI could not tell which
+// organisation was asking — see the controller for the whole story. They come
+// through here now, so they are authenticated, gated, and scoped to the
+// caller's tenant by the org JWT like every other AI read.
+router.get   ('/personnel/search',         TRACKING, ai.searchPersonnel);
+router.get   ('/journey/map',              TRACKING, ai.journeyMap);
+
 module.exports = router;
