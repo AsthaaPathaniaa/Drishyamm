@@ -154,6 +154,7 @@ const ROUTE_FEATURES = [
   { prefix: '/ai-analytics/fire',           any: ['fire'], ai: true },
   { prefix: '/ai-analytics/aggression',     any: ['aggression'], ai: true },
   { prefix: '/ai-analytics/vehicle',        any: ['anpr'], ai: true },
+  { prefix: '/parking',                     any: ['parking'], ai: true },
   { prefix: '/ai-feed',                     any: ['ai_feed'], ai: true },
   { prefix: '/investigate/evidence',        any: ['evidence_export'] },
   { prefix: '/investigate/cases',           any: ['investigate_cases'] },
