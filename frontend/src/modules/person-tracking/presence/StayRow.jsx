@@ -44,7 +44,7 @@ export default function StayRow({ block, cover, onOpen }) {
       aria-label={
         `${stayLabel(block)}, ${shortTime(startIso)} to ${shortTime(endIso)}, ${length}.`
         + (savedIso ? ` Captured ${shortTime(startIso)}, searchable from ${shortTime(savedIso)}.` : '')
-        + ' Open the frames for this stay.'
+        + ' Open the frames for this appearance.'
       }
       className="group flex w-full items-center gap-4 rounded-xl border border-line bg-surface px-3.5 py-3 text-left transition hover:border-brand-line hover:bg-brand-soft/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
     >
@@ -91,7 +91,7 @@ export default function StayRow({ block, cover, onOpen }) {
             <span
               className="flex-none rounded-full border border-line bg-surface-sunken px-1.5 py-0.5 text-micro font-semibold text-fg-muted"
               title={'Two or more cameras saw this person at the same time, so this is one visit '
-                   + 'rather than one stay each. Their frames are pooled in the drawer.'}
+                   + 'rather than one appearance each. Their frames are pooled in the drawer.'}
             >
               {cameras.length} cameras
             </span>
@@ -103,7 +103,7 @@ export default function StayRow({ block, cover, onOpen }) {
         {savedIso && (
           <span
             className="mt-0.5 block truncate text-caption text-warning-ink"
-            title={`This stay reached the search index ${secondsToHuman(delaySec)} after the camera saw it, `
+            title={`This appearance reached the search index ${secondsToHuman(delaySec)} after the camera saw it, `
                  + 'so a search run in between could not have found it.'}
           >
             captured {shortTime(startIso)} · appeared {shortTime(savedIso)}

@@ -19,7 +19,7 @@
  *     Sorting by seen and getting the four-second days first means two clicks
  *     every time, and the second click is the one people forget.
  *
- *  3. Equal values keep their day order. Four days of "2 stays" must not
+ *  3. Equal values keep their day order. Four days of "2 appearances" must not
  *     shuffle between renders -- a list that reorders when nothing changed
  *     reads as live data arriving.
  *
@@ -46,7 +46,9 @@ export const DESC = 'desc';
 export const SORT_COLUMNS = [
   { key: BY_DAY, label: 'Day', firstDir: ASC, asking: { asc: 'oldest first', desc: 'newest first' } },
   { key: BY_SEEN, label: 'Seen', firstDir: DESC, asking: { asc: 'shortest first', desc: 'longest first' } },
-  { key: BY_STAYS, label: 'Stays', firstDir: DESC, asking: { asc: 'fewest first', desc: 'most first' } },
+  // Operator-facing label only. BY_STAYS stays 'stays': it is a sort key in
+  // component state, named nowhere the operator can see it.
+  { key: BY_STAYS, label: 'Appearances', firstDir: DESC, asking: { asc: 'fewest first', desc: 'most first' } },
   { key: BY_CAMERAS, label: 'Cameras', firstDir: DESC, asking: { asc: 'fewest first', desc: 'most first' } },
 ];
 
