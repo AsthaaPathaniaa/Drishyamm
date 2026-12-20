@@ -87,15 +87,31 @@ class AlertPolicy:
         m = dt.hour * 60 + dt.minute
         return not (self._bh_start <= m < self._bh_end)
 
-    def _fire(self, *, ts, tier, type, subject, camera, detail, session_key) -> None:
+    def _fire(self, *, ts, tier, type, subject, camera, detail, session_key, person_key=None) -> None:
         date = self._local_date(ts)
-        dedup = f"{date}|{type}|{(subject or 'unknown').lower()}|{session_key}"
+        # The cooldown is per PERSON, not per name. Keyed by the name, renaming
+        # somebody made every alert of that day look new, so one lingering
+        # visitor who got their spelling corrected fired the whole set twice.
+        # `subject` stays the name -- that is what an operator reads -- but what
+        # decides "have we already said this" is the identity.
+        who = str(person_key or (subject or "unknown")).lower()
+        dedup = f"{date}|{type}|{who}|{session_key}"
         if self._store.add_alert(date=date, ts=ts, tier=tier, type=type, subject=subject,
                                  camera=camera, detail=detail, dedup_key=dedup):
             log.info("ALERT [%s/%s] %s @ %s — %s", tier, type, subject or "Unknown", camera, detail)
 
     # -- known-person policies (per session, from recognition_sync) --------
-    def evaluate_known(self, name: str, sessions: list[dict]) -> None:
+    def evaluate_known(self, name: str, sessions: list[dict], person_key: str | None = None) -> None:
+        """`person_key` is who they are; `name` is what to call them.
+
+        NOTE, and it is a real gap: this class's own watch list
+        (ALERT_WATCHLIST) matches on the NAME, deliberately left as it is --
+        it is a list of strings an operator typed into an environment
+        variable, and there is nothing to match an id against. So renaming
+        somebody takes them off that list silently. The face service's own
+        watch level (chapter 6) is the one that travels with the person; this
+        env-var list is the older, cruder one and should go the same way.
+        """
         if not self.enabled:
             return
         for s in sessions:
@@ -104,11 +120,13 @@ class AlertPolicy:
             skey = int(enter)
             if self._on_watchlist and self._watchlist and name.lower() in self._watchlist:
                 self._fire(ts=enter, tier="critical", type="watchlist", subject=name,
-                           camera=cam, detail=f"Watchlisted person “{name}” seen", session_key=skey)
+                           camera=cam, detail=f"Watchlisted person “{name}” seen",
+                           session_key=skey, person_key=person_key)
             if self._on_after_hours and self._is_after_hours(enter):
                 hh = datetime.datetime.fromtimestamp(enter, _IST).strftime("%H:%M")
                 self._fire(ts=enter, tier="warning", type="after_hours", subject=name,
-                           camera=cam, detail=f"{name} present at {hh} — outside business hours", session_key=skey)
+                           camera=cam, detail=f"{name} present at {hh} — outside business hours",
+                           session_key=skey, person_key=person_key)
 
     # -- stranger dwell (once per cycle, sharing the sync's DB cursor) ------
     def evaluate_strangers(self, cursor, today_start_utc, cameras) -> None:

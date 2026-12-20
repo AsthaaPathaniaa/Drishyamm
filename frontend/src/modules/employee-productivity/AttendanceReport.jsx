@@ -138,6 +138,13 @@ export default function AttendanceReport() {
   const all = useMemo(() => (data?.crossings || []).map((c) => ({
     name: c.name || 'Unknown',
     known: !!c.name,
+    // WHO this crossing belongs to, as distinct from what they are called.
+    // The activity service now stamps every row with the person's id; rows
+    // written before it did carry only a name, and fall back to one. Grouping
+    // by the name alone meant a renamed person became two people halfway down
+    // the report, and two people who share a name were added together into one
+    // set of hours.
+    personKey: c.person_key ? String(c.person_key) : (c.name ? `name:${c.name}` : ''),
     direction: c.direction,
     ts: c.ts,
     duration_sec: c.duration_sec,
@@ -187,8 +194,16 @@ export default function AttendanceReport() {
     // walk oldest→newest so clock-in / clock-out land correctly
     const ordered = [...rows].sort((a, b) => a.ts - b.ts);
     for (const r of ordered) {
-      let p = map.get(r.name);
-      if (!p) { p = { name: r.name, known: r.known, in: 0, out: 0, first: r.ts, last: r.ts, inside: 0, lastDir: null, clockIn: null, clockOut: null }; map.set(r.name, p); }
+      // Recognised people are grouped by WHO THEY ARE. Unrecognised crossings
+      // have no person to group by, so they stay collapsed into the single
+      // "Unknown" line they have always been — one row per anonymous track
+      // would turn a busy doorway into a hundred rows of nothing.
+      const groupKey = r.known ? r.personKey : 'Unknown';
+      let p = map.get(groupKey);
+      if (!p) { p = { key: groupKey, name: r.name, known: r.known, in: 0, out: 0, first: r.ts, last: r.ts, inside: 0, lastDir: null, clockIn: null, clockOut: null }; map.set(groupKey, p); }
+      // The latest name wins, so a renamed person reads under their current
+      // name across every day in the window.
+      p.name = r.name;
       if (r.direction === 'in') { p.in += 1; if (p.clockIn == null) p.clockIn = r.ts; }
       else { p.out += 1; p.clockOut = r.ts; if (r.duration_sec) p.inside += r.duration_sec; }
       p.first = Math.min(p.first, r.ts);
@@ -196,10 +211,14 @@ export default function AttendanceReport() {
       p.lastDir = r.direction;
     }
     // authoritative "currently inside" for today, when the window includes today
-    const todayPeople = new Map((today?.people || []).map((x) => [x.name, x]));
+    // Keyed the same way, so "currently inside" lands on the right person when
+    // two of them share a name.
+    const todayPeople = new Map(
+      (today?.people || []).map((x) => [x.person_key ? String(x.person_key) : `name:${x.name}`, x]),
+    );
     const wsMin = hhmmToMin(workStart);
     const arr = Array.from(map.values()).map((p) => {
-      const tp = todayPeople.get(p.name);
+      const tp = todayPeople.get(p.key);
       const insideNow = tp ? !!tp.currently_inside : p.lastDir === 'in';
       const inside = tp && rangeKey === 'today' ? (tp.total_inside_sec || p.inside) : p.inside;
       // away = time between first arrival and last departure NOT spent on-site
@@ -446,7 +465,7 @@ export default function AttendanceReport() {
                   </thead>
                   <tbody>
                     {people.map((p) => (
-                      <tr key={p.name} className="border-t border-line-subtle hover:bg-surface-sunken/60">
+                      <tr key={p.key} className="border-t border-line-subtle hover:bg-surface-sunken/60">
                         <td className="px-4 py-2.5">
                           <div className="flex items-center gap-2">
                             <span className={`inline-block h-1.5 w-1.5 rounded-full ${p.insideNow ? 'bg-success' : 'bg-line-strong'}`} />
