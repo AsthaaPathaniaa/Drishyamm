@@ -431,6 +431,24 @@ class Settings(BaseSettings):
     # better to be worth acting on?") asked of the same score.
     appearance_quality_jump: float = 0.10
 
+    # --- Audit de-duplication (human search reads) ---
+    #
+    # Find a person re-runs its search every 5 seconds so sightings stay fresh,
+    # and each re-run wrote an audit row: ~720 an hour for one page nobody is
+    # touching. That is an evidence problem rather than a storage one — a log in
+    # which a genuine lookup is one row among a hundred thousand identical ones
+    # cannot answer "who looked this person up, and when".
+    #
+    # A search by one user in one tenant now earns a row once per window. A
+    # DIFFERENT search always writes immediately, and paging through the same
+    # answer is the same search (services/audit_throttle.py says why). If Redis
+    # cannot answer, the row is written: a duplicate is noise, a missing row is
+    # a real search that left no trace.
+    #
+    # 0 or less switches the de-duplication off, so an environment that must log
+    # every read can have that without a code change.
+    audit_search_dedupe_sec: int = 60
+
     # --- Gallery cache (L2 hot set + L3 local gallery, in front of Qdrant) ---
     # The match worker holds the enrolled gallery in RAM and answers 1:N with a
     # brute-force cosine search; Qdrant stays the source of truth and the
@@ -706,6 +724,7 @@ class Settings(BaseSettings):
     # want gallery thumbnails cleaned up post-upload.
     enrollment_auto_enhance: bool = False
     enrollment_auto_enhance_fidelity: float = 0.7
+
     # Face-learning thumbnail enhance — disabled. The /face-learning/
     # samples/<id>/snapshot endpoint stays gated on this flag and serves
     # the raw MinIO bytes when False.

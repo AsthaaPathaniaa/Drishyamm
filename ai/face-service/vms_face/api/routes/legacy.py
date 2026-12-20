@@ -21,6 +21,7 @@ Race-safe upserts use Postgres `INSERT ... ON CONFLICT` so two concurrent
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import uuid
 from typing import Any
@@ -62,7 +63,7 @@ from vms_face.config import settings
 from vms_face.core.exceptions import InferenceError
 from vms_face.core.logging import get_logger
 from vms_face.core.metrics import ACTIVE_CAMERAS
-from vms_face.domain.enums import CameraStatus, PersonRole
+from vms_face.domain.enums import CameraStatus, PersonRole, WatchLevel
 from vms_face.domain.models import Camera, DetectionEvent, Person, Tenant
 from vms_face.infra.detection_cache import LatestDetectionCache, get_detection_cache
 from vms_face.infra.detection_state import StatePublisher, get_state_publisher
@@ -72,7 +73,22 @@ from vms_face.infra.postgres import session_scope
 from vms_face.infra.recognizers import Recognizer, get_recognizer
 from vms_face.infra.redis_bus import RedisBus, get_bus
 from vms_face.pipeline.orchestrator import StreamContext, StreamOrchestrator
+from vms_face.services import audit as audit_log
 from vms_face.services.enrollment import EnrollmentService
+from vms_face.services.person_intake import clean_note, parse_role, parse_watch_level
+from vms_face.services.enrollment import best_similarity
+from vms_face.services.photo_intake import (
+    OUTCOME_NEEDS_CONFIRMATION,
+    OUTCOME_NONE_ACCEPTED,
+    REJECT_DIFFERENT_PERSON,
+    REJECT_EMPTY,
+    PhotoResult,
+    collect_photos,
+    different_person_detail,
+    reject_reason_for,
+    rejection_summary,
+    request_outcome,
+)
 from vms_face.services.detection_zones import normalize_zones
 from vms_face.services.face_quality import FaceQualityGate
 from vms_face.services.sharding import forward_to_owner, owns
@@ -579,72 +595,348 @@ async def logs(
 @router.post("/upload")
 async def upload(
     name: str = Form(...),
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None),
+    files: list[UploadFile] | None = File(None),
+    role: str | None = Form(None),
+    watch_level: str | None = Form(None),
+    watch_note: str | None = Form(None),
+    allow_duplicate_name: bool = Form(False),
+    confirm_different_person: bool = Form(False),
     session: AsyncSession = Depends(db_session),
     tenant: Tenant = Depends(request_tenant),
     enroller: EnrollmentService = Depends(enrollment),
     actor: str = Depends(operator_id),
 ) -> dict[str, Any]:
-    """Frontend posts this from the 'Add Face' dialog. Maps to:
-      - find-or-create Person under the caller's ORG tenant (race-safe)
-      - enroll the uploaded image into that tenant's gallery
-      - audit log entry"""
-    image_bytes = await file.read()
-    if not image_bytes:
-        raise HTTPException(400, "empty file")
+    """Add one person from the app's add form, with up to five photos of them.
 
+    Maps to:
+      - judge every photo first (detect, quality-gate, embed) and decide
+        whether they are even the same face
+      - create a Person under the caller's ORG tenant, with the category and
+        (optionally) the watch level the form chose
+      - enroll each accepted photo into that tenant's gallery
+      - audit log entry when a watch level was set
+
+    FIVE PHOTOS, NOT ONE. A face enrolled from one angle is recognised from
+    that angle: enrol a front-on photo and the person walking past a camera
+    mounted to their left is a stranger to the system. The storage has always
+    been a list (`face_enrollments` is one row per photo), but the only route
+    that could add a second one was reachable by being refused for a duplicate
+    name first. `files` is the new field; the old single `file` is still
+    accepted, because the mobile app and every saved integration send it.
+
+    NOTHING IS WRITTEN UNTIL EVERY PHOTO HAS BEEN JUDGED. This route used to
+    create the person and then enrol, so a photo with no face in it produced a
+    person with no face on file: a name in the list that no camera can match,
+    and one that then blocks the name for the real attempt. Now each photo gets
+    a result of its own -- accepted, or refused with the reason -- and the
+    person is created only if at least one was accepted. If none was, the
+    answer is 422 with the reasons and there is no person to clean up.
+
+    THE NAME IS NO LONGER A KEY. This route used to find-or-create by name, so
+    uploading "Priya Sharma" when a Priya Sharma already existed silently added
+    the photo to HER gallery -- a second person's face enrolled under the first
+    person's identity, which is the worst outcome a face system has. Two people
+    really can share a name (and must be allowed to), so the route cannot
+    decide which was meant: it refuses with 409 and lets the operator say.
+    `allow_duplicate_name` is that answer. Adding a photo to someone who is
+    already enrolled is a different request with a different route
+    (POST /persons/{id}/enrollments).
+
+    THE PHOTOS MUST BE OF ONE PERSON. Every photo after the first accepted one
+    is compared against it, and a photo too far from it stops the request with
+    409 and the figure, until `confirm_different_person` says the operator has
+    looked and is sure. Without that check, picking the wrong file out of a
+    folder enrols a stranger's face under this person's name, after which the
+    cameras answer with the wrong name and nothing on screen says so.
+    """
     full_name = name.strip()
     if not full_name:
         raise HTTPException(400, "name is required")
 
+    # Read the bytes once, in request order: the new list field first, then the
+    # legacy single field, so a client sending both does not have its photo
+    # judged twice. collect_photos drops byte-identical repeats.
+    pairs: list[tuple[str, bytes]] = []
+    for item in files or []:
+        pairs.append((item.filename or "photo", await item.read()))
+    if file is not None:
+        pairs.append((file.filename or "photo", await file.read()))
+
+    max_photos = int(settings.enrollment_max_photos)
+    try:
+        photos = collect_photos(pairs, max_photos=max_photos)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+    # Category and level are read before anything is written, so a request that
+    # names a level nobody can parse is refused rather than creating a person
+    # the operator believes is flagged and who is not.
+    try:
+        new_role = parse_role(role) or PersonRole.UNKNOWN
+        level = parse_watch_level(watch_level) or WatchLevel.NONE
+        note = clean_note(level, watch_note)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
     rows = await session.execute(
         select(Person).where(Person.tenant_id == tenant.id, Person.full_name == full_name)
     )
-    person = rows.scalar_one_or_none()
-    if person is None:
-        # Race-safe insert: tenant_id+external_id has a unique constraint;
-        # full_name doesn't, so a duplicate full_name is allowed (different
-        # people can share names — DPDP / RTI explicitly require this).
-        person = Person(
+    # .first(), not scalar_one_or_none(): an account that already has two
+    # people of the same name made the old call raise MultipleResultsFound,
+    # which reached the operator as a 500 with no explanation.
+    taken = rows.scalars().first()
+    if taken is not None and not allow_duplicate_name:
+        raise HTTPException(
+            409,
+            detail={
+                "detail": (
+                    f"someone called {full_name} is already enrolled -- say whether "
+                    "this is the same person or a different one with the same name"
+                ),
+                "code": "PERSON_NAME_TAKEN",
+                "person_id": str(taken.id),
+            },
+        )
+
+    # ── Judge every photo, write nothing ──────────────────────────────────
+    threshold = float(settings.enrollment_same_person_min_similarity)
+    results: list[PhotoResult] = []
+    prepared_by_index: dict[int, Any] = {}
+    reference = None  # the first accepted photo's embedding
+
+    for photo in photos:
+        if not photo.data:
+            results.append(
+                PhotoResult(
+                    index=photo.index,
+                    filename=photo.filename,
+                    accepted=False,
+                    reason=REJECT_EMPTY,
+                    detail="the file was empty",
+                )
+            )
+            continue
+        try:
+            prepared = await enroller.prepare_face(photo.data)
+        except InferenceError as e:
+            results.append(
+                PhotoResult(
+                    index=photo.index,
+                    filename=photo.filename,
+                    accepted=False,
+                    reason=reject_reason_for(str(e)),
+                    detail=str(e),
+                )
+            )
+            continue
+
+        # Within one add request the yardstick is the FIRST ACCEPTED PHOTO, not
+        # the gallery: this person has no gallery yet. The first photo is the
+        # operator's statement of who is being added, and every later one is
+        # measured against it.
+        similarity = None if reference is None else best_similarity(prepared.embedding, [reference])
+        if (
+            similarity is not None
+            and similarity < threshold
+            and not confirm_different_person
+        ):
+            results.append(
+                PhotoResult(
+                    index=photo.index,
+                    filename=photo.filename,
+                    accepted=False,
+                    reason=REJECT_DIFFERENT_PERSON,
+                    detail=different_person_detail(similarity, threshold),
+                    similarity=round(similarity, 4),
+                )
+            )
+            continue
+
+        if reference is None:
+            reference = prepared.embedding
+        prepared_by_index[photo.index] = prepared
+        results.append(
+            PhotoResult(
+                index=photo.index,
+                filename=photo.filename,
+                accepted=True,
+                similarity=None if similarity is None else round(similarity, 4),
+                quality_score=prepared.quality_score,
+                det_score=prepared.det_score,
+            )
+        )
+
+    outcome = request_outcome(results, confirmed=confirm_different_person)
+    if outcome == OUTCOME_NONE_ACCEPTED:
+        raise HTTPException(
+            422,
+            detail={
+                "detail": (
+                    "none of these photos could be used, so nobody was added -- "
+                    "try a clear, front-facing photo"
+                ),
+                "code": "NO_USABLE_PHOTO",
+                "reasons": rejection_summary(results),
+                "photos": [r.as_dict() for r in results],
+            },
+        )
+    if outcome == OUTCOME_NEEDS_CONFIRMATION:
+        mismatches = [r for r in results if r.reason == REJECT_DIFFERENT_PERSON]
+        worst = min((r.similarity for r in mismatches if r.similarity is not None), default=None)
+        raise HTTPException(
+            409,
+            detail={
+                "detail": (
+                    "one of these photos may be a different person -- "
+                    "confirm if you are sure they are the same"
+                ),
+                "code": "PHOTO_DIFFERENT_PERSON",
+                "similarity": worst,
+                "threshold": threshold,
+                "photos": [r.as_dict() for r in results],
+            },
+        )
+
+    # ── Now, and only now, write ──────────────────────────────────────────
+    # Race-safe insert: tenant_id+external_id has a unique constraint;
+    # full_name doesn't, so a duplicate full_name is allowed (different
+    # people can share names — DPDP / RTI explicitly require this).
+    person = Person(
+        tenant_id=tenant.id,
+        full_name=full_name,
+        role=new_role,
+        external_id=None,
+        watch_level=level,
+        watch_note=note,
+        # Who flagged this person and when. Left NULL unless a level was
+        # actually set: a flagged person with a reason but no author is
+        # missing the half that matters when the decision is questioned.
+        watch_set_by=actor if level is not WatchLevel.NONE else None,
+        watch_set_at=dt.datetime.now(dt.UTC) if level is not WatchLevel.NONE else None,
+    )
+    session.add(person)
+    await session.commit()
+    await session.refresh(person)
+
+    saved = 0
+    for photo in photos:
+        prepared = prepared_by_index.get(photo.index)
+        if prepared is None:
+            continue
+        try:
+            record = await enroller.commit_face(
+                session,
+                person=person,
+                prepared=prepared,
+                source="upload",
+                operator_id=actor,
+            )
+            await session.commit()
+            await session.refresh(record)
+        except Exception as e:  # noqa: BLE001 — any store failure, named per photo
+            # One photo failing to STORE (MinIO, Qdrant) must not lose the
+            # others. It is reported in that photo's own result, which is the
+            # only place the operator can act on it.
+            await session.rollback()
+            log.warning("enrolment write failed", person_id=str(person.id), err=str(e))
+            results[photo.index].accepted = False
+            results[photo.index].reason = reject_reason_for(str(e))
+            results[photo.index].detail = f"could not be stored: {e}"
+            continue
+        results[photo.index].enrollment_id = str(record.id)
+        saved += 1
+
+    if saved == 0:
+        # Every photo passed judgement and every one failed to store. Leaving
+        # the person behind would be the exact defect this route was rewritten
+        # to remove, so the row goes with them.
+        #
+        # Re-read before deleting: the rollback above expired `person`, and
+        # deleting an expired instance makes SQLAlchemy lazy-load it, which on
+        # the async engine raises MissingGreenlet -- a 500 instead of the 422
+        # the operator needs, with the orphan person still on file.
+        orphan = await session.get(Person, person.id)
+        if orphan is not None:
+            await session.delete(orphan)
+            await session.commit()
+        raise HTTPException(
+            422,
+            detail={
+                "detail": "no photo could be stored, so nobody was added",
+                "code": "NO_USABLE_PHOTO",
+                "reasons": rejection_summary(results),
+                "photos": [r.as_dict() for r in results],
+            },
+        )
+
+    if person.watch_level is not WatchLevel.NONE:
+        # Only a level is audited here. Enrolling somebody is ordinary work;
+        # putting them on a list that makes cameras alarm is the act that has
+        # to be answerable for later.
+        await audit_log.record(
+            actor=f"user:{actor}",
+            actor_kind="user",
+            action="create_person",
             tenant_id=tenant.id,
-            full_name=full_name,
-            role=PersonRole.UNKNOWN,
-            external_id=None,
+            target_type="person",
+            target_id=str(person.id),
+            reason="POST /upload",
+            metadata={
+                "role": person.role.value,
+                "watch_level": person.watch_level.value,
+                "watch_note": person.watch_note,
+                "photos_accepted": saved,
+                "photos_rejected": len(results) - saved,
+            },
         )
-        session.add(person)
-        await session.commit()
-        await session.refresh(person)
 
-    try:
-        record = await enroller.enroll_image(
-            session,
-            person_id=person.id,
-            image_bytes=image_bytes,
-            source="upload",
-            operator_id=actor,
-        )
-        await session.commit()
-        await session.refresh(record)
-    except InferenceError as e:
-        raise HTTPException(422, str(e)) from e
-
+    first_saved = next((r for r in results if r.enrollment_id), None)
     return {
         "ok": True,
         "person_id": str(person.id),
-        "enrollment_id": str(record.id),
+        # Kept, and kept FIRST: every existing caller reads a single
+        # `enrollment_id` and a response that only carried the list would
+        # break the mobile app and the saved integrations on the same day
+        # this shipped.
+        "enrollment_id": first_saved.enrollment_id if first_saved else None,
         "name": person.full_name,
+        # The row as it was filed, so the page is not guessing at what it just
+        # created while it waits for the list to come back.
+        "role": person.role.value,
+        "watch_level": person.watch_level.value,
+        # One entry per file the request carried, in the order they were sent,
+        # so the page can mark each thumbnail still on screen.
+        "photos": [r.as_dict() for r in results],
+        "accepted": saved,
+        "rejected": len(results) - saved,
     }
 
 
-async def _person_for_name(session: AsyncSession, tenant: Tenant, name: str) -> Person:
-    """Find-or-create a Person by name within a tenant (race-safe)."""
+async def _person_for_name(
+    session: AsyncSession,
+    tenant: Tenant,
+    name: str,
+    role: PersonRole = PersonRole.UNKNOWN,
+) -> Person:
+    """Find-or-create a Person by name within a tenant (race-safe).
+
+    `role` applies ONLY to a person this call creates. A ZIP must not
+    recategorise people who are already on file: re-uploading last term's
+    photos under "Students" would otherwise refile the staff who happen to
+    appear in it, and nothing on screen would say it had happened.
+
+    Find-or-create by name is right here and wrong in /upload: a ZIP says in
+    its own structure that one folder is one person, so two folders of the
+    same name are the operator's statement that they are the same person.
+    """
     full_name = (name or "").strip()[:255] or "Unknown"
     rows = await session.execute(
         select(Person).where(Person.tenant_id == tenant.id, Person.full_name == full_name)
     )
-    person = rows.scalar_one_or_none()
+    person = rows.scalars().first()
     if person is None:
-        person = Person(tenant_id=tenant.id, full_name=full_name, role=PersonRole.UNKNOWN, external_id=None)
+        person = Person(tenant_id=tenant.id, full_name=full_name, role=role, external_id=None)
         session.add(person)
         await session.commit()
         await session.refresh(person)
@@ -654,6 +946,7 @@ async def _person_for_name(session: AsyncSession, tenant: Tenant, name: str) -> 
 @router.post("/upload-dataset")
 async def upload_dataset(
     file: UploadFile = File(...),
+    role: str | None = Form(None),
     session: AsyncSession = Depends(db_session),
     tenant: Tenant = Depends(request_tenant),
     enroller: EnrollmentService = Depends(enrollment),
@@ -667,10 +960,25 @@ async def upload_dataset(
     their filename stem. Each image → find-or-create Person (by name, in this
     tenant) → enroll into that tenant's gallery. Non-face / low-quality images
     are skipped and counted, never fatal. Once enrolled, the live pipeline
-    (which scopes its gallery by Camera.tenant_id) starts recognising them."""
+    (which scopes its gallery by Camera.tenant_id) starts recognising them.
+
+    `role` is the category the bulk form chose, and now reaches the people it
+    creates: until this, the choice was written into the archive's S3 metadata
+    and then dropped, so a ZIP uploaded as "Students" produced a hundred people
+    filed as "not set" and somebody had to set each one by hand.
+
+    There is deliberately no watch level here. One mistake on this form would
+    otherwise flag an entire batch, and a hundred people put on a watch list by
+    a dropdown is not a decision anyone can defend -- flagging stays one person
+    at a time, with a reason attached to each."""
     import io
     import os as _os
     import zipfile
+
+    try:
+        new_role = parse_role(role) or PersonRole.UNKNOWN
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
 
     raw = await file.read()
     if not raw:
@@ -708,7 +1016,7 @@ async def upload_dataset(
                 continue
             person = person_cache.get(person_name)
             if person is None:
-                person = await _person_for_name(session, tenant, person_name)
+                person = await _person_for_name(session, tenant, person_name, role=new_role)
                 person_cache[person_name] = person
             await enroller.enroll_image(
                 session, person_id=person.id, image_bytes=data, source="dataset", operator_id=actor,
@@ -727,10 +1035,18 @@ async def upload_dataset(
             if len(errors) < 20:
                 errors.append(f"{base}: {e}")
 
-    log.info("dataset enrolled", tenant=str(tenant.id), persons=len(by_person), enrolled=enrolled, skipped=skipped)
+    log.info(
+        "dataset enrolled",
+        tenant=str(tenant.id),
+        persons=len(by_person),
+        enrolled=enrolled,
+        skipped=skipped,
+        role=new_role.value,
+    )
     return {
         "ok": True,
         "tenant": str(tenant.id),
+        "role": new_role.value,
         "persons": len(by_person),
         "enrolled": enrolled,
         "skipped": skipped,
@@ -744,22 +1060,42 @@ async def list_faces(
     session: AsyncSession = Depends(db_session),
     tenant: Tenant = Depends(request_tenant),
 ) -> dict[str, Any]:
-    """List the watchlist people enrolled in the caller's org tenant, with a
-    per-person enrollment (image) count. Powers the Face Watchlist grid."""
+    """List the people enrolled in the caller's org tenant, with a per-person
+    enrollment (image) count. Powers the Known people grid.
+
+    Returns the whole person, not a summary, so the edit screen has something
+    to open with: without external_id, the watch level and its reason, and the
+    dates, a page could show a person but not let anyone act on them.
+
+    The existing four keys (person_id, name, role, images) are unchanged and
+    still first, because other callers -- zone setup's name suggestions among
+    them -- already read this shape.
+    """
     from sqlalchemy import func as sa_func
     from vms_face.domain.models import FaceEnrollment as _FE
 
     rows = await session.execute(
-        select(Person.id, Person.full_name, Person.role, sa_func.count(_FE.id))
+        select(Person, sa_func.count(_FE.id))
         .select_from(Person)
         .outerjoin(_FE, _FE.person_id == Person.id)
         .where(Person.tenant_id == tenant.id)
-        .group_by(Person.id, Person.full_name, Person.role)
+        .group_by(Person.id)
         .order_by(Person.full_name)
     )
     faces = [
-        {"person_id": str(pid), "name": name, "role": getattr(role, "value", str(role)), "images": int(cnt)}
-        for (pid, name, role, cnt) in rows.all()
+        {
+            "person_id": str(p.id),
+            "name": p.full_name,
+            "role": getattr(p.role, "value", str(p.role)),
+            "images": int(cnt),
+            "external_id": p.external_id,
+            "watch_level": getattr(p.watch_level, "value", str(p.watch_level or "none")),
+            "watch_note": p.watch_note,
+            "is_active": bool(p.is_active),
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+            "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+        }
+        for (p, cnt) in rows.all()
     ]
     return {"ok": True, "tenant": str(tenant.id), "count": len(faces), "faces": faces}
 

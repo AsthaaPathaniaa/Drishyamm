@@ -65,10 +65,18 @@ const errorHandler = (err, req, res, next) => {
     ? err.code
     : undefined;
 
+  // Facts the client must RENDER, not just branch on -- the per-photo verdicts
+  // of a refused multi-photo enrolment, for instance. Same rules as `code`:
+  // 4xx only, intentional errors only, and only what the thrower put there.
+  const details = statusCode < 500 && err.isOperational && err.details && typeof err.details === 'object'
+    ? err.details
+    : undefined;
+
   res.status(statusCode).json({
     success: false,
     message: safeMessage,
     ...(code ? { code } : {}),
+    ...(details ? { details } : {}),
   });
 };
 

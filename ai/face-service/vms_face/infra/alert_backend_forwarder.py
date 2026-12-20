@@ -8,9 +8,12 @@ which the backend turns into an in-app alert + a phone push:
     match worker  --XADD vms.alerts-->  (this)  --POST /ai/events-->  backend
                                                   backend → ai_events + push
 
-What is forwarded (product decision 2026-07-09):
-    kind == "alert"    → watchlist / blacklist hit   → severity "critical"
-    kind == "unknown"  → unrecognised person         → severity "warning"
+What is forwarded (product decision 2026-07-09, severity revised 2026-12-18):
+    kind == "alert"    → watchlist hit   → severity "warning"
+                       → blacklist hit   → severity "critical"
+    kind == "unknown"  → unrecognised person → severity "warning"
+An alert carrying no watch_level at all is an alert raised before levels
+existed, and every one of those was a blacklist hit, so it stays critical.
 Routine recognised faces (kind == "match") are NOT forwarded — they ride the
 ephemeral overlay channel (see backend_forwarder.py) and must never become
 alerts. Persisting a row per recognised face is exactly what flooded the alerts
@@ -36,15 +39,30 @@ import httpx
 
 from vms_face.config import settings
 from vms_face.core.logging import get_logger
+from vms_face.domain.enums import alert_watch_level, watch_severity
 from vms_face.infra.redis_bus import get_bus
 
 log = get_logger(__name__)
 
 # kind -> (backend eventType, severity). Only these kinds are forwarded.
+# The severity here is the FALLBACK for an alert; the real one comes from the
+# person's watch level, via _severity_of() below.
 _KIND_MAP: dict[str, tuple[str, str]] = {
-    "alert": ("person.alert", "critical"),    # blacklist / watchlist hit
+    "alert": ("person.alert", "critical"),    # blacklist hit, or a pre-2026-12 alert
     "unknown": ("person.unknown", "warning"),  # unrecognised person
 }
+
+
+def _severity_of(p: dict[str, Any], kind_default: str) -> str:
+    """How loud this alert should be.
+
+    Only a person-match alert has a level to read. An unrecognised face keeps
+    the severity its kind sets, because there is no person and so nothing to
+    be on a list.
+    """
+    if p.get("kind") != "alert":
+        return kind_default
+    return watch_severity(p.get("watch_level"))
 
 _GROUP = "backend-alert-forwarder"
 _CONSUMER = "alert-fwd-1"
@@ -91,6 +109,11 @@ async def _post_event(
         log.warning("alert-forwarder: event POST failed", err=str(e))
 
 
+def _level_label(p: dict[str, Any], kind: str | None) -> str | None:
+    """The watch level to put on an alert's payload, or None if it is not one."""
+    return alert_watch_level(p.get("watch_level")).value if kind == "alert" else None
+
+
 def _build_body(p: dict[str, Any], user_id: str, event_type: str, severity: str) -> dict[str, Any]:
     kind = p.get("kind")
     return {
@@ -105,7 +128,16 @@ def _build_body(p: dict[str, Any], user_id: str, event_type: str, severity: str)
         "payload": {
             "matchedName": p.get("person_name"),
             "personId": p.get("person_id"),
-            "role": "blacklist" if kind == "alert" else None,
+            # Was hardcoded to "blacklist" for every alert, which is what made
+            # a watchlisted person read as blacklisted all the way through to
+            # the push notification and the printed report. Normalised rather
+            # than passed through, so an alert with no level -- raised before
+            # levels existed, or through the legacy role -- still arrives as
+            # blacklist and not as an empty field the backend has to guess at.
+            # The watch note is NOT sent: a reason written for an operator
+            # should not travel to a phone screen.
+            "role": _level_label(p, kind),
+            "watchLevel": _level_label(p, kind),
             "similarity": p.get("similarity"),
             "snapshotUri": p.get("snapshot_uri"),
             "kind": kind,
@@ -193,7 +225,8 @@ async def run_alert_backend_forwarder(stop: asyncio.Event) -> None:
                         seen = {k: v for k, v in seen.items() if v > now}
                     seen[dkey] = now + cooldown
 
-                    event_type, severity = mapped
+                    event_type, kind_default = mapped
+                    severity = _severity_of(p, kind_default)
                     body = _build_body(p, user_id, event_type, severity)
                     await _post_event(client, base, token, body)
                 finally:

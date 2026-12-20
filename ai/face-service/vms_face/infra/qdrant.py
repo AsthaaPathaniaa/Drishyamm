@@ -194,6 +194,40 @@ class QdrantStore:
         )
         return bool(points)
 
+    async def vectors_for_points(self, point_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, list[float]]:
+        """Fetch the stored vectors for specific points, keyed by point id.
+
+        Used by the same-person check at enrolment: the candidate photo has to
+        be compared against the vectors this person is ALREADY matched by, and
+        those are the only vectors that answer "would the cameras call these
+        two faces the same human". Re-embedding the stored crops instead would
+        compare the candidate against the thumbnails, which are enhanced for
+        human eyes and are not what the matcher consumes.
+
+        Missing points are simply absent from the result: an enrolment row
+        whose vector was lost (a collection migration, a janitor run) must not
+        stop a new photo from being added.
+        """
+        ids = [str(p) for p in point_ids]
+        if not ids:
+            return {}
+        points = await self._client.retrieve(
+            collection_name=self._collection,
+            ids=ids,
+            with_payload=False,
+            with_vectors=True,
+        )
+        out: dict[uuid.UUID, list[float]] = {}
+        for p in points:
+            vector = getattr(p, "vector", None)
+            # Named-vector collections hand back a dict; ours is unnamed, but
+            # tolerate both rather than raise on a collection we did not create.
+            if isinstance(vector, dict):
+                vector = next(iter(vector.values()), None)
+            if vector:
+                out[uuid.UUID(str(p.id))] = list(vector)
+        return out
+
     async def delete_points(self, point_ids: Iterable[uuid.UUID]) -> None:
         await self._client.delete(
             collection_name=self._collection,
