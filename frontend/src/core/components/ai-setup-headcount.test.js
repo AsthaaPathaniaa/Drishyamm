@@ -18,7 +18,8 @@ import { readFileSync } from 'node:fs';
 
 import {
   HEADCOUNT_NEEDS_AI, IN_AREAS_LABEL, IN_AREAS_NOTE, WHOLE_VIEW_LABEL, WHOLE_VIEW_NOTE,
-  aiOnAfterSave, countingAreasLink, countingScope, planHeadcountChange,
+  aiOffWarningCopy, aiOnAfterSave, countingAreasLink, countingScope, countingStopsOnAiOff,
+  planHeadcountChange,
 } from './ai-setup-headcount.js';
 
 /** One row as GET /ai/cameras serialises it (serializeAiCamera, backend). */
@@ -304,4 +305,62 @@ test('footfall and restricted zones are deliberately left without a switch', () 
   // does apply to them.
   assert.match(fallthrough, /<Link/);
   assert.match(fallthrough, /<SetupLink/);
+});
+
+/* ── turning the master OFF while counting is on ────────────────────────────
+ *
+ * The asked direction. What is checked: the question is raised only for a
+ * camera that is counting RIGHT NOW (a stored tick, not a draft one), an
+ * absent or false tick is never asked about, and the sentence names both the
+ * camera and what survives -- because the fear that turning AI off discards a
+ * drawn counting area is the reason an operator would avoid the switch, and
+ * the copy is the only thing that answers it.
+ */
+
+test('the question is asked only when a count is actually running', () => {
+  assert.equal(countingStopsOnAiOff(row({ headcount: { enabled: true } })), true);
+  assert.equal(countingStopsOnAiOff(row({ headcount: { enabled: false } })), false);
+  // A camera nobody asked to count switches off with no question: a dialog
+  // that always appears is a dialog nobody reads.
+  assert.equal(countingStopsOnAiOff(row()), false);
+  assert.equal(countingStopsOnAiOff(undefined), false);
+});
+
+test('a tick that is merely truthy is not a running count', () => {
+  // Strictly `=== true`, matching `wanted` in modules/headcount/counting-status.
+  // A row that arrives with enabled: 1 or 'yes' is a row whose shape changed,
+  // and guessing its meaning is how two pages come to disagree.
+  assert.equal(countingStopsOnAiOff(row({ headcount: { enabled: 1 } })), false);
+  assert.equal(countingStopsOnAiOff(row({ headcount: { enabled: 'true' } })), false);
+});
+
+test('the dialog names the camera, what stops, and what is kept', () => {
+  const copy = aiOffWarningCopy(row({ name: 'Gate 2', headcount: { enabled: true } }));
+  assert.match(copy.body, /Gate 2/);
+  // Not only counting stops -- saying so is what stops this reading as a
+  // head-count-only switch.
+  assert.match(copy.body, /every other AI feature/);
+  // The reversibility promise. Without it the operator has to guess whether
+  // the area they drew survives, and the safe guess is "don't touch it".
+  assert.match(copy.body, /counting area stays drawn/);
+  assert.match(copy.body, /as soon as you switch AI back on/);
+  // "Cancel" would not say what leaving means.
+  assert.equal(copy.cancelLabel, 'Keep AI on');
+  assert.match(copy.confirmLabel, /stop counting/);
+});
+
+test('a camera with no name still gets a sentence that reads', () => {
+  assert.match(aiOffWarningCopy({ monitorId: 'cam-9' }).body, /^cam-9 is counting/);
+  assert.match(aiOffWarningCopy(undefined).body, /^This camera is counting/);
+});
+
+test('the drawer asks before it disables, and only then', () => {
+  // The decision belongs to ai-setup-headcount.js, but the GUARD has to be in
+  // the click handler or the question never gets asked. Read as source: a
+  // render test would pass with the dialog wired to nothing.
+  const src = readFileSync(new URL('./AiSetupDrawer.jsx', import.meta.url), 'utf8');
+  assert.match(src, /if \(countingStopsOnAiOff\(camera\)\) \{/);
+  assert.match(src, /setAskingAiOff\(true\);/);
+  // And the confirm path must actually send the disable call.
+  assert.match(src, /await submit\(buildDisablePayload\(camera\)\);/);
 });
