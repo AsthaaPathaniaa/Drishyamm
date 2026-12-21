@@ -284,6 +284,41 @@ class Settings(BaseSettings):
     insightface_serialize_calls: bool = False
     insightface_det_threshold: float = 0.5
     insightface_rec_threshold: float = 0.62
+
+    # ── Enrolling a person from photos ────────────────────────────────────
+    #
+    # Both of these were read at call sites before they were ever declared
+    # here, which is an AttributeError on a pydantic settings object, not a
+    # fallback: every enrolment upload raised 500 and the rename path raised
+    # 500 instead of the 409 it had a sentence written for.
+    #
+    # The ceiling is what one request may carry. Five is the page's own limit
+    # and the number the operator is shown, so the server agrees with the UI
+    # rather than refusing a sixth photo with a different sentence.
+    enrollment_max_photos: int = 5
+    # The floor for "is this the same person as one already enrolled?". It is
+    # deliberately BELOW this deployment's live 1:N match floor
+    # (INSIGHTFACE_REC_THRESHOLD, 0.62 above): enrolment asks a laxer question
+    # than recognition on purpose, because the cost of the two mistakes is not
+    # the same. A missed duplicate splits one person into two records, which an
+    # admin can merge; a false duplicate blocks a real enrolment and is
+    # answered by confirming. If 0.62 changes, this reasoning changes with it.
+    #
+    # Not yet measured against real vectors from this deployment -- it is a
+    # defensible starting point, not a verified one.
+    enrollment_same_person_min_similarity: float = 0.45
+
+    # ── Renaming a person ─────────────────────────────────────────────────
+    #
+    # Off, and meant to stay off until attendance stops identifying people by
+    # name: a rename today would split one person's attendance history in two.
+    # The route turns this into a 409 carrying that sentence, and saves every
+    # other field in the same request, so fixing a category is not blocked by
+    # a rename nobody asked for.
+    person_rename_enabled: bool = False
+    # Once a day, as the dialog tells the operator. Read BEFORE the switch
+    # above, so it has to exist even while renaming is off.
+    person_rename_interval_hours: int = 24
     # Crowd false-positive guard: a live 1:N match is only asserted when the top
     # identity beats the nearest DIFFERENT identity by at least this cosine margin.
     # In dense scenes two enrolled people can both sit near a live face — asserting
