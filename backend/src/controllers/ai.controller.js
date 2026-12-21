@@ -2529,9 +2529,11 @@ const deletePersonPhoto = asyncHandler(async (req, res) => {
 // These helpers isolate each response to the caller's OWN cameras:
 //   - rows that carry a camera code (crossings.stream, alerts.camera) filter
 //     directly against the caller's owned camera set;
-//   - rows keyed only by person name (attendance.people, activity.people,
-//     sessions, history) have no camera field, so we derive the set of names
-//     seen on the caller's own cameras from the crossings feed and filter by it.
+//   - rows about a PERSON (attendance.people, activity.people, sessions,
+//     history) have no camera field, so we derive the set of people seen on
+//     the caller's own cameras from the crossings feed and filter by it.
+//     That set is keyed by the person's id wherever the rows carry one; see
+//     activityOwnedPeople and ownsPerson for why the id and not the name.
 // Scoping fails CLOSED: on any error the caller gets their own (possibly empty)
 // view, never the global one.
 
@@ -2544,30 +2546,77 @@ async function activityOwnedCodes(req) {
   return new Set(cams.map((c) => c.monitorId).filter(Boolean));
 }
 
-/** Person names seen on the caller's own cameras (from the crossings feed). */
-async function activityOwnedNames(codes) {
+/**
+ * The people seen on the caller's own cameras: their ids, and their names.
+ *
+ * TWO sets, because a row can arrive carrying either. `person_key` is the
+ * person's permanent id, and it is what this scoping is built on now: the set
+ * used to hold NAMES ONLY, so two organisations that each employ a Priya
+ * Sharma showed each other's Priya -- her arrival time, her hours, and whether
+ * she is on site right now, on a stranger's screen. Names are still collected,
+ * because rows written before the id existed carry nothing else and would
+ * otherwise vanish from their own organisation's page.
+ *
+ * `ok` says whether the crossings feed could be read at all. Either way the
+ * caller sees nobody rather than everybody -- the scoping fails CLOSED -- but
+ * "nobody is here" and "we could not work out who is yours" are different
+ * sentences, and the page is given the difference so it can say which.
+ */
+async function activityOwnedPeople(codes) {
   try {
     const { data } = await axios.get(`${ACTIVITY_BASE}/activity/crossings`, {
       params: { limit: 5000 }, timeout: 8000,
     });
+    const keys = new Set();
     const names = new Set();
     for (const r of (data.crossings || [])) {
-      if (r && codes.has(r.stream) && r.name) names.add(r.name);
+      if (!r || !codes.has(r.stream)) continue;
+      if (r.person_key) keys.add(String(r.person_key));
+      if (r.name) names.add(r.name);
     }
-    return names;
+    return { keys, names, ok: true };
   } catch {
-    return new Set();   // fail closed: no names → caller sees nothing, not everything
+    // Fail closed: empty sets → the caller sees nothing, not everything.
+    return { keys: new Set(), names: new Set(), ok: false };
   }
 }
+
+/**
+ * Is this row about one of the caller's own people?
+ *
+ * THE ID DECIDES WHENEVER THE ROW HAS ONE, and the name is not consulted at
+ * all in that case. A row carrying somebody else's id is somebody else's row
+ * even when the two people are spelled identically, and a row carrying one of
+ * ours is ours even when the name on it is stale -- which is what used to make
+ * a renamed person disappear from her own page until every feed caught up.
+ *
+ * No id, only a name: fall back to the name, so rows written before ids
+ * existed still reach the organisation that owns them. Neither: the row
+ * belongs to nobody. There is nothing tying it to a camera, and keeping it
+ * would hand it to every account at once.
+ */
+function ownsPerson(owned, row, name) {
+  if (!row) return false;
+  if (row.person_key) return owned.keys.has(String(row.person_key));
+  return !!name && owned.names.has(name);
+}
+
+/**
+ * What a feed adds to its answer when it could not work out whose people these
+ * are. Absent on the normal path, so nothing downstream has to read it to
+ * behave; present only when the list on screen may be short for a reason the
+ * operator cannot see.
+ */
+const scopeNotice = (owned) => (owned.ok ? {} : { scope_ok: false });
 
 // GET /api/ai/activity/people → per-person totals for today (who / count / minutes)
 const activityPeople = asyncHandler(async (req, res) => {
   if (!ACTIVITY_BASE) throw new AppError('activity service URL is not configured', 502);
   try {
     const { data } = await axios.get(`${ACTIVITY_BASE}/activity/people`, { timeout: 8000 });
-    const names = await activityOwnedNames(await activityOwnedCodes(req));
-    const people = (data.people || []).filter((p) => names.has(p.name));
-    res.json({ ...data, people, total: people.length });
+    const owned = await activityOwnedPeople(await activityOwnedCodes(req));
+    const people = (data.people || []).filter((p) => ownsPerson(owned, p, p.name));
+    res.json({ ...data, people, total: people.length, ...scopeNotice(owned) });
   } catch (err) {
     logger.warn('activity/people proxy failed', { error: err.message });
     throw new AppError('activity service unavailable', 502);
@@ -2582,9 +2631,9 @@ const activitySessions = asyncHandler(async (req, res) => {
       params: { limit: req.query.limit || 100, date: req.query.date },
       timeout: 8000,
     });
-    const names = await activityOwnedNames(await activityOwnedCodes(req));
-    const sessions = (data.sessions || []).filter((s) => names.has(s.name));
-    res.json({ ...data, sessions, total: sessions.length });
+    const owned = await activityOwnedPeople(await activityOwnedCodes(req));
+    const sessions = (data.sessions || []).filter((s) => ownsPerson(owned, s, s.name));
+    res.json({ ...data, sessions, total: sessions.length, ...scopeNotice(owned) });
   } catch (err) {
     logger.warn('activity/sessions proxy failed', { error: err.message });
     throw new AppError('activity service unavailable', 502);
@@ -2598,9 +2647,9 @@ const activityHistory = asyncHandler(async (req, res) => {
     const { data } = await axios.get(`${ACTIVITY_BASE}/activity/history`, {
       params: { days: req.query.days || 7 }, timeout: 8000,
     });
-    const names = await activityOwnedNames(await activityOwnedCodes(req));
-    const people = (data.people || []).filter((p) => names.has(p.name || p.name));
-    res.json({ ...data, people });
+    const owned = await activityOwnedPeople(await activityOwnedCodes(req));
+    const people = (data.people || []).filter((p) => ownsPerson(owned, p, p.name));
+    res.json({ ...data, people, ...scopeNotice(owned) });
   } catch (err) {
     logger.warn('activity/history proxy failed', { error: err.message });
     throw new AppError('activity service unavailable', 502);
@@ -2633,11 +2682,11 @@ const activityAlerts = asyncHandler(async (req, res) => {
     const codes = await activityOwnedCodes(req);
     // Keep alerts on the caller's cameras; keep camera-less alerts only if their
     // subject was seen on an owned camera (never blanket-pass a global alert).
-    const names = await activityOwnedNames(codes);
+    const owned = await activityOwnedPeople(codes);
     const alerts = (data.alerts || []).filter(
-      (a) => (a.camera && codes.has(a.camera)) || (!a.camera && a.subject && names.has(a.subject)),
+      (a) => (a.camera && codes.has(a.camera)) || (!a.camera && ownsPerson(owned, a, a.subject)),
     );
-    res.json({ ...data, alerts, total: alerts.length });
+    res.json({ ...data, alerts, total: alerts.length, ...scopeNotice(owned) });
   } catch (err) {
     logger.warn('activity/alerts proxy failed', { error: err.message });
     throw new AppError('activity service unavailable', 502);
@@ -2719,12 +2768,12 @@ const activityEvents = asyncHandler(async (req, res) => {
     // Events are attendance + alerts merged; each carries a camera (or a subject
     // name). Scope to the caller's cameras / owned names.
     const codes = await activityOwnedCodes(req);
-    const names = await activityOwnedNames(codes);
+    const owned = await activityOwnedPeople(codes);
     const events = (data.events || []).filter(
       (e) => (e.camera && codes.has(e.camera)) || (e.stream && codes.has(e.stream))
-        || (!e.camera && !e.stream && (e.name || e.subject) && names.has(e.name || e.subject)),
+        || (!e.camera && !e.stream && ownsPerson(owned, e, e.name || e.subject)),
     );
-    res.json({ ...data, events, total: events.length });
+    res.json({ ...data, events, total: events.length, ...scopeNotice(owned) });
   } catch (err) {
     logger.warn('activity/events proxy failed', { error: err.message });
     throw new AppError('activity service unavailable', 502);
@@ -2869,15 +2918,21 @@ const activityAttendance = asyncHandler(async (req, res) => {
   if (!ACTIVITY_BASE) throw new AppError('activity service URL is not configured', 502);
   try {
     const { data } = await axios.get(`${ACTIVITY_BASE}/activity/attendance`, { timeout: 8000 });
-    // Attendance people[] carry no camera field, so scope by the set of names
-    // seen on the caller's OWN cameras (derived from crossings). recent[] are
+    // Attendance people[] carry no camera field, so scope by the people seen
+    // on the caller's OWN cameras (derived from crossings). recent[] are
     // crossings and carry a stream code, so scope those directly.
     const codes = await activityOwnedCodes(req);
-    const names = await activityOwnedNames(codes);
-    const people = (data.people || []).filter((p) => names.has(p.name));
-    const inside = (data.inside || []).filter((p) => names.has(p.name));
+    const owned = await activityOwnedPeople(codes);
+    const people = (data.people || []).filter((p) => ownsPerson(owned, p, p.name));
+    const inside = (data.inside || []).filter((p) => ownsPerson(owned, p, p.name));
     const recent = (data.recent || []).filter((r) => codes.has(r.stream));
-    res.json({ ...data, people, inside, inside_count: inside.length, recent });
+    // inside_count is recomputed from the FILTERED list: the service's own
+    // count is the whole deployment's, and leaving it in place put other
+    // organisations' people into this account's "on site now" figure even
+    // after their rows had been dropped from the list under it.
+    res.json({
+      ...data, people, inside, inside_count: inside.length, recent, ...scopeNotice(owned),
+    });
   } catch (err) {
     logger.warn('activity/attendance proxy failed', { error: err.message });
     throw new AppError('activity service unavailable', 502);

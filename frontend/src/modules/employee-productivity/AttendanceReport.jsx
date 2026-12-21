@@ -423,6 +423,23 @@ export default function AttendanceReport() {
         </div>
       </div>
 
+      {/* The list is SHORT FOR A REASON THE OPERATOR CANNOT SEE.
+          Deciding whose people these are needs the entry/exit feed, and when
+          that feed cannot be read the server returns nobody rather than
+          everybody -- the safe answer, but on screen it is identical to a
+          quiet morning. An empty page that should say "we could not check"
+          gets read as "nobody came in", which is how a reporting gap becomes
+          an attendance figure somebody acts on. */}
+      {today?.scope_ok === false && (
+        <div className="mb-4 flex items-start gap-2 rounded-xl border border-warning-line bg-warning-soft px-4 py-3 text-small text-warning-ink">
+          <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>
+            This list may be incomplete. The entry and exit feed could not be read just now,
+            so we cannot tell which people are yours. It retries every few seconds.
+          </span>
+        </div>
+      )}
+
       {/* Summary — attendance at a glance, on the module-wide KPI card. */}
       <KpiBand
         cards={[
