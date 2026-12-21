@@ -67,9 +67,23 @@ CREATE INDEX IF NOT EXISTS ix_crossings_date ON crossings(date);
 CREATE INDEX IF NOT EXISTS ix_crossings_ts   ON crossings(ts);
 
 -- Per-person, per-day attendance summary (the intelligent roll-up).
+--
+-- KEYED BY THE PERSON, NOT BY THEIR NAME. The key used to be (date, name),
+-- which made a name an identity. Two consequences, both silent:
+--   * renaming somebody split their day in two -- the old row stayed behind
+--     with their morning in it and a new row started from the rename;
+--   * two different people who happen to share a name were ONE row, so their
+--     hours, their arrival time and their in/out counts were added together.
+-- `person_key` is the person's id in the face service. Where a row cannot be
+-- traced to exactly one person it is "name:<the name>", which is honest about
+-- what it is rather than pretending to be an identity.
+--
+-- `name` is still here, and is now DISPLAY ONLY: it is refreshed from the face
+-- service so that earlier days show a person's current name.
 CREATE TABLE IF NOT EXISTS attendance (
   date               TEXT NOT NULL,
-  name               TEXT NOT NULL,
+  person_key         TEXT NOT NULL,
+  name               TEXT,
   camera             TEXT,
   first_entry_ts     REAL,
   last_event_ts      REAL,
@@ -78,8 +92,24 @@ CREATE TABLE IF NOT EXISTS attendance (
   total_inside_sec   REAL DEFAULT 0,
   currently_inside   INTEGER DEFAULT 0,
   current_entered_at REAL,
-  PRIMARY KEY (date, name)
+  PRIMARY KEY (date, person_key)
 );
+CREATE INDEX IF NOT EXISTS ix_attendance_name ON attendance(name);
+
+-- Who the face service knows about, refreshed on every sync.
+--
+-- It exists so that the two paths that write attendance agree about who a
+-- person is. The recognition poller reads person ids straight from the face
+-- database; the line-crossing watcher only ever sees what the pipeline
+-- publishes, so when a frame carries no id it has to turn a name into one --
+-- and it must do that the SAME way the poller does, or one person ends up with
+-- two rows for one day.
+CREATE TABLE IF NOT EXISTS person_directory (
+  person_id  TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  updated_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_person_directory_name ON person_directory(name);
 
 -- Policy alerts (watchlist / stranger / after-hours). `dedup_key` is UNIQUE so a
 -- given (subject, type, session) fires ONCE — that's the per-identity cooldown.
@@ -108,7 +138,84 @@ class ActivityStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+        self._migrate_attendance_key()
         log.info("activity store ready at %s", self.path)
+
+    # -- schema migration --------------------------------------------------
+    def _migrate_attendance_key(self) -> None:
+        """Move an existing attendance table from (date, name) to (date, person_key).
+
+        SQLite cannot change a primary key in place, so the table is rebuilt:
+        create the new shape, copy every row into it, drop the old one, rename.
+        All of it in ONE transaction, so an interruption leaves the old table
+        untouched rather than half a new one.
+
+        THE DATABASE FILE IS COPIED FIRST. This is the only step in the whole
+        change that cannot be undone by deploying the previous version, and the
+        table it rewrites is the attendance record -- the thing somebody may be
+        asked to produce months from now. A WAL checkpoint runs before the copy,
+        because a plain file copy of a WAL database can otherwise miss committed
+        rows that are still only in the -wal file.
+
+        Every row is copied with person_key = "name:<name>" and NOT with a
+        guessed id: this step runs without the face service, so it cannot know
+        whether a name belongs to one person or to three. Turning those keys
+        into real ids is a separate, repeatable step (resolve_person_keys),
+        which only acts where the answer is unambiguous.
+
+        Safe to run twice: it does nothing once person_key exists.
+        """
+        import shutil
+        import time as _time
+
+        cols = [r[1] for r in self._conn.execute("PRAGMA table_info(attendance)").fetchall()]
+        if not cols or "person_key" in cols:
+            return
+
+        rows = int(self._conn.execute("SELECT COUNT(*) FROM attendance").fetchone()[0])
+        backup = f"{self.path}.bak-attendance-{int(_time.time())}"
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._conn.commit()
+            shutil.copy2(self.path, backup)
+        except Exception:
+            log.exception("attendance migration: could not back up %s -- NOT migrating", self.path)
+            return
+
+        try:
+            with self._conn:                       # one transaction
+                self._conn.execute(
+                    "CREATE TABLE attendance_new ("
+                    " date TEXT NOT NULL,"
+                    " person_key TEXT NOT NULL,"
+                    " name TEXT,"
+                    " camera TEXT,"
+                    " first_entry_ts REAL,"
+                    " last_event_ts REAL,"
+                    " in_count INTEGER DEFAULT 0,"
+                    " out_count INTEGER DEFAULT 0,"
+                    " total_inside_sec REAL DEFAULT 0,"
+                    " currently_inside INTEGER DEFAULT 0,"
+                    " current_entered_at REAL,"
+                    " PRIMARY KEY (date, person_key))"
+                )
+                self._conn.execute(
+                    "INSERT INTO attendance_new"
+                    " (date,person_key,name,camera,first_entry_ts,last_event_ts,"
+                    "  in_count,out_count,total_inside_sec,currently_inside,current_entered_at)"
+                    " SELECT date, 'name:' || name, name, camera, first_entry_ts, last_event_ts,"
+                    "        in_count, out_count, total_inside_sec, currently_inside, current_entered_at"
+                    " FROM attendance"
+                )
+                self._conn.execute("DROP TABLE attendance")
+                self._conn.execute("ALTER TABLE attendance_new RENAME TO attendance")
+                self._conn.execute("CREATE INDEX IF NOT EXISTS ix_attendance_name ON attendance(name)")
+        except Exception:
+            log.exception("attendance migration FAILED -- the backup is at %s", backup)
+            raise
+
+        log.warning("attendance migrated to person_key: %d rows carried over, backup at %s",
+                    rows, backup)
 
     def add_session(self, *, person_key, name, stream, date, start_ts, end_ts, duration_sec):
         with self._lock:
@@ -328,14 +435,27 @@ class ActivityStore:
             self._conn.commit()
 
     # -- attendance summary (per-person, per-day) -------------------------
-    def upsert_attendance(self, date: str, name: str, rec: dict) -> None:
+    @staticmethod
+    def name_key(name: str) -> str:
+        """The key for somebody we cannot trace to exactly one person.
+
+        Deliberately not just the name: a reader has to be able to tell a real
+        identity from a stand-in, and "name:Priya Sharma" says out loud that
+        this row is held together by a name and nothing stronger.
+        """
+        return f"name:{(name or '').strip()}"
+
+    def upsert_attendance(self, date: str, person_key: str, rec: dict) -> None:
+        """Write one person's day. `person_key` identifies them; `rec['name']`
+        is only what to show."""
         with self._lock:
             self._conn.execute(
                 """INSERT INTO attendance
-                     (date,name,camera,first_entry_ts,last_event_ts,in_count,out_count,
+                     (date,person_key,name,camera,first_entry_ts,last_event_ts,in_count,out_count,
                       total_inside_sec,currently_inside,current_entered_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(date,name) DO UPDATE SET
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(date,person_key) DO UPDATE SET
+                     name=excluded.name,
                      camera=excluded.camera,
                      first_entry_ts=excluded.first_entry_ts,
                      last_event_ts=excluded.last_event_ts,
@@ -343,11 +463,138 @@ class ActivityStore:
                      total_inside_sec=excluded.total_inside_sec,
                      currently_inside=excluded.currently_inside,
                      current_entered_at=excluded.current_entered_at""",
-                (date, name, rec.get("camera"), rec.get("first_entry_ts"), rec.get("last_event_ts"),
+                (date, person_key, rec.get("name"), rec.get("camera"),
+                 rec.get("first_entry_ts"), rec.get("last_event_ts"),
                  rec.get("in_count", 0), rec.get("out_count", 0), rec.get("total_inside_sec", 0.0),
                  1 if rec.get("currently_inside") else 0, rec.get("current_entered_at")),
             )
             self._conn.commit()
+
+    # -- who the face service knows about ---------------------------------
+    def sync_person_directory(self, people) -> int:
+        """Replace the directory with (person_id, name) pairs from the face service.
+
+        Replaced rather than merged: somebody deleted from the gallery must stop
+        resolving, or their name would go on turning into an id that no longer
+        exists. Attendance rows already written keep their key -- the record of
+        a day that happened does not change because a person was removed later.
+        """
+        import time as _time
+        rows = [(str(pid), str(nm or "").strip(), _time.time())
+                for pid, nm in (people or []) if pid and str(nm or "").strip()]
+        with self._lock:
+            with self._conn:
+                self._conn.execute("DELETE FROM person_directory")
+                if rows:
+                    self._conn.executemany(
+                        "INSERT OR REPLACE INTO person_directory(person_id,name,updated_at) VALUES(?,?,?)",
+                        rows,
+                    )
+        return len(rows)
+
+    def person_key_for_name(self, name: str) -> str:
+        """One name -> one person, or a name-shaped stand-in.
+
+        THE ONE RULE THIS WHOLE CHANGE RESTS ON: a name becomes an identity only
+        when exactly one person has it. Two Priya Sharmas, or none, and the row
+        keeps a "name:" key. Guessing here is how one person's hours end up on
+        another person's record, which is the defect being fixed -- so when the
+        answer is not certain, there is no answer.
+        """
+        wanted = (name or "").strip()
+        if not wanted:
+            return self.name_key(wanted)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT person_id FROM person_directory WHERE name=? LIMIT 2", (wanted,),
+            ).fetchall()
+        return str(rows[0][0]) if len(rows) == 1 else self.name_key(wanted)
+
+    def resolve_person_keys(self) -> dict:
+        """Upgrade "name:" keys to real person ids where the name is unambiguous.
+
+        This is the one-time move of rows written before attendance knew about
+        person ids -- and it is written to be run on every sync, not once: a
+        name that was ambiguous in March may be unique today, and a row that
+        could not be resolved then should be resolved when it can be. Nothing is
+        ever downgraded, and a row that cannot be resolved is left exactly as it
+        is.
+
+        Two rows for the same person on the same day (one already under their
+        id, one still under their name) cannot be merged automatically -- adding
+        the hours together would invent time nobody was on site -- so the
+        unresolvable one is left alone and counted.
+        """
+        moved = blocked = 0
+        with self._lock:
+            with self._conn:
+                pairs = self._conn.execute(
+                    "SELECT DISTINCT a.person_key, a.name FROM attendance a"
+                    " WHERE a.person_key LIKE 'name:%' AND a.name IS NOT NULL",
+                ).fetchall()
+                for key, nm in pairs:
+                    ids = self._conn.execute(
+                        "SELECT person_id FROM person_directory WHERE name=? LIMIT 2", (nm,),
+                    ).fetchall()
+                    if len(ids) != 1:
+                        continue
+                    pid = str(ids[0][0])
+                    clash = self._conn.execute(
+                        "SELECT COUNT(*) FROM attendance x WHERE x.person_key=?"
+                        " AND x.date IN (SELECT date FROM attendance WHERE person_key=?)",
+                        (pid, key),
+                    ).fetchone()[0]
+                    if clash:
+                        blocked += 1
+                        continue
+                    cur = self._conn.execute(
+                        "UPDATE attendance SET person_key=? WHERE person_key=?", (pid, key))
+                    moved += cur.rowcount or 0
+                    self._conn.execute(
+                        "UPDATE crossings SET person_key=? WHERE person_key=? OR (person_key IS NULL AND name=?)",
+                        (pid, key, nm))
+                # Crossings written before this change hold the NAME as their key.
+                orphans = self._conn.execute(
+                    "SELECT DISTINCT name FROM crossings WHERE name IS NOT NULL"
+                    " AND (person_key IS NULL OR person_key = name)",
+                ).fetchall()
+                for (nm,) in orphans:
+                    ids = self._conn.execute(
+                        "SELECT person_id FROM person_directory WHERE name=? LIMIT 2", (nm,),
+                    ).fetchall()
+                    pid = str(ids[0][0]) if len(ids) == 1 else self.name_key(nm)
+                    self._conn.execute(
+                        "UPDATE crossings SET person_key=? WHERE name=?"
+                        " AND (person_key IS NULL OR person_key = name)",
+                        (pid, nm))
+        if moved or blocked:
+            log.info("attendance keys resolved: %d rows moved onto a person id, %d left by name",
+                     moved, blocked)
+        return {"moved": moved, "blocked": blocked}
+
+    def refresh_names(self, people) -> int:
+        """Show a person's CURRENT name on every day they appear.
+
+        Without this, renaming somebody leaves last week reading under the old
+        name and today under the new one, and the report looks like two people
+        again -- which is the thing the person_key was supposed to end.
+        """
+        updated = 0
+        with self._lock:
+            with self._conn:
+                for pid, nm in (people or []):
+                    pid, nm = str(pid), str(nm or "").strip()
+                    if not pid or not nm:
+                        continue
+                    for table in ("attendance", "crossings"):
+                        cur = self._conn.execute(
+                            f"UPDATE {table} SET name=? WHERE person_key=?"
+                            " AND (name IS NULL OR name<>?)",
+                            (nm, pid, nm))
+                        updated += cur.rowcount or 0
+        if updated:
+            log.info("attendance: refreshed the stored name on %d rows", updated)
+        return updated
 
     def clear_attendance(self, prefix: str | None = None) -> None:
         """Delete attendance + crossings — all of them, or only names starting
@@ -363,18 +610,21 @@ class ActivityStore:
             self._conn.commit()
 
     def load_attendance(self, date: str) -> dict:
+        """{person_key: row} for one day. Keyed by the person, so a rename does
+        not open a second row and two people of one name stay two rows."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT name,camera,first_entry_ts,last_event_ts,in_count,out_count,"
+                "SELECT person_key,name,camera,first_entry_ts,last_event_ts,in_count,out_count,"
                 "total_inside_sec,currently_inside,current_entered_at FROM attendance WHERE date=?",
                 (date,),
             ).fetchall()
         out = {}
         for r in rows:
             out[r[0]] = {
-                "name": r[0], "camera": r[1], "first_entry_ts": r[2], "last_event_ts": r[3],
-                "in_count": r[4], "out_count": r[5], "total_inside_sec": r[6],
-                "currently_inside": bool(r[7]), "current_entered_at": r[8],
+                "person_key": r[0], "name": r[1], "camera": r[2],
+                "first_entry_ts": r[3], "last_event_ts": r[4],
+                "in_count": r[5], "out_count": r[6], "total_inside_sec": r[7],
+                "currently_inside": bool(r[8]), "current_entered_at": r[9],
             }
         return out
 

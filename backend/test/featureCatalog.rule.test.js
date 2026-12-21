@@ -121,7 +121,7 @@ describe('featureStateOf / storedFeatures round trip', () => {
 
 describe('demo keys (sample-data pages): on only when listed', () => {
   test('the demo set is exactly the sample-data pages, all AI, none defaultOn', () => {
-    expect([...DEMO_KEYS].sort()).toEqual(['activity', 'aggression', 'anpr', 'fire', 'weapon']);
+    expect([...DEMO_KEYS].sort()).toEqual(['activity', 'aggression', 'anpr', 'fire', 'parking', 'weapon']);
     for (const k of DEMO_KEYS) {
       expect(AI_FEATURE_KEYS).toContain(k);
       expect(DEFAULT_ON_KEYS).not.toContain(k);

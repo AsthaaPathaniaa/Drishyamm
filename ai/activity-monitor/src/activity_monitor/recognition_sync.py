@@ -37,8 +37,14 @@ _IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 # Ordered per-person detection timestamps (+ the camera each was seen on) for
 # today → clustered into sessions. `c.code` is the monitor_id the console maps
 # to a friendly camera name, so the report can show/filter in-out BY CAMERA.
+#
+# GROUPED BY THE PERSON'S ID, not by their name. Grouping by full_name meant a
+# rename cut one person's day in half and two people who share a name were
+# added together into one. The id has always been on detection_events; this
+# query simply never asked for it. The name comes along for display only.
 _QUERY = """
-SELECT p.full_name AS name,
+SELECT p.id::text AS person_id,
+       p.full_name AS name,
        extract(epoch FROM d.occurred_at)::bigint AS ts,
        c.code AS camera,
        d.similarity AS sim
@@ -49,7 +55,16 @@ WHERE d.person_id IS NOT NULL
   AND p.full_name IS NOT NULL
   AND d.occurred_at >= %s
   {cam_filter}
-ORDER BY p.full_name, d.occurred_at
+ORDER BY p.id, d.occurred_at
+"""
+
+# Everyone the face service knows, so a name seen by the line-crossing watcher
+# can be turned into the same id this poller uses. Cheap (one row per enrolled
+# person) and read once a cycle.
+_DIRECTORY_QUERY = """
+SELECT p.id::text, p.full_name
+FROM persons p
+WHERE p.full_name IS NOT NULL
 """
 
 
@@ -85,8 +100,11 @@ class RecognitionSync:
         # (3) Break tracking: a mid-visit silence this long counts as "stepped out" —
         # excluded from time-on-site (but not long enough to end the visit).
         self._break_gap = int(os.environ.get("RECOGNITION_BREAK_GAP_SEC", "900"))
-        self._logged_in: set = set()                 # (date, name, enter_ts) already fed as IN
-        self._logged_out: set = set()                # (date, name, exit_ts) already fed as OUT
+        # (date, person_key, ts) already fed. Keyed by the PERSON: keyed by name,
+        # a rename made every crossing of that visit look new and the feed
+        # repeated the whole day's arrivals and departures under the new name.
+        self._logged_in: set = set()
+        self._logged_out: set = set()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="recognition-sync", daemon=True)
 
@@ -211,10 +229,10 @@ class RecognitionSync:
         # Preload dedup sets so a restart doesn't duplicate the feed.
         try:
             for c in (self._store.recent_crossings(limit=5000) or []):
-                nm, ts = c.get("name"), c.get("ts")
-                if not nm or ts is None:
+                pk, ts = c.get("person_key") or c.get("name"), c.get("ts")
+                if not pk or ts is None:
                     continue
-                key = (self._local_date(ts), nm, int(ts))
+                key = (self._local_date(ts), pk, int(ts))
                 (self._logged_in if c.get("direction") == "in" else self._logged_out).add(key)
         except Exception:
             pass
@@ -230,6 +248,33 @@ class RecognitionSync:
             if self._stop.wait(self._interval):
                 break
 
+    def _refresh_directory(self, cur) -> None:
+        """Push the face service's (id, name) list into our own store, then use it
+        to tidy what is already written.
+
+        Three things in one place, because they are the same fact arriving:
+          1. the directory itself, which is how the line-crossing watcher turns
+             a name on a frame into the same id this poller uses;
+          2. a refresh of the stored name on every day a person appears, so a
+             renamed person reads as one person across the whole report rather
+             than as "the old name until Tuesday";
+          3. a repeat of the one-time move of rows that still carry a name-shaped
+             key, for the ones that have since become unambiguous.
+
+        None of it is fatal: a failure here leaves attendance working exactly as
+        it did, only without the tidying.
+        """
+        if self._store is None:
+            return
+        try:
+            cur.execute(_DIRECTORY_QUERY)
+            people = [(pid, nm) for pid, nm in cur.fetchall() if pid and nm]
+            self._store.sync_person_directory(people)
+            self._store.refresh_names(people)
+            self._store.resolve_person_keys()
+        except Exception as e:  # noqa: BLE001
+            log.warning("person directory refresh failed: %s", e)
+
     def _sync_once(self) -> None:
         import psycopg2
         cam_filter = ""
@@ -240,15 +285,24 @@ class RecognitionSync:
         q = _QUERY.format(cam_filter=cam_filter)
         now = time.time()
         present = 0
-        per: dict[str, list[tuple[float, str]]] = {}
+        # person_id -> (display name, sightings). The id is the key; the name is
+        # carried beside it so the report has something to print.
+        per: dict[str, tuple[str, list[tuple[float, str, float]]]] = {}
         conn = psycopg2.connect(self._dsn, connect_timeout=5)
         try:
             with conn.cursor() as cur:
-                cur.execute(q, params)
-                for name, ts, camera, sim in cur.fetchall():
-                    per.setdefault(name, []).append((float(ts), camera or "recognition", float(sim or 0)))
+                # Who exists and what they are called right now. Done FIRST, so a
+                # name recognised later in this same cycle resolves against an
+                # up-to-date directory, and so a rename reaches the days already
+                # on file before anything new is written under the new name.
+                self._refresh_directory(cur)
 
-                for name, items in per.items():
+                cur.execute(q, params)
+                for person_id, name, ts, camera, sim in cur.fetchall():
+                    entry = per.setdefault(person_id, (name, []))
+                    entry[1].append((float(ts), camera or "recognition", float(sim or 0)))
+
+                for person_id, (name, items) in per.items():
                     items.sort(key=lambda x: x[0])
                     # Log a visit only if OPEN (present now) or a REAL presence: seen
                     # enough times, on-site long enough, AND a confident-enough match.
@@ -265,7 +319,8 @@ class RecognitionSync:
                     # time ON SITE = span minus 'stepped-out' breaks (open visit → now)
                     total = sum(max(0.0, (now if s["open"] else s["exit"]) - s["enter"] - s["break_sec"])
                                 for s in sessions)
-                    self._store.upsert_attendance(date, name, {
+                    self._store.upsert_attendance(date, person_id, {
+                        "name": name,
                         "camera": "recognition",
                         "first_entry_ts": sessions[0]["enter"],
                         "last_event_ts": sessions[-1]["exit"],
@@ -279,22 +334,22 @@ class RecognitionSync:
                         # directional: log IN/OUT at the DOOR sighting when known,
                         # else fall back to first/last seen anywhere (presence-based).
                         in_ts, in_cam = s["door_in"] if s["door_in"] else (s["enter"], s["enter_cam"])
-                        ik = (date, name, int(in_ts))
+                        ik = (date, person_id, int(in_ts))
                         if ik not in self._logged_in:
-                            self._store.add_crossing(person_key=name, name=name, stream=in_cam,
+                            self._store.add_crossing(person_key=person_id, name=name, stream=in_cam,
                                                      direction="in", ts=in_ts, date=date, duration_sec=None)
                             self._logged_in.add(ik)
                         if not s["open"]:
                             out_ts, out_cam = s["door_out"] if s["door_out"] else (s["exit"], s["exit_cam"])
-                            ok = (date, name, int(out_ts))
+                            ok = (date, person_id, int(out_ts))
                             if ok not in self._logged_out:
-                                self._store.add_crossing(person_key=name, name=name, stream=out_cam,
+                                self._store.add_crossing(person_key=person_id, name=name, stream=out_cam,
                                                          direction="out", ts=out_ts, date=date,
                                                          duration_sec=max(0.0, out_ts - in_ts - s["break_sec"]))
                                 self._logged_out.add(ok)
                     # ── ALERT layer: evaluate this person's sessions against policy ──
                     if self._alerts is not None:
-                        self._alerts.evaluate_known(name, sessions)
+                        self._alerts.evaluate_known(name, sessions, person_key=person_id)
 
                 # stranger-dwell policy shares this cursor (queries unknown faces).
                 if self._alerts is not None:

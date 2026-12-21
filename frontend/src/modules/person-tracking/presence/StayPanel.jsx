@@ -76,7 +76,7 @@ export default function StayPanel({ block, resolveFrame, resolveCover, onPlayCli
               captured {shortTime(new Date(block.startMs).toISOString())} ·
               {' '}appeared {shortTime(new Date(block.savedAtMs).toISOString())} — the index was
               {' '}{secondsToHuman(saveDelaySec(block))} behind the camera, so a search run in
-              {' '}between would not have found this stay.
+              {' '}between would not have found this appearance.
             </p>
           )}
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-fg-muted">
@@ -106,9 +106,9 @@ export default function StayPanel({ block, resolveFrame, resolveCover, onPlayCli
             <p className="mb-3 flex items-start gap-2 rounded-lg border border-info-line bg-info-soft px-3 py-2 text-small text-info-ink">
               <PauseCircle size={14} className="mt-0.5 shrink-0" />
               <span>
-                {block.breaks} gap{block.breaks === 1 ? '' : 's'} longer than a minute inside this stay.
-                The face stopped matching then — turned away, too far, or out of frame. It is one stay,
-                not {block.breaks + 1}, because nothing says they left.
+                {block.breaks} gap{block.breaks === 1 ? '' : 's'} longer than a minute inside this appearance.
+                The face stopped matching then — turned away, too far, or out of frame. It is one
+                appearance, not {block.breaks + 1}, because nothing says they left.
               </span>
             </p>
           )}
@@ -141,7 +141,7 @@ export default function StayPanel({ block, resolveFrame, resolveCover, onPlayCli
                 />
               ) : null}
               <p className="text-small text-fg-muted">
-                No individual frames came back with this stay — only its best match.
+                No individual frames came back with this appearance — only its best match.
               </p>
             </div>
           )}
@@ -153,10 +153,10 @@ export default function StayPanel({ block, resolveFrame, resolveCover, onPlayCli
             className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-brand-line bg-brand-soft px-4 py-2.5 text-body font-semibold text-brand-ink transition hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-60"
           >
             <PlayCircle size={16} />
-            {stitching ? 'Rendering a clip…' : 'Play the clip for this stay'}
+            {stitching ? 'Rendering a clip…' : 'Play the clip for this appearance'}
           </button>
           <p className="mt-1.5 text-caption text-fg-subtle">
-            Renders just this stay — not the whole journey.
+            Renders just this appearance — not the whole journey.
           </p>
 
           <dl className="mt-4 space-y-1 border-t border-line-subtle pt-3 text-caption text-fg-muted">

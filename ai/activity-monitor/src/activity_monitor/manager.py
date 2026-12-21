@@ -355,6 +355,10 @@ class StreamManager:
                 events.append({
                     "ts": c["ts"], "kind": "attendance", "type": d,
                     "subject": c.get("name"), "camera": c.get("stream"), "severity": "info",
+                    # Who, as well as what they are called: the gateway scopes
+                    # these rows to one organisation, and a name is not an
+                    # identity to scope by.
+                    "person_key": c.get("person_key"),
                     "detail": ("Entered" if d == "in" else "Left")
                               + (f" · {int(dur // 60)}m on-site" if dur else ""),
                 })

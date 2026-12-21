@@ -228,8 +228,8 @@ export function dayRouteNotice({ asked, missing, hasResult, searching = false } 
     return `${dayKeyLabel(asked.day)} is not in this search. `
       + 'Open a day below, or widen the look-back window and search again.';
   }
-  return 'That stay is not in this search — stays are grouped afresh each time one runs. '
-    + 'The day it was on is open below.';
+  return 'That appearance is not in this search — appearances are grouped afresh '
+    + 'each time one runs. The day it was on is open below.';
 }
 
 /**
