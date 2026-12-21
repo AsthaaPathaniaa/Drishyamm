@@ -11,7 +11,7 @@ import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Accessibility, AlertTriangle, ArrowDownLeft, ArrowUpRight, Bell, Bot, Box, Camera, CheckCircle2, ChevronRight, Clock,
-  Film, Layers, ScanSearch, ShieldCheck, Ticket, Timer, UserRound, Zap,
+  Film, Layers, Map as MapIcon, ScanSearch, ShieldCheck, Ticket, Timer, UserRound, Zap,
 } from 'lucide-react';
 import { cn } from '@/core/lib/utils';
 import {
@@ -26,6 +26,7 @@ import { AiChip, Plate, timeAgo } from '../parking-bits';
 const ago = (at, now) => { const s = Math.max(0, Math.round((now - at) / 1000)); return s < 60 ? `${s}s ago` : timeAgo(at, now); };
 import { useSearchParams } from 'react-router-dom';
 import Garage3D from '../Garage3D';
+import LevelInside3D from '../LevelInside3D';
 import { Btn, CountUp, LiveDot, Seg } from '../parking-ui';
 
 const OPEN = ['open', 'acknowledged', 'in_progress'];
@@ -44,6 +45,10 @@ export default function ControlRoom({ onVehicle }) {
   const [view, setView] = useState('3d');
   const [noGl, setNoGl] = useState(false);
   const show3d = view === '3d' && !noGl;
+  const [inner, setInner] = useState('inside');
+  const [noGlInside, setNoGlInside] = useState(false);
+  const showInside = inner === 'inside' && !noGlInside;
+  const openShare = useParkingStore((s) => s.openShare);
 
   const totals = useMemo(() => {
     let occ = 0; let two = 0;
@@ -143,7 +148,7 @@ export default function ControlRoom({ onVehicle }) {
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.5fr)]">
         <Panel
           title="The building, live"
-          subtitle={show3d ? 'Cars move as bays fill and empty · drag to turn, click a level' : 'Each row is a level · click one to see its floor plan'}
+          subtitle={show3d ? 'Cars move as bays fill and empty · drag to turn, click a level to go inside' : 'Each row is a level · click one to see its floor plan'}
           actions={(
             <>
               {guidance ? <span className="hidden items-center gap-1 rounded-full bg-fg px-2 py-0.5 text-[10.5px] font-semibold text-surface 2xl:inline-flex" title="Entry signs, kiosks and the driver app">Signs → {guidance.to.join(', ')}</span> : null}
@@ -179,27 +184,57 @@ export default function ControlRoom({ onVehicle }) {
         </Panel>
 
         <Panel
-          title={`${lv.code} · ${lv.name}`}
-          subtitle={`${lv.carBays - lvOcc} of ${lv.carBays} bays free · ${lv.cameras} cameras · ${lvOpen.length ? `${lvOpen.length} vehicle${lvOpen.length > 1 ? 's' : ''} flagged, click to open` : 'nothing flagged'}`}
+          title={`${lv.code} · ${lv.name}${showInside ? ' · inside' : ''}`}
+          subtitle={showInside
+            ? `${lv.carBays - lvOcc} of ${lv.carBays} bays free · click a car for its plate, bay and tickets`
+            : `${lv.carBays - lvOcc} of ${lv.carBays} bays free · ${lv.cameras} cameras · ${lvOpen.length ? `${lvOpen.length} vehicle${lvOpen.length > 1 ? 's' : ''} flagged, click to open` : 'nothing flagged'}`}
           actions={(
-            <div className="pk-scroll hidden max-w-[24rem] gap-1 overflow-x-auto pb-0.5 lg:flex">
-              {LEVELS.map((l) => (
-                <button key={l.code} type="button" onClick={() => setLevel(l.code)}
-                  className={cn('relative h-7 min-w-[2.4rem] shrink-0 rounded-md px-2 text-caption font-bold transition',
-                    level === l.code ? 'bg-fg text-surface shadow-sm' : 'bg-surface-sunken text-fg-muted ring-1 ring-inset ring-line hover:text-fg')}>
-                  {l.code}
-                  {openByLevel[l.code] ? <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-danger ring-2 ring-surface" /> : null}
-                </button>
-              ))}
-            </div>
+            <>
+              <div className={cn('pk-scroll hidden max-w-[24rem] gap-1 overflow-x-auto pb-0.5', !showInside && 'lg:flex')}>
+                {LEVELS.map((l) => (
+                  <button key={l.code} type="button" onClick={() => setLevel(l.code)}
+                    className={cn('relative h-7 min-w-[2.4rem] shrink-0 rounded-md px-2 text-caption font-bold transition',
+                      level === l.code ? 'bg-fg text-surface shadow-sm' : 'bg-surface-sunken text-fg-muted ring-1 ring-inset ring-line hover:text-fg')}>
+                    {l.code}
+                    {openByLevel[l.code] ? <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-danger ring-2 ring-surface" /> : null}
+                  </button>
+                ))}
+              </div>
+              <Seg
+                label="Level view"
+                value={showInside ? 'inside' : 'plan'}
+                onChange={setInner}
+                options={[{ id: 'inside', label: 'Inside 3D', Icon: Box, title: 'Walk the level in 3D' }, { id: 'plan', label: 'Plan', Icon: MapIcon, title: 'Floor plan from above' }]}
+              />
+            </>
           )}
         >
-          <div className="px-3 pt-3">
-            <FloorPlan level={level} occ={lvOcc} tickets={lvOpen} onOpen={setOpenId} />
-          </div>
-          <Legend className="px-4 py-2.5" items={[
-            ['topcar', 'Parked car'], ['free', 'Free bay (bay light green)'], ['flag', 'Flagged by the AI'], ['cam', 'Camera'], ['ev', 'EV charging'], ['acc', 'Accessible'],
-          ]} />
+          {showInside ? (
+            <div className="p-2">
+              <LevelInside3D
+                className="h-[26rem] xl:h-[30rem]"
+                level={level}
+                occ={lvOcc}
+                tickets={lvOpen}
+                levelChips
+                openByLevel={openByLevel}
+                onLevel={setLevel}
+                onOpenTicket={setOpenId}
+                onVehicle={onVehicle}
+                onShare={openShare}
+                onFail={() => setNoGlInside(true)}
+              />
+            </div>
+          ) : (
+            <>
+              <div className="px-3 pt-3">
+                <FloorPlan level={level} occ={lvOcc} tickets={lvOpen} onOpen={setOpenId} />
+              </div>
+              <Legend className="px-4 py-2.5" items={[
+                ['topcar', 'Parked car'], ['free', 'Free bay (bay light green)'], ['flag', 'Flagged by the AI'], ['cam', 'Camera'], ['ev', 'EV charging'], ['acc', 'Accessible'],
+              ]} />
+            </>
+          )}
         </Panel>
       </div>
 

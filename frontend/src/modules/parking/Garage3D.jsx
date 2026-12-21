@@ -681,7 +681,8 @@ export default function Garage3D({ occupancy, openByLevel, selected, onSelect, f
         const elL = labelRefs.current[lv.code];
         if (!elL) return;
         proj.set(-W / 2 - 0.2, lv.g.position.y + H * 0.42, D / 2).project(cam);
-        const lx = (proj.x * 0.5 + 0.5) * r.w; const ly = (-proj.y * 0.5 + 0.5) * r.h;
+        // never let a label slide off the left edge (zoomed in / turned)
+        const lx = Math.max(elL.offsetWidth + 6, (proj.x * 0.5 + 0.5) * r.w); const ly = (-proj.y * 0.5 + 0.5) * r.h;
         elL.style.transform = `translate(${lx}px, ${ly}px) translate(-100%, -50%)`;
       });
 
@@ -775,7 +776,7 @@ export default function Garage3D({ occupancy, openByLevel, selected, onSelect, f
           <p className="mt-1.5 flex justify-between text-fg-muted"><span>Free</span><span className="font-semibold tabular-nums text-fg">{hv.carBays - hvOcc} / {hv.carBays}</span></p>
           <p className="flex justify-between text-fg-muted"><span>Open tickets</span><span className={cn('font-semibold tabular-nums', openByLevel[hv.code] ? 'text-danger-ink' : 'text-fg')}>{openByLevel[hv.code] || 0}</span></p>
           <p className="flex justify-between text-fg-muted"><span>Cameras</span><span className="font-semibold tabular-nums text-fg">{hv.cameras}</span></p>
-          <p className="mt-1 text-[10px] text-fg-subtle">Click to open its floor plan</p>
+          <p className="mt-1 text-[10px] text-fg-subtle">Click to go inside this level</p>
         </div>
       ) : null}
 
