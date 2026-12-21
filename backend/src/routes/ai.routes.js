@@ -5,7 +5,11 @@ const requireAiCapability = require('../middleware/requireAiCapability');
 const personTracker = require('../controllers/personTracker.controller');
 const { aiTenantId } = require('../utils/aiTenant');
 const requireFeature = require('../middleware/requireFeature');
+const requireCapability = require('../middleware/requireCapability');
+const { CAPABILITIES } = require('../utils/constants');
 const ai          = require('../controllers/ai.controller');
+const validate    = require('../middleware/validate');
+const aiValidation = require('../validations/ai.validation');
 
 // Per-feature gates (the account's switches in the admin console). Any one key
 // is enough. Events, people-count and the camera lists are shared by Alerts,
@@ -18,6 +22,9 @@ const LIVE_TRACKER = requireFeature('person_tracker');
 const ACTIVITY     = requireFeature('activity');
 const HEADCOUNT    = requireFeature('headcount');
 const ZONES        = requireFeature('restricted_zone');
+// Changing who the cameras recognise. The feature gate above says the
+// account bought this; this says THIS operator may change it.
+const AI_WRITE     = requireCapability(CAPABILITIES.USE_AI);
 
 const router = Router();
 
@@ -62,6 +69,39 @@ router.post  ('/zone-breaches/:id/resolve', ZONES, ai.resolveZoneBreach);
 router.get   ('/watchlist',                FACE_READ, ai.listWatchlist);
 router.post  ('/watchlist',                FACE, ai.uploadFace);
 router.delete('/watchlist/:name',          FACE, ai.deleteFace);
+
+// One enrolled person: edit, photo, remove. These sit under /watchlist so they
+// share its feature gate -- the pages that call them are the Known People pages.
+//
+// The edit is the only one with a body, so it is the only one with a schema.
+// The schema states the allowed categories and watch levels rather than "a
+// string": a category nothing rejects is stored, read back, and shown to a
+// guard as though somebody had chosen it.
+router.patch ('/watchlist/persons/:personId', FACE, validate(aiValidation.updatePerson), ai.updatePerson);
+// Read-gated, not write-gated: a face thumbnail appears anywhere a person is
+// listed, including on pages a viewer is allowed to open.
+router.get   ('/watchlist/persons/:personId/photo', FACE_READ, ai.getPersonPhoto);
+// By id, not by name. Two people can share a name, and /watchlist/:name above
+// removes whichever the face service happens to find first.
+router.delete('/watchlist/persons/:personId', FACE, ai.deletePersonById);
+
+// The person's photo gallery. More specific paths than the three above, so
+// they are registered after them only for readability -- Express matches on
+// segment count, and ':personId' never swallows a longer path.
+//
+// Reading is NOT gated on AI rights, writing is. A viewer who may see the
+// people list may see the faces on it, or the list is a wall of initials --
+// and three photos of somebody are not more private than one, they are the
+// same face. Adding and removing change who the cameras recognise.
+//
+// requireCapability, not authorize('admin'): it re-reads the user, so a custom
+// Role keeps the capabilities it was granted, the legacy 'user' tier behaves as
+// an admin without being spelled 'admin', and a token issued before an account
+// was deactivated stops working at once instead of at its expiry.
+router.get   ('/watchlist/persons/:personId/photos', FACE_READ, ai.listPersonPhotos);
+router.post  ('/watchlist/persons/:personId/photos', FACE, AI_WRITE, ai.addPersonPhoto);
+router.get   ('/watchlist/persons/:personId/photos/:enrollmentId', FACE_READ, ai.getPersonPhotoById);
+router.delete('/watchlist/persons/:personId/photos/:enrollmentId', FACE, AI_WRITE, ai.deletePersonPhoto);
 
 // Watchlist — bulk dataset ZIP upload for model training
 router.post  ('/watchlist/dataset',        FACE, ai.handleUploadDataset);
