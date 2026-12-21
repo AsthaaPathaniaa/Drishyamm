@@ -89,6 +89,26 @@ function isPersonSubject(evt) {
  * hand. An event is accepted too, so passing the wrong one of the two cannot
  * quietly downgrade a blacklist subject to the default.
  */
+/**
+ * Was this event's subject on a list at all?
+ *
+ * The trigger for the suffix, kept beside the name it chooses so the two
+ * cannot drift apart. It reads the LEVEL first and the role only as a
+ * fallback: since watch levels were split out of the category, a person can
+ * be STAFF and watchlisted at once, and a trigger that only knew roles would
+ * print nothing for exactly the people the split was built for.
+ *
+ * `kind === 'alert'` stays as the last resort for events written before
+ * levels existed.
+ */
+function isWatched(payloadOrEvent) {
+  const p = payloadOrEvent?.payload && typeof payloadOrEvent.payload === 'object'
+    ? payloadOrEvent.payload
+    : (payloadOrEvent || {});
+  const level = String(p.watchLevel || p.watch_level || p.role || '').toLowerCase();
+  return level === 'blacklist' || level === 'watchlist' || p.kind === 'alert';
+}
+
 function watchListName(payloadOrEvent) {
   const p = payloadOrEvent?.payload && typeof payloadOrEvent.payload === 'object'
     ? payloadOrEvent.payload
@@ -105,7 +125,7 @@ function eventDetail(evt) {
   const bits = [];
   if (p.zoneName) bits.push(`Zone: ${p.zoneName}`);
   if (subject) {
-    bits.push(person && (p.role === 'blacklist' || p.kind === 'alert')
+    bits.push(person && isWatched(p)
       ? `${subject} · ${watchListName(p)}`
       : subject);
   } else if (p.kind === 'unknown') {
@@ -210,6 +230,7 @@ const pct = (v) => (v == null || Number.isNaN(Number(v)) ? null
   : `${Math.round(Number(v) <= 1 ? Number(v) * 100 : Number(v))}%`);
 
 module.exports = {
-  EVENT_LABELS, eventLabel, eventDetail, watchListName, isFaceEvent, isPersonSubject, SEVERITY, severityOf, reportCode,
+  EVENT_LABELS, eventLabel, eventDetail, isWatched, watchListName, isFaceEvent, isPersonSubject,
+  SEVERITY, severityOf, reportCode,
   offsetMinutes, localParts, fmtDate, fmtTime, fmtDateTime, fmtPeriod, fmtOsd, tzLabel, nf, pct,
 };

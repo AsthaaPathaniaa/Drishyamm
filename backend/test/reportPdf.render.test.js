@@ -103,6 +103,19 @@ describe('reportPdf vocabulary', () => {
     // report knew how to say, for every flagged person at either level.
     expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', role: 'blacklist' } })).toBe('Vikram Sethi · Blacklist');
     expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', kind: 'alert', watchLevel: 'watchlist' } })).toBe('Vikram Sethi · Watchlist');
+    // An alert from before watch levels existed: every one of those was a
+    // blacklist hit, so it must not soften to "Watchlist" in print.
+    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', kind: 'alert' } })).toBe('Vikram Sethi \u00b7 Blacklist');
+    // The case the role-only trigger missed: watch level is a separate field
+    // now, so a member of staff can be watchlisted without their category
+    // changing. A report that printed nothing here would hide exactly the
+    // people the split was built for.
+    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', role: 'staff', watchLevel: 'watchlist' } })).toBe('Vikram Sethi \u00b7 Watchlist');
+    // The AI service sends snake_case; the page sends camelCase. Both are the
+    // same fact and must print the same word.
+    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', role: 'staff', watch_level: 'blacklist' } })).toBe('Vikram Sethi \u00b7 Blacklist');
+    // Nobody on any list: no suffix at all, not a default one.
+    expect(V.eventDetail({ eventType: 'person.detected', payload: { matchedName: 'Vikram Sethi', role: 'staff' } })).toBe('Vikram Sethi');
     expect(V.eventDetail({ eventType: 'zone.intrusion', payload: { zoneName: 'Loading Bay' } })).toBe('Zone: Loading Bay');
     // The zone guard reuses matchedName as a dedup subject ("1 person"): it is
     // printed as a count, never flagged as a watchlist identity.
