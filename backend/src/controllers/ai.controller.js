@@ -655,7 +655,18 @@ const uploadFace = [
   asyncHandler(async (req, res) => {
     const { name } = req.body;
     const photos = facePhotosOf(req);
-    if (!name || photos.length === 0) throw new AppError('name and file are required', 400);
+    // One sentence per missing thing, naming which. The old single
+    // "name and file are required" fired for either, so an operator who had
+    // typed a name and attached a photo was told both were missing -- and the
+    // word "file", next to a form that takes five, read as "five are
+    // required". Neither is true: one photo is enough, five is the ceiling.
+    if (!name) throw new AppError('Enter the person\u2019s name.', 400);
+    if (photos.length === 0) {
+      throw new AppError(
+        `Attach at least one clear photo of their face \u2014 up to ${FACE_PHOTOS_MAX}.`,
+        400,
+      );
+    }
 
     if (photos.length > FACE_PHOTOS_MAX) {
       throw new AppError(
