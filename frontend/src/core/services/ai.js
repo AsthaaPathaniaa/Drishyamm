@@ -283,17 +283,141 @@ export const aiService = {
     return api.patch(`/ai/cameras/${cameraId}/lifecycle`, payload).then((r) => r.data);
   },
 
-  uploadFace(name, file, options = {}) {
+  /**
+   * Enrol one person from one photo or several (up to five).
+   *
+   * Several, because a face enrolled head-on is recognised head-on: a person
+   * enrolled from the front walks past a camera mounted to their left and the
+   * system does not know them. The photos are sent IN THE ORDER THEY WERE
+   * PICKED -- the per-photo verdicts come back indexed against that order, and
+   * the page draws each verdict against the thumbnail still on screen.
+   *
+   * `fields` carries the rest of the form: `role`, `watch_level`,
+   * `watch_note`, `allow_duplicate_name`, `confirm_different_person`. The last
+   * two are the operator's ANSWERS to questions the service asked, so they are
+   * only ever present once the operator has actually answered -- see
+   * `addFields` in modules/face/known-people.js, which is what builds them.
+   */
+  uploadFace(name, fileOrFiles, { onUploadProgress, ...fields } = {}) {
+    const photos = (Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles]).filter(Boolean);
     const fd = new FormData();
     fd.append('name', name);
-    fd.append('file', file);
+    for (const [key, value] of Object.entries(fields)) {
+      // Skipped rather than sent empty: the backend forwards a field only when
+      // it is there, and an empty watch_level would be a write where the form
+      // meant to say nothing at all.
+      if (value === undefined || value === null || value === '' || value === false) continue;
+      // `addFields` returns the name too, and it is already the first part.
+      // Appended twice it arrives twice, and which copy the service reads is
+      // not something this page should be deciding by accident.
+      if (key === 'name') continue;
+      fd.append(key, String(value));
+    }
+    // `files`, the list field, one part per photo. Not the old single `file`
+    // repeated, which the service reads as one photo and ignores the rest of.
+    for (const photo of photos) fd.append('files', photo);
     return api.post('/ai/watchlist', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
-      onUploadProgress: options.onUploadProgress,
+      onUploadProgress,
+      // Five photos at the documented 20 MB ceiling is a slow upload on an
+      // office uplink, and each one is decoded and embedded at the far end.
+      timeout: 120_000,
     }).then((r) => r.data);
   },
   deleteFace(name) {
     return api.delete(`/ai/watchlist/${encodeURIComponent(name)}`).then((r) => r.data);
+  },
+
+  /* ───────────────────────── ONE KNOWN PERSON ──────────────────────────── */
+  // All of these go through the backend, never at the AI service directly: the
+  // AI reads the organisation off the JWT the backend mints, and a call made
+  // from this browser carries no such token, so the service could not tell
+  // which organisation was asking.
+
+  /**
+   * Save an edit. `fields` is only what changed -- one field at a time -- and
+   * that is load-bearing: the face service reads an ABSENT field as "leave it
+   * alone" and a null one as "clear it", so sending the whole person back
+   * would overwrite whatever this page had not happened to load.
+   *
+   * Rejects with the backend's error for a refused RENAME (409/429), which
+   * means every OTHER field saved. Read it with `saveOutcome` rather than
+   * showing "save failed" -- see modules/face/known-people.js.
+   */
+  updatePerson(personId, fields) {
+    return api.patch(`/ai/watchlist/persons/${encodeURIComponent(personId)}`, fields)
+      .then((r) => r.data);
+  },
+
+  /** Remove the person and everything on file for them. By id: names repeat. */
+  deletePerson(personId) {
+    return api.delete(`/ai/watchlist/persons/${encodeURIComponent(personId)}`).then((r) => r.data);
+  },
+
+  /**
+   * Their best photo, as a Blob.
+   *
+   * A Blob and not a URL because every request here carries the login as an
+   * Authorization header and an `<img src>` cannot send one -- a plain URL
+   * answers 401 for everybody. Putting the token in the URL instead would
+   * write a working credential into the browser history and into the referrer
+   * of the next thing the page loads. The caller turns it into an object URL;
+   * `person-photo-cache.js` does that once per person.
+   */
+  personPhoto(personId) {
+    return api
+      .get(`/ai/watchlist/persons/${encodeURIComponent(personId)}/photo`, { responseType: 'blob' })
+      .then((r) => r.data);
+  },
+
+  /** Every photo on file: `{ photos: [{ id, snapshot_uri, created_at, ... }] }`, newest first. */
+  personPhotos(personId) {
+    return api.get(`/ai/watchlist/persons/${encodeURIComponent(personId)}/photos`).then((r) => r.data);
+  },
+
+  /** One stored photo, as a Blob. Same reasoning as personPhoto. */
+  personPhotoById(personId, photoId) {
+    return api
+      .get(
+        `/ai/watchlist/persons/${encodeURIComponent(personId)}/photos/${encodeURIComponent(photoId)}`,
+        { responseType: 'blob' },
+      )
+      .then((r) => r.data);
+  },
+
+  /**
+   * Add one more photo to somebody already enrolled.
+   *
+   * `confirmDifferent` is the operator's answer to "this does not look like
+   * them": the same face at fifteen and at fifty is a real person, and so is a
+   * bad angle, so the refusal is a question and not a verdict. Sent only when
+   * true -- the field's presence is what the service reads.
+   */
+  addPersonPhoto(personId, file, { confirmDifferent = false, onUploadProgress } = {}) {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (confirmDifferent) fd.append('confirm_different_person', 'true');
+    return api.post(`/ai/watchlist/persons/${encodeURIComponent(personId)}/photos`, fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      onUploadProgress,
+      // A photo straight off a phone is routinely 8-12 MB and the service
+      // documents a 20 MB ceiling, which is slower than the default timeout
+      // allows on an office uplink.
+      timeout: 60_000,
+    }).then((r) => r.data);
+  },
+
+  /**
+   * Remove ONE photo, keeping the person -- their category, their watch level
+   * and the reason for it, their sightings and the day they were added.
+   *
+   * Removing the LAST photo is refused with a 409: a person with no photo is
+   * enrolled and unmatchable, which reads on the page as enrolled and working.
+   */
+  deletePersonPhoto(personId, photoId) {
+    return api
+      .delete(`/ai/watchlist/persons/${encodeURIComponent(personId)}/photos/${encodeURIComponent(photoId)}`)
+      .then((r) => r.data);
   },
 
   /**

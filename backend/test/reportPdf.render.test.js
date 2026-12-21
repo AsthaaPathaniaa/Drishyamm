@@ -96,7 +96,13 @@ describe('reportPdf vocabulary', () => {
   });
 
   test('event detail names the zone, the person or the count', () => {
-    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', role: 'blacklist' } })).toBe('Vikram Sethi · Watchlist');
+    // `role: 'blacklist'` is the LEGACY field -- migration 0010 moved the level
+    // off `role` and onto `watch_level`, and rows written before it still carry
+    // it here. It prints as "Blacklist" because that is what those people were
+    // on: this line used to expect "Watchlist", which was the one word the
+    // report knew how to say, for every flagged person at either level.
+    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', role: 'blacklist' } })).toBe('Vikram Sethi · Blacklist');
+    expect(V.eventDetail({ eventType: 'person.alert', payload: { matchedName: 'Vikram Sethi', kind: 'alert', watchLevel: 'watchlist' } })).toBe('Vikram Sethi · Watchlist');
     expect(V.eventDetail({ eventType: 'zone.intrusion', payload: { zoneName: 'Loading Bay' } })).toBe('Zone: Loading Bay');
     // The zone guard reuses matchedName as a dedup subject ("1 person"): it is
     // printed as a count, never flagged as a watchlist identity.
