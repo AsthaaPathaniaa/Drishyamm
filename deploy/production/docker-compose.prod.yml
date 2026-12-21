@@ -6,7 +6,9 @@
 # The pipeline recreates ONLY smart-cam-backend and smart-cam-app, choosing their
 # images with BACKEND_IMAGE_TAG / APP_IMAGE_TAG. The defaults below are the
 # images live before the pipeline existed, so this file alone changes nothing.
-# Datastores, stream-service and the AI services are never touched by a deploy.
+# It also keeps `tunnel` and `tunnel-watchdog` up (recreated only when their
+# config here changes). Datastores, stream-service and the AI services are
+# never touched by a deploy.
 #
 # Relative paths (./smart-cam-backend/.env, ./stream-service.yml, certs, AI
 # configs) resolve against --project-directory /data/build: server-owned files.
@@ -468,6 +470,87 @@ services:
       stream-service:
         condition: service_started
       smart-cam-backend:
+        condition: service_started
+
+  # ── Cloudflare tunnel 6339aae5 (demo.indyatools.com, *.drishyam.io) ────────
+  # Replaces the hand-started `drisyam-cloudflared` (cloudflared 2026.7.2,
+  # protocol http2). On 2026-12-15 Cloudflare marked that tunnel Down at 06:02
+  # UTC while the container still counted 4 live http2 connections, so it never
+  # reconnected: Error 1033 until a manual restart at 06:09.
+  #   - pinned version instead of :latest
+  #   - --protocol auto (QUIC, falling back to http2 only if UDP 7844 is
+  #     blocked); QUIC keepalives notice a dead edge link in seconds. The CLI
+  #     flag overrides `protocol: http2` in the server-owned config.yml.
+  # Ingress rules and credentials stay in /data/cloudflared (server-owned).
+  tunnel:
+    image: cloudflare/cloudflared:2026.12.2
+    container_name: drisyam-tunnel
+    restart: unless-stopped
+    command:
+      - --no-autoupdate
+      - tunnel
+      - --config
+      - /etc/cloudflared/config.yml
+      - --protocol
+      - auto
+      - --metrics
+      - 0.0.0.0:20241
+      - run
+    volumes:
+      - /data/cloudflared:/etc/cloudflared:ro
+
+  # ── Tunnel watchdog ────────────────────────────────────────────────────────
+  # Checks the public URL the way a visitor does (out to Cloudflare and back
+  # through the tunnel). After FAILS_BEFORE_RESTART failed checks in a row, and
+  # only while the app still answers inside the compose network, it restarts the
+  # tunnel. If the app itself is down it does nothing: that is not a tunnel
+  # fault. Worst case a stale tunnel is down ~3-4 min instead of until noticed.
+  # Log: docker logs drisyam-tunnel-watchdog
+  tunnel-watchdog:
+    image: docker:29-cli
+    container_name: drisyam-tunnel-watchdog
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      PUBLIC_HEALTH_URL: https://demo.indyatools.com/api/health/live
+      LOCAL_HEALTH_URL: http://smart-cam-app/api/health/live
+      TUNNEL_CONTAINER: drisyam-tunnel
+      DOCKER_HOST: unix:///var/run/docker.sock
+      CHECK_EVERY: "60"
+      FAILS_BEFORE_RESTART: "3"
+      COOLDOWN: "300"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        log() { echo "$$(date -u +%FT%TZ) $$*"; }
+        log "watching $$PUBLIC_HEALTH_URL; restart $$TUNNEL_CONTAINER after $$FAILS_BEFORE_RESTART failed checks"
+        fails=0
+        while sleep "$$CHECK_EVERY"; do
+          if wget -q -T 15 -O /dev/null "$$PUBLIC_HEALTH_URL"; then
+            [ "$$fails" -gt 0 ] && log "public OK again after $$fails failed check(s)"
+            fails=0
+            continue
+          fi
+          if ! wget -q -T 10 -O /dev/null "$$LOCAL_HEALTH_URL"; then
+            log "public and local checks both failing: app is down, not the tunnel; not restarting"
+            fails=0
+            continue
+          fi
+          fails=$$((fails + 1))
+          log "public check failed ($$fails/$$FAILS_BEFORE_RESTART) while the app answers locally"
+          if [ "$$fails" -ge "$$FAILS_BEFORE_RESTART" ]; then
+            if docker restart "$$TUNNEL_CONTAINER" >/dev/null; then
+              log "restarted $$TUNNEL_CONTAINER"
+            else
+              log "restart of $$TUNNEL_CONTAINER FAILED"
+            fi
+            fails=0
+            sleep "$$COOLDOWN"
+          fi
+        done
+    depends_on:
+      tunnel:
         condition: service_started
 
 volumes:

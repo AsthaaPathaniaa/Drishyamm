@@ -22,7 +22,7 @@ PR main → production ──merge──▶ Deploy production (workflow)
 | images `drishyam/backend:<sha12>`, `drishyam/app:<sha12>` | MySQL, Postgres, Qdrant, MinIO, Redis, Kafka and their volumes (`build_*`) |
 | containers `drisyam-original-backend`, `drisyam-original-app` (about 10–30 s of API downtime while the backend restarts) | `stream-service` (live video and recording), the AI containers, `head-count`, `activity-monitor` |
 | MySQL schema, forward-only, through the backend's Sequelize migrations at start | `/data/build/.env`, `smart-cam-backend/.env`, `smart-cam-ai/.env`, certs, `/data/recordings` |
-| | `cloudflared`, `gpu-bridge`, `drisyam-qoe`, `drisyam-zone-guard` (started outside compose) |
+| containers `drisyam-tunnel` (Cloudflare tunnel 6339aae5) and `drisyam-tunnel-watchdog`, only when their compose config changed; the first deploy replaces the hand-started `drisyam-cloudflared` | `gpu-bridge`, `drisyam-qoe`, `drisyam-zone-guard`, `drisyam-cloudflared-indya` (started outside compose), `/data/cloudflared` (tunnel config + credentials) |
 
 The compose project stays **`build`** with the same container names, so the
 existing volumes are reused. A different project name would start empty
