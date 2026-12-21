@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from vms_face.domain.enums import CameraStatus, EventKind, PersonRole
+from vms_face.domain.enums import CameraStatus, EventKind, PersonRole, WatchLevel
 
 # Schemes accepted for camera ingest URLs. PyAV / FFmpeg will happily open
 # `file://` and `http://`, which means an unauthenticated POST /cameras can
@@ -47,6 +47,45 @@ class PersonCreate(BaseModel):
     metadata: dict[str, Any] | None = None
 
 
+class PersonUpdate(BaseModel):
+    """A partial edit. Every field is optional, and "not sent" is different
+    from "sent as null": omitting a field leaves it alone, which is what lets
+    the page save a category change without having to resend the name.
+
+    model_fields_set is therefore load-bearing — the route reads it rather
+    than testing for None, so clearing a field (external_id, metadata, the
+    note) stays possible.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str | None = Field(default=None, min_length=1, max_length=256)
+    role: PersonRole | None = None
+    external_id: str | None = Field(default=None, max_length=128)
+    metadata: dict[str, Any] | None = None
+    watch_level: WatchLevel | None = None
+    watch_note: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("full_name")
+    @classmethod
+    def _trim_name(cls, v: str | None) -> str | None:
+        # A name of spaces is not a name. Rejected here rather than stored,
+        # because a blank name in a watchlist alert tells an operator nothing.
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            raise ValueError("full_name cannot be blank")
+        return v
+
+    @field_validator("watch_note")
+    @classmethod
+    def _trim_note(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip() or None
+
+
 class PersonOut(_ORMBase):
     id: uuid.UUID
     tenant_id: uuid.UUID
@@ -54,6 +93,11 @@ class PersonOut(_ORMBase):
     full_name: str
     role: PersonRole
     is_active: bool
+    watch_level: WatchLevel = WatchLevel.NONE
+    watch_note: str | None = None
+    watch_set_by: str | None = None
+    watch_set_at: dt.datetime | None = None
+    name_changed_at: dt.datetime | None = None
     metadata: dict[str, Any] | None = Field(default=None, alias="metadata_json")
     created_at: dt.datetime
     updated_at: dt.datetime

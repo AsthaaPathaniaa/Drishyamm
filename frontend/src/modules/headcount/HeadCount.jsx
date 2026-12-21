@@ -2,7 +2,9 @@
  * Head Count — live occupancy wall.
  *
  * It answers exactly two questions, and deliberately not a third:
- *   1. What is EACH camera counting right now, on its own picture?
+ *   1. What is EACH camera counting right now, on its own picture -- and for
+ *      a camera counting is switched on for but that is NOT being counted,
+ *      why not? Both are tiles; see wallRows in counting-status.js.
  *   2. Which cameras should be counted at all, and at what detail?
  *
  * Question 1 is the wall, and the wall IS the page — it starts at the top of
@@ -37,7 +39,11 @@
  *   GET {HC}/health   → { device, uptime_seconds, streams_online, streams_total }
  *   GET {HC}/streams  → [{ id, name, counts:{heads}, zone_counts, fps, status, … }]
  *   GET {HC}/video/id → MJPEG with detection boxes burned in
- * plus the VMS camera registry for per-camera settings.
+ * plus the VMS camera registry (GET /ai/cameras), which is the SECOND source
+ * of tiles and not merely their settings: the wall is every stream the
+ * detector serves plus every camera the registry says counting is switched on
+ * for. Built from the streams alone, the page showed nothing whatever when the
+ * detector was unreachable -- the one moment the question matters most.
  *
  * Zones are READ here, never drawn. Zone Setup is the one place a zone's shape
  * and capacity are set; both pages used to write the same camera field, so
@@ -59,6 +65,10 @@ import { Button } from '@/core/ui/button';
 import { CameraEmptyState } from '@/core/components/CameraEmptyState';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/core/ui/tooltip';
 import { pointsToSvg } from './zone-geometry';
+// What a zone is FOR, as the zone pushed to the camera now carries it. Read
+// from the shared constant rather than compared to the string 'guard' here, so
+// this page and the editor that wrote the field cannot drift apart on the word.
+import { GUARD } from '@/modules/occupancy/zone-setup/zone-kind';
 import { ConfirmDialog } from '@/core/ui/confirm-dialog';
 import {
   needsAiConsent, isConsentRefusal, errorText,
@@ -68,10 +78,17 @@ import {
   zonesPending, ZONE_PENDING_LABEL,
   consentCopy, saveFailureSummary,
   detectorCapacity, atCapacity, capacityCopy, capacityHolders,
+  wallRows,
 } from './counting-status';
 
 const PAGE_DESCRIPTION =
-  'Live people count per camera. Choose which cameras count here; zones and their capacity are set in Zone Setup. A camera with no zone counts its whole view. Counts come from the head-count detector; a camera turns amber as it approaches its limit and red once it reaches it.';
+  'Live people count per camera. Choose which cameras count here; counting areas and their capacity are set in Zone Setup. A camera with no counting area counts its whole view. Counts come from the head-count detector; a camera turns amber as it approaches its limit and red once it reaches it.';
+
+/** A `notCountingReason` fragment, as a sentence of its own. */
+const reasonLine = (reason) => {
+  const line = reason?.line || '';
+  return line ? `${line[0].toUpperCase()}${line.slice(1)}` : '';
+};
 
 /** Zone Setup, opened on this camera. */
 const zoneSetupHref = (monitorId) => `/occupancy/zone-setup?zone=${encodeURIComponent(monitorId)}`;
@@ -94,7 +111,7 @@ const FILTERS = [
   { id: 'all',      label: 'All' },
   { id: 'people',   label: 'With people' },
   { id: 'over',     label: 'Over limit' },
-  { id: 'area',     label: 'Zones set' },
+  { id: 'area',     label: 'Counting areas set' },
   { id: 'problem',  label: 'Needs attention' },
 ];
 
@@ -150,27 +167,30 @@ export default function HeadCount() {
     return () => { clearInterval(a); clearInterval(b); };
   }, [poll, loadCams]);
 
-  // Tiles are keyed by monitorId; the registry holds each camera's limit and
-  // counting area, so join them once rather than per render of every tile.
-  const camByMonitor = useMemo(
-    () => Object.fromEntries(camList.filter((c) => c.monitorId).map((c) => [c.monitorId, c])),
-    [camList],
+  // Which cameras the detector is actually serving. Declared here, above
+  // `detector` and the wall, because both read it: it is the difference
+  // between "switched on" and "being counted", which is the whole distinction
+  // this page had been unable to draw.
+  const runningIds = useMemo(() => new Set(streams.map((x) => x.id)), [streams]);
+
+  // How many cameras this detector will open, how many it has open, and
+  // whether it is answering at all. `!err` is the third argument: with the
+  // service down, every ticked camera would otherwise be told "the detector
+  // has not started it yet" -- which reads as "wait a moment" about a service
+  // that is not coming back without someone restarting it.
+  const detector = useMemo(
+    () => detectorCapacity(health, runningIds.size, !err), [health, runningIds, err],
   );
 
-  const enriched = useMemo(() => streams.map((s) => {
-    const cam = camByMonitor[s.id];
-    const limit = Number(cam?.headcount?.threshold) || 0;
-    const heads = Number(s?.counts?.heads) || 0;
-    return {
-      ...s,
-      cam,
-      limit,
-      heads,
-      zones: cam?.headcount?.zones || [],
-      over: limit > 0 && heads >= limit,
-      unhappy: s.status !== 'online' || s.count_reliable === false,
-    };
-  }), [streams, camByMonitor]);
+  // Built from the detector AND the registry -- see wallRows. A camera the
+  // operator switched counting on for gets a tile whether or not the detector
+  // is serving it: "which cameras is this on for?" is the question the page is
+  // opened to answer, and dropping them was how it came to answer nothing at
+  // all when the detector was down.
+  const enriched = useMemo(
+    () => wallRows({ streams, camList, detector }),
+    [streams, camList, detector],
+  );
 
   // Kept for the "Over limit" filter chip, which is a way to narrow the wall
   // rather than a site-wide readout.
@@ -179,9 +199,14 @@ export default function HeadCount() {
   const exportCsv = useCallback(() => {
     const head = ['camera', 'monitor_id', 'people', 'limit', 'utilization_pct', 'status'];
     const rows = enriched.map((s) => [
-      JSON.stringify(s.name || s.id), s.id, s.heads, s.limit || '',
-      s.limit > 0 ? Math.round((s.heads / s.limit) * 100) : '',
-      s.over ? 'over limit' : s.unhappy ? 'needs attention' : 'normal',
+      JSON.stringify(s.name || s.id), s.id,
+      // Blank, not 0: a camera nothing is counting has no number, and a 0
+      // would be read as "nobody was there" by every spreadsheet that opens
+      // this file.
+      s.counting ? s.heads : '', s.limit || '',
+      s.counting && s.limit > 0 ? Math.round((s.heads / s.limit) * 100) : '',
+      !s.counting ? JSON.stringify(`not counting: ${s.reason?.line || 'reason not known'}`)
+        : s.over ? 'over limit' : s.unhappy ? 'needs attention' : 'normal',
     ].join(','));
     const blob = new Blob([[head.join(','), ...rows].join('\n')], { type: 'text/csv' });
     const a = document.createElement('a');
@@ -343,27 +368,25 @@ export default function HeadCount() {
   }, []);
 
   const enabledCount = camList.filter((c) => c.headcount?.enabled === true).length;
-  const runningIds = useMemo(() => new Set(streams.map((x) => x.id)), [streams]);
 
-  // Every camera the operator ticked that the detector is NOT serving. The
-  // wall is built from the detector, so without this those cameras have no
-  // tile and no mention: the header reads "6/20" and four tiles are on screen.
-  // See counting-status.js for why the gap exists at all.
-  // How many cameras this detector will open, and how many it has open. Comes
-  // from GET /health, so an older detector that does not send the caps simply
-  // reports no capacity problem rather than a guessed one.
-  const detector = useMemo(
-    () => detectorCapacity(health, runningIds.size), [health, runningIds],
-  );
+  // Every camera the operator ticked that the detector is NOT serving.
+  //
+  // These cameras now have TILES of their own, each carrying its own reason
+  // (wallRows), which is what this list used to exist to compensate for: the
+  // wall was the detector's streams alone, so a ticked camera the detector
+  // was not counting appeared nowhere and the header read "6/20" over four
+  // tiles. The strips below are kept for the two things a tile cannot do --
+  // group one sentence over several cameras, and carry the bulk "Turn AI on"
+  // that fixes all of them at once.
   const stranded = useMemo(
     () => notCounting(camList, runningIds, detector), [camList, runningIds, detector],
   );
   // TWO STRIPS, because two different things are being said. A camera that is
   // broken asks the operator for something; a camera that is off duty by its
-  // own schedule is confirming that it obeyed them. Both must be accounted for
-  // -- the wall is built from the detector's streams, so neither has a tile --
-  // but an amber warning that appears every night at ten o'clock is how an
-  // operator learns to stop reading amber warnings.
+  // own schedule is confirming that it obeyed them. An amber warning that
+  // appears every night at ten o'clock is how an operator learns to stop
+  // reading amber warnings -- the same split the tiles make, where a
+  // `normal` reason gets the quiet grey pill instead of the amber one.
   const strandedNote = useMemo(
     () => notCountingSummary(faults(stranded), (c) => c?.name || c?.monitorId),
     [stranded],
@@ -483,7 +506,7 @@ export default function HeadCount() {
           description={PAGE_DESCRIPTION}
           descriptionAs="tooltip"
           icon={Users}
-          tagline="Live people count per camera. Zones and capacity come from Zone Setup."
+          tagline="Live people count per camera. Counting areas and capacity come from Zone Setup."
           title="Head Count"
         />
 
@@ -887,7 +910,7 @@ function EmptyState({ onChoose, err, hasCameras }) {
           Choose cameras
         </Button>
       )}
-      description="Pick the cameras you want counted — each one appears here within about 15 seconds. Counting areas are optional: a camera with no zone counts its whole view."
+      description="Pick the cameras you want counted — each one appears here within about 15 seconds. Counting areas are optional: a camera with no counting area counts its whole view."
       title="No cameras are being counted yet"
     />
   );
@@ -1008,7 +1031,7 @@ function HoursPicker({ value, onChange }) {
  * The three detail levels as a segmented control rather than a dropdown: all
  * three are visible at once, each is its own hover target, and hovering (or
  * focusing) one says in a sentence what it reaches and what it costs. The row
- * is full width, so it never competes with Set up zones for horizontal space.
+ * is full width, so it never competes with Set up counting areas for horizontal space.
  */
 function DetailPicker({ value, onChange }) {
   const current = DETAIL_LEVELS.find((d) => d.v === value) || DETAIL_LEVELS[0];
@@ -1205,7 +1228,7 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
 
                     {hasZone && (
                       <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-[#0A4994]/85 px-1.5 py-0.5 text-micro font-bold uppercase tracking-wide text-white">
-                        <Crop size={9} /> Zone
+                        <Crop size={9} /> Area
                       </span>
                     )}
                   </div>
@@ -1221,10 +1244,10 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
 
                 {/* Per-camera settings appear only once it is actually being
                     counted, so an unselected grid stays clean. */}
-                {/* Detail and Set up zones shared one row, and in a card this
-                    narrow the select pushed the zone link against the card edge
+                {/* Detail and Set up counting areas shared one row, and in a card
+                    this narrow the select pushed that link against the card edge
                     — the one control an operator opens this dialog to press.
-                    They are stacked now: detail spans the row, Set up zones has
+                    They are stacked now: detail spans the row, the link has
                     a full row of its own and can never be squeezed out of it. */}
                 {on && (
                   <div className="space-y-1.5 border-t border-line px-2.5 py-2">
@@ -1240,11 +1263,11 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
                       value={cam.headcount?.countWindow || null}
                     />
                     <Link to={zoneSetupHref(cam.monitorId)}
-                      title="Draw the counting zone and set its capacity in Zone Setup"
+                      title="Draw the counting area and set its capacity in Zone Setup"
                       className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-line px-2 py-1.5
                                  text-micro font-semibold text-brand-ink transition duration-200
                                  hover:border-brand/40 hover:bg-brand-soft">
-                      <Crop size={11} /> Set up zones
+                      <Crop size={11} /> Set up counting areas
                     </Link>
                   </div>
                 )}
@@ -1258,7 +1281,7 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
 
         <footer className="flex items-center justify-between gap-3 border-t border-line px-5 py-3">
           <p className="text-caption text-fg-muted">
-            A camera with no zone counts everyone it can see; zones and limits are set in Zone Setup.
+            A camera with no counting area counts everyone it can see; counting areas and limits are set in Zone Setup.
             Raise <strong>detail</strong> for deep rooms — hover a level to see how far it reaches and what it costs.
             Changes apply within about 15 seconds.
           </p>
@@ -1280,12 +1303,18 @@ function Tile({ s }) {
   const reliable = s?.count_reliable !== false;
   const zoneCounts = Object.entries(s?.zone_counts || {});
   const scoped = zones.length > 0;
+  // IS THE DETECTOR SERVING THIS CAMERA? Everything below that reads the
+  // picture, the number or the shapes is a claim about a stream, and this row
+  // may be a camera the operator has only switched counting ON for -- see
+  // wallRows. `!== false` so a live stream row, which carries no such flag of
+  // its own in some older shapes, keeps behaving exactly as it did.
+  const counting = s?.counting !== false;
   // A shape the registry has and the detector does not. The detector seeds
   // every area it holds at 0, so an empty breakdown under a drawn outline
   // means the shape has not reached it -- and the big number is therefore the
   // WHOLE VIEW, which is the one thing the outline says it is not. See
   // counting-status.js.
-  const pending = zonesPending(s);
+  const pending = counting && zonesPending(s);
 
   // Label each shape at its highest corner, so an operator can tell which
   // outline is which zone. With one zone the camera's limit IS that zone's
@@ -1296,8 +1325,14 @@ function Tile({ s }) {
   return (
     <div className={`group relative overflow-hidden rounded-xl border bg-black aspect-video transition duration-200
                      ${over ? 'border-danger ring-1 ring-danger/40' : 'border-line'}`}>
-      <img src={`${HC}/video/${encodeURIComponent(s.id)}`} alt={`${s.name} live view`}
-           className="h-full w-full object-contain" />
+      {counting ? (
+        <img src={`${HC}/video/${encodeURIComponent(s.id)}`} alt={`${s.name} live view`}
+             className="h-full w-full object-contain" />
+      ) : (
+        <div aria-hidden="true" className="flex h-full w-full items-center justify-center bg-slate-950">
+          <Video className="h-10 w-10 text-white/15" strokeWidth={1.5} />
+        </div>
+      )}
 
       {/* The counting area, drawn over the picture. Without it an operator
           cannot tell WHY someone plainly in shot isn't in the count. */}
@@ -1305,7 +1340,7 @@ function Tile({ s }) {
           "40%,30%" list is invalid and draws nothing -- so the shapes live in a
           0..100 viewBox stretched to the tile. Text would stretch with it, so
           the labels sit in a second, unscaled layer where x/y may be percent. */}
-      {scoped && (
+      {scoped && counting && (
         <>
           <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true"
                preserveAspectRatio="none" viewBox="0 0 100 100">
@@ -1318,11 +1353,29 @@ function Tile({ s }) {
           <svg className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
             {zones.map((z, i) => {
               const [lx, ly] = labelAt(z);
+              // A zone that ALARMS on entry, said beside its name -- the same
+              // words the zone rail uses for the same fact.
+              //
+              // This page listed strict lockouts beside counting areas with
+              // nothing to tell them apart, correctly, given what it was
+              // handed: the pushed zone said where it was and never what it
+              // was for. It now carries `kind`, so the marker is read off the
+              // zone rather than looked up by id from another source.
+              //
+              // A LABEL, AND ONLY A LABEL. `kind` is a display copy of the
+              // server's `alertOnEntry` and may be stale after a half-landed
+              // save, so it may mislabel this row and may never decide
+              // anything -- no count, no limit, no alert hangs off it here.
+              const guard = z.kind === GUARD;
               return (
                 <text key={z.id || i} x={`${lx * 100}%`} y={`${ly * 100}%`} dy="-6"
-                      className="fill-[#7FD8F0] text-micro font-semibold"
+                      className={`text-micro font-semibold ${guard ? 'fill-[#FF9B9B]' : 'fill-[#7FD8F0]'}`}
                       style={{ paintOrder: 'stroke', stroke: 'rgba(0,0,0,.85)', strokeWidth: 3 }}>
                   {z.name || 'Zone'}{zones.length === 1 && limit > 0 ? ` · capacity ${limit}` : ''}
+                  {/* A literal hue, like the outlines themselves: this sits
+                      over video, where a theme token has no say over what it
+                      lands on. */}
+                  {guard ? <tspan className="font-bold"> · No entry</tspan> : null}
                 </text>
               );
             })}
@@ -1353,7 +1406,7 @@ function Tile({ s }) {
             {reliable ? heads : '—'}
           </div>
           <div className="text-micro font-semibold uppercase tracking-wider text-white/60">
-            {limit > 0 ? `of ${limit}` : scoped ? 'in zone' : 'people'}
+            {limit > 0 ? `of ${limit}` : scoped ? 'in area' : 'people'}
           </div>
         </div>
       </div>
@@ -1367,7 +1420,26 @@ function Tile({ s }) {
               <AlertTriangle size={10} /> Over limit
             </span>
           )}
-          {zoneCounts.length > 0 ? (
+          {/* NOT COUNTING: the reason, in place of everything that describes a
+              stream. What this camera would count, how many areas it holds and
+              how fast frames are arriving are all answers about a detector
+              that is not running it -- the operator's question is the shorter
+              one, "why is this camera not counting?", and the reason is the
+              only thing on the tile that answers it.
+
+              `normal` is the schedule case, which is the camera obeying an
+              instruction rather than failing: it gets the quiet grey treatment
+              the whole-view pill uses, not the amber one, for the same reason
+              the paused strip is kept out of the warning strip. */}
+          {!counting ? (
+            <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-micro font-medium ring-1
+                              ${s.reason?.normal
+                                ? 'bg-white/10 text-white/60 ring-white/15'
+                                : 'bg-[#F59E0B]/20 text-[#FCD34D] ring-[#F59E0B]/45'}`}>
+              {s.reason?.normal ? null : <AlertTriangle size={10} />}
+              {reasonLine(s.reason) || 'No reason recorded for this camera'}
+            </span>
+          ) : zoneCounts.length > 0 ? (
             zoneCounts.map(([name, n]) => (
               <span key={name}
                     className="rounded bg-[#4CC9F0]/18 px-1.5 py-0.5 text-micro font-semibold text-[#7FD8F0] ring-1 ring-[#4CC9F0]/40">
@@ -1383,24 +1455,26 @@ function Tile({ s }) {
                   (saved in Zone Setup without drawing), not "no zone". */}
               {pending && <AlertTriangle size={10} />}
               {pending ? ZONE_PENDING_LABEL
-                : scoped ? 'Counting zone'
-                  : limit > 0 ? `Whole camera view · limit ${limit}` : 'Whole camera view · no zones set up'}
+                : scoped ? 'Counting area'
+                  : limit > 0 ? `Whole camera view · limit ${limit}` : 'Whole camera view · no counting areas set up'}
             </span>
           )}
-          <span className="text-micro tabular-nums text-white/45">
-            {Math.round(s?.fps || 0)} fps · {nfmt(s?.frames_processed)} frames
-          </span>
+          {counting && (
+            <span className="text-micro tabular-nums text-white/45">
+              {Math.round(s?.fps || 0)} fps · {nfmt(s?.frames_processed)} frames
+            </span>
+          )}
         </div>
 
         {/* Revealed on hover, but always reachable by keyboard so it is not a
             mouse-only control. */}
         <Link to={zoneSetupHref(s.id)}
-          title="Zones and their capacity are set in Zone Setup"
+          title="Counting areas and their capacity are set in Zone Setup"
           className="shrink-0 rounded-md bg-white/12 px-2.5 py-1.5 text-caption font-semibold text-white
                      opacity-0 ring-1 ring-white/20 transition duration-200 hover:bg-white/22
                      focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2
                      focus-visible:ring-[#4CC9F0] group-hover:opacity-100">
-          Set up zones
+          Set up counting areas
         </Link>
       </div>
     </div>

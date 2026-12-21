@@ -367,8 +367,16 @@ async def healthz() -> dict:
         else "MISCONFIGURED"
     )
 
+    # Settings that are legal, running exactly as configured, and will not do
+    # what whoever set them probably meant. They belong on the posture report
+    # for the same reason the auth mode does: the alternative is that the only
+    # record of them is a warning in a log nobody reads until something is
+    # already wrong. Empty list means nothing to say.
+    config_warnings = settings.config_notes()
+
     return {
         "status": "ok" if auth_mode != "MISCONFIGURED" else "degraded",
+        "config_warnings": config_warnings,
         "version": __version__,
         "env": settings.vms_env,
         "auth": {

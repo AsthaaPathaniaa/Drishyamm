@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 
 import {
   RULE_SECTIONS, ENFORCED, STORED_ONLY,
-  isEnforced, ruleSection, groupSections, PENDING_HEADING, PENDING_NOTE,
+  isEnforced, ruleSection, groupSections, savedSummary, PENDING_HEADING, PENDING_NOTE,
 } from './rule-enforcement.js';
 
 test('capacity and access are the two that reach the engine', () => {
@@ -102,4 +102,63 @@ test('every ENFORCED field really is one `toApi` sends', () => {
       `toApi now sends \`${field}\` — its section may no longer belong under "${PENDING_HEADING}"`,
     );
   }
+});
+
+/* ─────────────── what the save notice is allowed to claim ──────────────── */
+
+test('the save notice never says the access mode stayed in the browser', () => {
+  // THE DEFECT. The sentence was typed out in ZoneSetup.jsx and read
+  // "behaviour, access mode and whitelist are held on this browser". Access
+  // mode and the whitelist are the two fields that decide whether the zone
+  // alarms at all, and toApi sends BOTH on every save. Telling an operator
+  // their lock never left the browser sends them looking for a second place
+  // to arm it, and there is none.
+  const text = savedSummary();
+  assert.doesNotMatch(text, /access mode[^.]*held on this browser/i);
+  assert.doesNotMatch(text, /whitelist/i);
+  // It names the access rules as something that DID reach the server.
+  assert.match(text, /access rules/);
+  const [armed] = text.split('Still held on this browser only:');
+  assert.match(armed, /access rules/);
+});
+
+test('the notice is derived, so it cannot drift from the table again', () => {
+  // Every ENFORCED section is named in the first half and no STORED_ONLY one
+  // is, whatever the table says today. This is the property that makes the
+  // sentence safe to leave alone when a section changes status.
+  const text = savedSummary();
+  const [armed, browser = ''] = text.split('Still held on this browser only:');
+  for (const s of RULE_SECTIONS.filter((x) => x.status === STORED_ONLY)) {
+    assert.doesNotMatch(armed, new RegExp(s.id === 'schedule' ? 'off-hours lock' : s.id));
+  }
+  assert.match(browser, /off-hours lock/);
+  assert.match(browser, /no service reads them yet/);
+});
+
+test('promoting a section moves it across with nobody editing the string', () => {
+  // The drift guard, proven rather than asserted: feed the function a table
+  // where the schedule is enforced and the sentence has to follow.
+  const promoted = RULE_SECTIONS.map((s) => (
+    s.id === 'schedule' ? { ...s, status: ENFORCED } : s
+  ));
+  const text = savedSummary(promoted);
+  const [armed] = text.split('Still held on this browser only:');
+  assert.match(armed, /off-hours lock/);
+});
+
+test('a table with nothing stored-only drops the second clause entirely', () => {
+  // "and nothing is held on this browser" is noise on a save that went
+  // perfectly, so the clause is absent rather than empty.
+  const allEnforced = RULE_SECTIONS.map((s) => ({ ...s, status: ENFORCED }));
+  const text = savedSummary(allEnforced);
+  assert.doesNotMatch(text, /held on this browser/i);
+  assert.match(text, /^Zone saved\./);
+});
+
+test('the typed sentence is gone from ZoneSetup.jsx', () => {
+  // Non-vacuous: if someone re-types it beside the component, the derivation
+  // is pointless and this fails.
+  const src = readFileSync(new URL('./ZoneSetup.jsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /held on this browser/);
+  assert.match(src, /savedText=\{savedSummary\(\)\}/);
 });

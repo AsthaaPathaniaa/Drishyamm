@@ -63,6 +63,45 @@ const list = asyncHandler(async (req, res) => {
   res.json({ success: true, zones });
 });
 
+/**
+ * One sentence when a zone is stored but not yet guarding, else null.
+ *
+ * The intrusion pipeline reads a cached list of cameras that carry armed
+ * zones. While that list cannot refresh (a database outage), the fail-safe in
+ * zoneIntrusion.service.js keeps serving the last good one -- so every
+ * EXISTING zone keeps working, and a zone created now is absent from it. The
+ * row is saved; the pipeline has not heard of it; its camera is sent no boxes,
+ * so it cannot fire.
+ *
+ * That gap closes itself, usually within seconds: the service does not reset
+ * its refresh clock on failure, so it retries on every /ai/viewers poll and
+ * picks the new zone up the moment the database answers. The save is therefore
+ * not refused -- losing an operator's work over a fault that clears itself
+ * would be the worse trade. What was missing is that nobody was TOLD, so a
+ * zone that is not yet in force looked exactly like one that is.
+ *
+ * Silent when the camera is already on the list: boxes are already flowing for
+ * it, so a second zone drawn there fires at once and a warning would be false.
+ *
+ * Never throws. A zone save must not fail because the thing that reports on
+ * the save failed.
+ */
+function notArmedYetNotices(monitorId, enabled) {
+  if (enabled === false) return [];
+  try {
+    // eslint-disable-next-line global-require
+    const { armedListStatus } = require('../services/zoneIntrusion.service');
+    const { stale, ids } = armedListStatus();
+    if (!stale) return [];
+    if (Array.isArray(ids) && ids.includes(String(monitorId))) return [];
+    return ['Saved, but not guarding yet: the server cannot refresh its list of '
+      + 'armed zones. This zone starts guarding on its own, usually within '
+      + 'seconds, once that clears.'];
+  } catch {
+    return [];
+  }
+}
+
 // POST /api/restricted-zones
 const create = asyncHandler(async (req, res) => {
   const b = req.body || {};
@@ -91,11 +130,33 @@ const create = asyncHandler(async (req, res) => {
     // not reach the engine and a zone configured by capacity alarmed on entry
     // instead. 0 and null both mean "no capacity rule" to the engine.
     maxOccupancy: Number.isFinite(+b.maxOccupancy) && +b.maxOccupancy > 0 ? Math.round(+b.maxOccupancy) : null,
-    alertOnEntry: b.alertOnEntry !== false,
+    // STATED, always, so the column default is never consulted on this path
+    // -- and `=== true`, so the answer to "you did not say" is the same here
+    // as it is in the editor.
+    //
+    // It read `b.alertOnEntry !== false`: absent meant ALARM, which agreed
+    // with the column's old `defaultValue: true` and disagreed with the only
+    // client that writes the field. defaultAccess() is `mode: 'public'`, and
+    // toApi turns that into `alertOnEntry: false` (restricted-zones-api.js),
+    // so a zone POSTed without the flag armed itself while the same zone
+    // drawn in the browser did not. Both sides now say false, and this line
+    // says it out loud rather than leaning on either default.
+    //
+    // THIS IS A CHANGE OF ANSWER for a caller that omits the field -- the
+    // intended one. Alarming spends a restricted-zone licence and raises
+    // events against a room nobody configured, so it is a choice to be made
+    // explicitly, not a thing a zone starts doing because a request was
+    // silent. Every client that means `true` already sends `true`.
+    alertOnEntry: b.alertOnEntry === true,
     allowed: Array.isArray(b.allowed) ? b.allowed : [],
     enabled: b.enabled !== false,
   });
-  res.status(201).json({ success: true, zone });
+  // `notices` rather than an error: the row IS saved. Same name, shape and
+  // always-present empty array as ai.controller.js's writes, so a caller reads
+  // one convention for "things to tell the operator about this save".
+  res.status(201).json({
+    success: true, zone, notices: notArmedYetNotices(zone.monitorId, zone.enabled),
+  });
 });
 
 // PUT /api/restricted-zones/:id
@@ -120,11 +181,29 @@ const update = asyncHandler(async (req, res) => {
       ? Math.round(+b.maxOccupancy)
       : null;
   }
+  // CONDITIONAL, and deliberately not like `create` above.
+  //
+  // The column default is already never consulted here -- the row exists and
+  // has a value, and a patch that omits a key leaves that value alone -- so
+  // there is no invisible rule on this path to remove. Writing the flag
+  // unconditionally would INTRODUCE one, and a bad one: every sibling field in
+  // this handler is a partial update, so a caller renaming a zone or nudging
+  // its boundary sends no `alertOnEntry`, and an unconditional write would
+  // silently disarm a no-entry zone as a side effect of a rename.
+  //
+  // `typeof === 'boolean'` and not a looser test: a string "false" from a
+  // form-encoded client would read as truthy, and quietly coercing it is how
+  // a caller comes to believe it disarmed a zone it did not. An unusable
+  // value is ignored rather than guessed at.
   if (typeof b.alertOnEntry === 'boolean') patch.alertOnEntry = b.alertOnEntry;
   if (Array.isArray(b.allowed)) patch.allowed = b.allowed;
   if (typeof b.enabled === 'boolean') patch.enabled = b.enabled;
   await zone.update(patch);
-  res.json({ success: true, zone });
+  // Asked after the write, so it reads the zone as it now is -- a zone just
+  // re-enabled needs the sentence as much as a brand new one.
+  res.json({
+    success: true, zone, notices: notArmedYetNotices(zone.monitorId, zone.enabled),
+  });
 });
 
 // DELETE /api/restricted-zones/:id

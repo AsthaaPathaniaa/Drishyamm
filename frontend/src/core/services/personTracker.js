@@ -22,22 +22,65 @@ export const personTrackerService = {
   /**
    * POST /api/person-tracker/search
    * Multipart upload of the face photo. Optional time window + threshold.
-   * Resolves to:
-   *   { query_face_quality, candidates: [...], window_start, window_end, total_matched }
+   *
+   * Resolves to one of two shapes, depending on `opts.group`:
+   *   off (default) — { query_face_quality, candidates, window_start, window_end,
+   *                     total_matched }: the flat best-first list. Live mode uses
+   *                     this, merging each poll's candidates into its own store.
+   *   on            — the same, plus { blocks, total_blocks, page, page_size,
+   *                     capped, gap_sec }, where the server has already grouped
+   *                     the window into stays and `candidates` holds only the
+   *                     raw records behind this page's blocks.
+   *
+   * `capped` says a hard limit cut the window short, so the blocks describe part
+   * of the window. Grouped only: the flat path has no way to know.
    */
   async search(file, opts = {}) {
     const fd = new FormData();
-    fd.append('file', file, file.name || 'face.jpg');
+    // A query_id stands in for the photo: the service already holds its vector,
+    // so there is nothing to upload. Sending both is refused upstream.
+    if (opts.queryId) fd.append('query_id', String(opts.queryId));
+    else fd.append('file', file, file.name || 'face.jpg');
     if (opts.windowStart) fd.append('window_start', opts.windowStart);
     if (opts.windowEnd)   fd.append('window_end',   opts.windowEnd);
     if (opts.minSimilarity != null) fd.append('min_similarity', String(opts.minSimilarity));
     if (opts.cameraIds?.length) fd.append('camera_ids', opts.cameraIds.join(','));
     // Scope to chosen cameras by their monitor_id/code (the camera dropdown).
     if (opts.cameraCodes?.length) fd.append('camera_codes', opts.cameraCodes.join(','));
+    // Server-side grouping. Only sent when asked for, so a caller that says
+    // nothing keeps the flat response it has always received.
+    if (opts.group) {
+      fd.append('group', 'true');
+      if (opts.gapSec != null) fd.append('gap_sec', String(opts.gapSec));
+      if (opts.page != null) fd.append('page', String(opts.page));
+      if (opts.pageSize != null) fd.append('page_size', String(opts.pageSize));
+    }
     const { data } = await api.post('/person-tracker/search', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 60_000,
       onUploadProgress: opts.onUploadProgress,
+    });
+    return data;
+  },
+
+  /**
+   * POST /api/person-tracker/query
+   * Process the photo once; search with the id it returns.
+   *
+   * Live tracking polls search every few seconds. Uploading the photo each time
+   * made the service redo every per-photo step — detect, embed, clothing
+   * colour, body vector — for a vector it had already computed.
+   *
+   * Resolves to { query_id, query_face_quality, expires_in_sec, body_ready }.
+   * The id expires (30 minutes); a search with a dead one answers 410, which is
+   * the signal to call this again rather than an error to show.
+   */
+  async createQuery(file) {
+    const fd = new FormData();
+    fd.append('file', file, file.name || 'face.jpg');
+    const { data } = await api.post('/person-tracker/query', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 60_000,
     });
     return data;
   },

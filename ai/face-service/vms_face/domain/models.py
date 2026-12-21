@@ -21,7 +21,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
 
-from vms_face.domain.enums import CameraStatus, EventKind, PersonRole
+from vms_face.domain.enums import CameraStatus, EventKind, PersonRole, WatchLevel
 from vms_face.domain.types import EncryptedString
 
 
@@ -57,6 +57,28 @@ class Person(Base):
         default=PersonRole.UNKNOWN,
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    # Being watched is separate from who someone is, so flagging a member of
+    # staff no longer costs their category. NOT NULL with a default of "none":
+    # a person whose level failed to write must read as not watched, never as
+    # watched by accident.
+    watch_level: Mapped[WatchLevel] = mapped_column(
+        SAEnum(WatchLevel, name="watch_level", values_callable=_enum_values),
+        nullable=False,
+        server_default=WatchLevel.NONE.value,
+        default=WatchLevel.NONE,
+    )
+    # Why this person is watched, in someone's own words. Required by the API
+    # whenever a level is set, so no one can find a flagged person months later
+    # with no record of who decided it or why. Never sent in a push, an email
+    # or a printed report.
+    watch_note: Mapped[str | None] = mapped_column(Text)
+    watch_set_by: Mapped[str | None] = mapped_column(String(128))
+    watch_set_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the name last changed. Renaming is rationed, and attendance is still
+    # keyed by name until change 10, so this is what the limit is measured from.
+    name_changed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+
     metadata_json: Mapped[dict | None] = mapped_column("metadata", JSON, default=dict)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

@@ -13,6 +13,11 @@ const serviceAuth = require('../middleware/serviceAuth');
 const asyncHandler = require('../middleware/asyncHandler');
 const logger = require('../config/logger');
 const { emit, EVENTS } = require('../events/bus');
+// The wire shapes an overlay frame can arrive in, and the one place that
+// reads them. This route used to read `f.boxes` alone, which the face service
+// stopped sending when compact frames became its default -- see utils/
+// overlayFrame.js for what that cost.
+const { decodeOverlayFrame } = require('../utils/overlayFrame');
 const { AIEvent, Camera } = require('../models');
 const { zoneGuardCameras, headcountCameras } = require('../services/aiFeatureCameras.service');
 const s3Service = require('../services/s3.service');
@@ -336,19 +341,37 @@ router.post('/ai/overlay', (req, res) => {
   if (!f.userId || !f.monitorId) {
     return res.status(400).json({ ok: false, error: 'userId, monitorId required' });
   }
-  const boxes = Array.isArray(f.boxes) ? f.boxes : [];
-  emit(EVENTS.AI_LIVE_OVERLAY, {
-    userId: f.userId,
-    frame: {
-      monitorId: f.monitorId,
-      ts:        f.ts || Date.now(),
-      frameW:    f.frameW || 0,
-      frameH:    f.frameH || 0,
-      boxes,
-    },
-  });
+  const frame = decodeOverlayFrame(f);
+  noteOverlayShape(f.monitorId, frame.shape);
+  emit(EVENTS.AI_LIVE_OVERLAY, { userId: f.userId, frame });
   res.status(202).json({ ok: true });
 });
+
+/**
+ * Say ONCE, per camera, which wire shape its producer is speaking.
+ *
+ * The defect this guards against was not that the frames were wrong. It was
+ * that a frame carrying no boxes is indistinguishable in the log from one
+ * carrying ten, so months of empty frames read as a healthy stream and the
+ * only symptom was a zone that never fired. A line per frame would be a line
+ * nobody reads; a line per CHANGE is the one somebody greps for.
+ *
+ * `empty` is warned about rather than logged, because for this endpoint it is
+ * never normal: a producer posting a frame with no boxes in any shape it
+ * knows about is either sending a dialect nothing here reads, or sending
+ * nothing at all. Both are worth a sentence.
+ */
+const _overlayShapeSeen = new Map();
+function noteOverlayShape(monitorId, shape) {
+  if (_overlayShapeSeen.get(monitorId) === shape) return;
+  _overlayShapeSeen.set(monitorId, shape);
+  if (shape === 'empty') {
+    logger.warn('ai/overlay: frames carry no boxes in any shape this backend reads '
+      + '-- a restricted zone on this camera cannot fire', { monitorId });
+  } else {
+    logger.info('ai/overlay: producer shape', { monitorId, shape });
+  }
+}
 
 // ── Camera registry (read-only for the AI worker) ────────────────────────────
 // Returns the list of cameras + their RTSP egress URLs in Stream Service so the

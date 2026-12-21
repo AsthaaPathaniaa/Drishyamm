@@ -22,6 +22,24 @@ class AppError extends Error {
   }
 
   /**
+   * Extra machine-readable facts about a 4xx, for a refusal the client has to
+   * RENDER rather than merely branch on.
+   *
+   * Added for the multi-photo add form, which needs more than a sentence: a
+   * request of five photos that was refused has a verdict per photo, and the
+   * page draws each one against the thumbnail still on screen. Flattening that
+   * into one message would leave the operator to work out which of five photos
+   * the system objected to.
+   *
+   * 4xx only, and only what the thrower explicitly put here -- errorHandler
+   * never returns these for a 5xx, for the same reason it hides a 5xx message.
+   */
+  withDetails(details) {
+    if (details && typeof details === 'object') this.details = details;
+    return this;
+  }
+
+  /**
    * A 5xx whose message is written for the user ("X isn't switched on yet",
    * "still starting, try again"). errorHandler hides every other 5xx message,
    * so only use this for fixed text, never text built from upstream errors.

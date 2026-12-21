@@ -50,4 +50,13 @@ export default defineConfig([
     files: ['*.config.js', 'vite.config.js', 'eslint.config.js'],
     languageOptions: { globals: globals.node },
   },
+  {
+    // Tests under src/ are run by `node --test`, not by the browser, so Node's
+    // globals are real for them. Scoped to *.test.js rather than folded into
+    // the rule above: the point of that rule is that a component which reaches
+    // for `process.env` still errors, and widening it to all of src/ would give
+    // that up to save one entry here.
+    files: ['**/*.test.js'],
+    languageOptions: { globals: globals.node },
+  },
 ])

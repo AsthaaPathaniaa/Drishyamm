@@ -64,8 +64,18 @@ test('features: head count is READY only when a gate line is drawn', () => {
   // TOGGLE; a drawn zone is its setup state. They are different questions.
   const flagOnly = cameraFeatures(row({ headcount: { enabled: true, zones: [] } }));
   const bare = flagOnly.find((x) => x.key === 'head_count');
+  // THE GUARD THIS TEST EXISTS FOR, and it is now asserted on the field that
+  // means it. "Ready" and "Edit areas" in the AI drawer are driven by `drawn`,
+  // so a camera with `zones: []` must read false here however it is ticked.
+  assert.equal(bare.drawn, false, 'a flag with nothing drawn is not a drawn area');
+  // AI is off on this fixture, so the feature is not running either way.
   assert.equal(bare.on, false);
-  assert.equal(bare.needsSetup, false, 'a flag with nothing drawn is not a gate');
+  // `needsSetup` was asserted false here, which was the conflation rather
+  // than the guard: it means "this feature is set up and the camera's AI is
+  // off", and a camera TICKED for counting with its AI off is precisely that
+  // -- the stranded camera counting-status.js was written to explain. It
+  // counts nothing and the operator is owed the reason. Saying false hid it.
+  assert.equal(bare.needsSetup, true);
 });
 
 test('features: a drawn gate on a camera with AI off needs setup', () => {
@@ -109,8 +119,22 @@ test('a setup row links to the camera it was opened from', () => {
   // "draw the first zone on this camera". `cam` only picks which camera
   // inside an ALREADY-CHOSEN zone is shown, so it was silently ignored and
   // the link landed on whichever zone the page defaulted to.
-  assert.equal(featureSetupPath(zone, row()), '/occupancy/zone-setup?zone=m1');
+  //
+  // `&for=guard` is what makes this link different from the head-count link
+  // above. Both open the same camera on the same page through the same
+  // parameter; only this one came to draw a zone that ALARMS. Without it the
+  // editor seeded every new zone as a counting area and the zone raised
+  // nothing -- see zone-kind.js.
+  assert.equal(featureSetupPath(zone, row()), '/occupancy/zone-setup?zone=m1&for=guard');
   assert.notEqual(featureSetupPath(zone, row()), '/occupancy/zone-setup?cam=m1');
+  // The two links are no longer the same URL. This is the whole defect, as
+  // one assertion: a change that made them identical again would pass every
+  // other check in this file.
+  assert.notEqual(featureSetupPath(zone, row()), featureSetupPath(count, row()));
+  // And the two rows that have no intent keep the URLs they had, so the
+  // parameter is additive rather than a new requirement.
+  assert.doesNotMatch(featureSetupPath(count, row()), /for=/);
+  assert.doesNotMatch(featureSetupPath(foot, row()), /for=/);
 });
 
 test('a setup link falls back to the bare page rather than a broken one', () => {

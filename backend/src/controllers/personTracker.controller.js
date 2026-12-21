@@ -11,6 +11,8 @@ const multer = require('multer');
 const FormData = require('form-data');
 
 const asyncHandler = require('../middleware/asyncHandler');
+const validate = require('../middleware/validate');
+const ptValidation = require('../validations/personTracker.validation');
 const AppError = require('../utils/AppError');
 const logger = require('../config/logger');
 const { aiAuthHeader } = require('../utils/aiTenant');
@@ -90,19 +92,65 @@ async function attachCameraNames(rows) {
 }
 
 
-// ── POST /api/person-tracker/search ────────────────────────────────
-// Forwards the multipart photo + optional filters.
-const search = [
+// ── POST /api/person-tracker/query ─────────────────────────────────
+// Processes the photo once and returns a query_id to search with. Live
+// tracking polls search every few seconds; without this the same photo was
+// detected, embedded and body-analysed on every poll for the same vector.
+const createQuery = [
   upload.single('file'),
+  // After multer, not before it. CLAUDE.md asks for validate(schema) wired in
+  // the route, but multer runs inside this array: a validate() in the route file
+  // would see req.body before the multipart body had been parsed -- an empty
+  // object that passes any schema, which looks like validation and is not.
+  validate(ptValidation.createQuery),
   asyncHandler(async (req, res) => {
     if (!req.file) throw new AppError('face photo required', 400);
-
     const fd = new FormData();
     fd.append('file', req.file.buffer, {
       filename: req.file.originalname || 'face.jpg',
       contentType: req.file.mimetype || 'image/jpeg',
     });
-    for (const k of ['window_start', 'window_end', 'min_similarity', 'camera_ids', 'camera_codes']) {
+    try {
+      const { data } = await ptaxios.post('/journey/query', fd, {
+        headers: { ...fd.getHeaders(), ...opHeaders(req) },
+        maxContentLength: 20 * 1024 * 1024,
+        maxBodyLength: 20 * 1024 * 1024,
+      });
+      res.json(data);
+    } catch (err) {
+      throw mapUpstreamError(err, 'createQuery');
+    }
+  }),
+];
+
+
+// ── POST /api/person-tracker/search ────────────────────────────────
+// Forwards the multipart photo + optional filters.
+const search = [
+  upload.single('file'),
+  asyncHandler(async (req, res) => {
+    // One or the other: a photo, or a query_id standing in for one already
+    // processed. Checked here so a request with neither fails with a clear
+    // message instead of a 400 from upstream.
+    if (!req.file && !req.body?.query_id) {
+      throw new AppError('face photo or query_id required', 400);
+    }
+
+    const fd = new FormData();
+    if (req.file) {
+      fd.append('file', req.file.buffer, {
+        filename: req.file.originalname || 'face.jpg',
+        contentType: req.file.mimetype || 'image/jpeg',
+      });
+    }
+    // group/gap_sec/page/page_size ask smart-cam-ai to cluster the window into
+    // blocks server-side. Forwarded, never defaulted here: with none of them the
+    // AI returns the flat candidate list live mode reads, so the caller decides.
+    const passthrough = [
+      'window_start', 'window_end', 'min_similarity', 'camera_ids', 'camera_codes',
+      'group', 'gap_sec', 'page', 'page_size', 'query_id',
+    ];
+    for (const k of passthrough) {
       if (req.body?.[k] != null && req.body[k] !== '') fd.append(k, String(req.body[k]));
     }
     // Respect the per-camera "Journey mapping" toggle: when the operator didn't
@@ -122,10 +170,22 @@ const search = [
     try {
       const { data } = await ptaxios.post('/journey/search', fd, {
         headers: { ...fd.getHeaders(), ...opHeaders(req) },
-        maxContentLength: 20 * 1024 * 1024,
+        // These two are NOT a pair, whatever the names suggest. In axios on Node
+        // maxContentLength caps the RESPONSE we accept and maxBodyLength caps
+        // the REQUEST we send. The request here is one photo, so 20 MB is
+        // generous. The response is the whole grouped day: the AI service bounds
+        // its raw records (JOURNEY_SEARCH_MAX_WIRE_CANDIDATES), and this is the
+        // second line of defence behind that — a 20 MB ceiling turned a correct
+        // answer from a busy site into a 502 with no results at all, because the
+        // reply was thrown away here after it had been built.
+        maxContentLength: 64 * 1024 * 1024,
         maxBodyLength: 20 * 1024 * 1024,
       });
+      // A grouped response carries blocks as well as the page's raw records,
+      // and both are shown with a camera name — name them both or a block card
+      // falls back to the raw monitor_id while the record below it reads right.
       await attachCameraNames(data?.candidates);
+      await attachCameraNames(data?.blocks);
       res.json(data);
     } catch (err) {
       throw mapUpstreamError(err, 'search');
@@ -268,6 +328,7 @@ function mapUpstreamError(err, where) {
 
 
 module.exports = {
+  createQuery,
   search,
   clusterSightings,
   createStitchJob,

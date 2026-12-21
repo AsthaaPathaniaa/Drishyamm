@@ -64,7 +64,7 @@ const FEATURE_GROUPS = Object.freeze([
         description: 'Sealed evidence packs: footage + report + SHA-256 manifest signed by the account, with a reason for every export and a verify tool. New: off until switched on here.' },
       { key: 'cloud_recordings', label: 'Cloud recordings', defaultOn: true,
         description: 'Clips saved to Drishyam cloud storage (the Cloud tab inside Recordings).' },
-      { key: 'map', label: 'Map',
+      { key: 'map', label: 'Map', optIn: true,
         description: 'Sites and cameras on a map.' },
       { key: 'reports', label: 'Reports',
         description: 'Make, keep and download PDF and spreadsheet reports.' },

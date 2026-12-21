@@ -22,19 +22,19 @@ const require = createRequire(import.meta.url);
 const catalog = require('../../../../backend/src/utils/featureCatalog.js');
 
 const sorted = (xs) => [...xs].sort();
-const BASIC_NON_DEFAULT = ['map', 'reports'];
+const BASIC_NON_DEFAULT = ['reports'];
 
 // ── featureOn ───────────────────────────────────────────────────────────────
 
 test('featureOn: NULL features is a full account (ordinary and default-on keys on)', () => {
-  for (const key of ['map', 'reports', 'headcount', 'face_watchlist', 'playback', 'alerts']) {
+  for (const key of ['reports', 'headcount', 'face_watchlist', 'playback', 'alerts']) {
     assert.equal(featureOn(null, key), true, key);
     assert.equal(featureOn(undefined, key), true, key);
   }
 });
 
 test('featureOn: an empty list [] also means a full account', () => {
-  assert.equal(featureOn([], 'map'), true);
+  assert.equal(featureOn([], 'reports'), true);
   assert.equal(featureOn([], 'person_search'), true);
 });
 
@@ -55,7 +55,7 @@ test('featureOn: opt-in keys are OFF on a full account (NULL and [])', () => {
 test('featureOn: demo and opt-in keys are ON only when listed', () => {
   for (const key of [...DEMO_KEYS, ...OPT_IN_KEYS]) {
     assert.equal(featureOn([key], key), true, key);
-    assert.equal(featureOn(['map'], key), false, key);
+    assert.equal(featureOn(['reports'], key), false, key);
   }
 });
 
@@ -295,8 +295,34 @@ test('routeAllowed: AI pages are refused without the AI tier, even on a full acc
   }
 });
 
+test('routeAllowed: a bookmarked day of a person search is gated like the page itself', () => {
+  // The day view addresses itself under /person-tracker (day-route.js), so a
+  // shared link arrives as a deeper path than any rule lists. The premise it
+  // relies on is the prefix match here: without it a bookmarked day would be
+  // waved through on an account that cannot open Track a person at all.
+  const deep = [
+    '/person-tracker/day/2026-12-12',
+    '/person-tracker/day/2026-12-12/stay/sight-9',
+  ];
+  // Stated as parity rather than as fixed answers, so this keeps holding when
+  // the page's own rule changes: whatever /person-tracker decides, a day of it
+  // decides the same.
+  for (const p of deep) {
+    for (const user of [FULL, VMS_ONLY, { features: [] }, { features: ['!person_tracker'] }]) {
+      assert.equal(
+        routeAllowed(p, user),
+        routeAllowed('/person-tracker', user),
+        `${p} must answer exactly as /person-tracker does for ${JSON.stringify(user)}`,
+      );
+    }
+    assert.equal(routeAllowed(p, FULL), true, `${p} (AI on)`);
+    assert.equal(routeAllowed(p, VMS_ONLY), false, `${p} (AI off)`);
+    assert.equal(routeAllowed(p, { features: ['!person_tracker'] }), false, `${p} (switched off)`);
+  }
+});
+
 test('routeAllowed: basic pages open on a VMS-only full account', () => {
-  for (const p of ['/map', '/reports', '/monitor-wall', '/playback', '/camera-setup', '/health', '/alerts']) {
+  for (const p of ['/reports', '/monitor-wall', '/playback', '/camera-setup', '/health', '/alerts']) {
     assert.equal(routeAllowed(p, VMS_ONLY), true, p);
   }
 });
@@ -321,7 +347,8 @@ test('routeAllowed: map and reports need to be listed on a curated account', () 
 });
 
 test('routeAllowed: a logged-out / unknown user object is treated as a full AI account', () => {
-  assert.equal(routeAllowed('/map', null), true);
+  assert.equal(routeAllowed('/reports', null), true);
+  assert.equal(routeAllowed('/map', null), false); // map is opt-in
   assert.equal(routeAllowed('/watchlist', undefined), true);
   assert.equal(routeAllowed('/investigate', null), false);
 });

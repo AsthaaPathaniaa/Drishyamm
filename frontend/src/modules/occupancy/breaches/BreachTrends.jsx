@@ -16,9 +16,17 @@ import {
 import Panel from '@/core/ui/panel';
 import { AXIS, GRID, TIP } from '@/core/ui/chart-theme';
 
-// "breach" takes -es, not -s. The old helper appended a bare "s" and the
-// panel read "186 breachs".
-const plural = (n, w = 'breach') => `${n.toLocaleString()} ${n === 1 ? w : `${w}es`}`;
+/**
+ * The word for what is being counted, SINGULAR AND PLURAL, never derived.
+ *
+ * It used to append "es" to one word -- correct for "breach", where appending a
+ * bare "s" had read "186 breachs". Then the panel grew a second thing to count:
+ * the page it sits on now also charts the times a zone went over its capacity,
+ * and the rule produced "186 eventes". A plural an English rule cannot be
+ * trusted to derive is a plural the caller states.
+ */
+const BREACH_NOUN = { one: 'breach', many: 'breaches' };
+const plural = (n, noun) => `${n.toLocaleString()} ${n === 1 ? noun.one : noun.many}`;
 
 const EMPTY_HOURS = Array.from({ length: 24 }, (_, hour) => ({
   hour, label: `${String(hour).padStart(2, '0')}:00`, count: 0,
@@ -28,8 +36,12 @@ const EMPTY_HOURS = Array.from({ length: 24 }, (_, hour) => ({
  * @param {object} p
  * @param {{ hours, peak, topCameras, total }|null} p.data  the server rollup
  * @param {boolean} [p.loading]
+ * @param {{ one: string, many: string }} [p.noun]  what the rows are called --
+ *   the No-entry page shows two kinds through this one panel, and they are not
+ *   both breaches.
+ * @param {string} [p.title]
  */
-export default function BreachTrends({ data, loading = false }) {
+export default function BreachTrends({ data, loading = false, noun = BREACH_NOUN, title = 'Breach trends' }) {
   const hours = data?.hours?.length === 24 ? data.hours : EMPTY_HOURS;
   const peak = data?.peak || null;
   const topCameras = data?.topCameras || [];
@@ -42,22 +54,22 @@ export default function BreachTrends({ data, loading = false }) {
       icon={BarChart3}
       right={(
         <span className="text-micro text-fg-subtle">
-          {loading && !data ? 'Loading…' : `${plural(total, 'breach')} · IST`}
+          {loading && !data ? 'Loading…' : `${plural(total, noun)} · IST`}
         </span>
       )}
-      title="Breach trends"
+      title={title}
     >
       {total === 0 ? (
         <p className="py-8 text-center text-small text-fg-muted">
-          {loading && !data ? 'Counting…' : 'No breaches in this range to chart.'}
+          {loading && !data ? 'Counting…' : `No ${noun.many} in this range to chart.`}
         </p>
       ) : (
         <div className="grid gap-5 lg:grid-cols-[3fr_2fr]">
           <figure className="min-w-0">
             <figcaption className="mb-2">
-              <span className="block text-small font-semibold text-fg">Peak breach hours</span>
+              <span className="block text-small font-semibold text-fg">Peak hours</span>
               <span className="text-micro text-fg-muted">
-                {peak ? <>Busiest: <b className="text-fg-secondary">{hourLabel(peak.hour)}</b> · {plural(peak.count, 'breach')}</> : null}
+                {peak ? <>Busiest: <b className="text-fg-secondary">{hourLabel(peak.hour)}</b> · {plural(peak.count, noun)}</> : null}
               </span>
             </figcaption>
             <div className="h-48">
@@ -69,7 +81,7 @@ export default function BreachTrends({ data, loading = false }) {
                   <Tooltip
                     {...TIP}
                     cursor={{ fill: 'var(--surface-muted)' }}
-                    formatter={(v) => [plural(v, 'breach'), null]}
+                    formatter={(v) => [plural(v, noun), null]}
                     labelFormatter={(_, p) => (p?.[0] ? hourLabel(p[0].payload.hour) : '')}
                   />
                   <Bar dataKey="count" radius={[4, 4, 0, 0]}>
@@ -84,15 +96,15 @@ export default function BreachTrends({ data, loading = false }) {
 
           <figure className="min-w-0">
             <figcaption className="mb-2">
-              <span className="block text-small font-semibold text-fg">Top violated cameras</span>
-              <span className="text-micro text-fg-muted">Breaches per camera</span>
+              <span className="block text-small font-semibold text-fg">Top cameras</span>
+              <span className="text-micro text-fg-muted">{`${noun.many[0].toUpperCase()}${noun.many.slice(1)} per camera`}</span>
             </figcaption>
             <div style={{ height: Math.max(96, topCameras.length * 30 + 8) }}>
               <ResponsiveContainer height="100%" width="100%">
                 <BarChart barCategoryGap={6} data={topCameras} layout="vertical" margin={{ top: 0, right: 28, left: 0, bottom: 0 }}>
                   <XAxis allowDecimals={false} hide type="number" />
                   <YAxis axisLine={false} dataKey="name" tick={AXIS} tickLine={false} type="category" width={120} />
-                  <Tooltip {...TIP} cursor={{ fill: 'var(--surface-muted)' }} formatter={(v) => [plural(v, 'breach'), null]} />
+                  <Tooltip {...TIP} cursor={{ fill: 'var(--surface-muted)' }} formatter={(v) => [plural(v, noun), null]} />
                   <Bar dataKey="count" fill="var(--brand)" radius={[0, 4, 4, 0]}>
                     <LabelList dataKey="count" fill="var(--text-secondary)" fontSize={10} position="right" />
                   </Bar>

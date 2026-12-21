@@ -88,14 +88,29 @@ const EMAIL_MAX_PER_WINDOW = parseInt(process.env.ALERT_EMAIL_MAX_PER_WINDOW || 
 
 function isBlacklist(evt) {
   const p = evt.payload || {};
-  return p.role === 'blacklist' || evt.eventType === 'person.alert'
+  return p.role === 'blacklist' || p.role === 'watchlist' || evt.eventType === 'person.alert'
     || String(evt.eventType || '').includes('watchlist');
+}
+
+// Which list this person is actually on. Two levels now: Watchlist is "keep an
+// eye on them", Blacklist is "they should not be here". Saying Watchlist for
+// both -- which is what this did -- meant an operator could not tell from the
+// alert whether to watch or to act.
+//
+// A missing level reads as Blacklist, because an alert without one was raised
+// before levels existed and every one of those was a blacklist hit. The
+// category stays 'watchlist' for both, so nothing downstream that groups,
+// filters or counts face alerts has to learn a second word.
+function watchListName(evt) {
+  const p = evt.payload || {};
+  const level = String(p.watchLevel || p.role || '');
+  return level === 'watchlist' ? 'Watchlist' : 'Blacklist';
 }
 
 function titleFor(evt) {
   const mark = evt.severity === 'critical' ? '🔴' : '⚠️';
   const t = String(evt.eventType || '');
-  if (isBlacklist(evt)) return `${mark} Watchlist match`;
+  if (isBlacklist(evt)) return `${mark} ${watchListName(evt)} match`;
   if (t.includes('unknown')) return `${mark} Unknown person`;
   if (t.includes('weapon')) return `${mark} Weapon detected`;
   if (t.includes('fire') || t.includes('smoke')) return `${mark} Fire / smoke`;
@@ -110,13 +125,17 @@ function bodyFor(evt, cameraName) {
   const who = p.matchedName || p.name || null;
   const cam = cameraName || evt.monitorId || 'a camera';
   const t = String(evt.eventType || '');
+  // The name and the camera, and nothing else. The reason this person is on a
+  // list is deliberately absent: it is free text one member of staff wrote
+  // about another person, and a push notification is read on a lock screen by
+  // whoever happens to be standing there.
   if (who && isBlacklist(evt)) return `${who} seen on ${cam}`;
   if (t.includes('unknown')) return `Unrecognised person on ${cam}`;
   if (t.includes('stampede') || t.includes('crush')) {
     const lvl = String(p.level || '').toUpperCase();
     return `Dangerous crowd surge${lvl ? ` (${lvl})` : ''} on ${cam}`;
   }
-  if (isBlacklist(evt)) return `Flagged person on ${cam}`;
+  if (isBlacklist(evt)) return `${watchListName(evt)} person on ${cam}`;
   return `Detected on ${cam}`;
 }
 
@@ -381,4 +400,8 @@ module.exports = {
   maybeAlert, claimEventRow, markOpenRow, persistSubjectFor, spatialCell, subjectFor, categoryOf,
   // Shared with the report PDF renderer, which embeds the same evidence stills.
   fetchAlertSnapshot,
+  // The alert's own words. Exported so a test can read what an operator would
+  // actually see -- which list it names, and that the reason for being on it
+  // never appears in text that lands on a lock screen.
+  titleFor, bodyFor, watchListName,
 };

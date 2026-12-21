@@ -7,7 +7,7 @@
  */
 const crypto = require('crypto');
 const { QueryTypes } = require('sequelize');
-const { sequelize, Space, SpaceCamera, Camera } = require('../models');
+const { sequelize, Space, SpaceCamera, Camera, CameraGroup } = require('../models');
 const asyncHandler = require('../middleware/asyncHandler');
 const AppError = require('../utils/AppError');
 const { getClient } = require('../config/redis');
@@ -45,6 +45,61 @@ const listSpaces = asyncHandler(async (req, res) => {
     order: [['name', 'ASC']],
   });
   res.json({ success: true, data: spaces });
+});
+
+/**
+ * GET /spaces/unassigned — this tenant's cameras that are in no space at all.
+ *
+ * The editor needs the DIFFERENCE between the camera list and space membership,
+ * and neither side can answer it alone: /cameras does not know about spaces and
+ * /spaces only reports the cameras already in one. Asking the browser to
+ * subtract the two means shipping the whole camera list to compute a handful of
+ * names, and getting it wrong the moment a camera belongs to a space the
+ * current filter hid.
+ *
+ * A camera in no space is not a fault to be fixed — it is counted on its own,
+ * which is right for a camera nothing overlaps. So this is a picker, not a
+ * to-do list, and the response says nothing about what the operator should do
+ * with it.
+ *
+ * The group comes along because a camera's SITE lives on its group, not on the
+ * camera: without it the picker would list forty names with no way to tell
+ * which building they are in.
+ *
+ * No query parameters on purpose. A site filter here would be a second way to
+ * ask a question the caller can already answer from the `group` it is handed,
+ * and every filter added to a picker is one more thing that can hide the camera
+ * someone is looking for.
+ */
+const unassignedCameras = asyncHandler(async (req, res) => {
+  const spaces = await Space.findAll({
+    where: { userId: req.user.id },
+    attributes: ['id'],
+  });
+
+  // Guarded rather than handed an empty array: `spaceId: []` is a valid query
+  // that matches nothing, but it is one more shape to reason about on the day
+  // this grows a clause. A tenant with no spaces wants every camera.
+  const taken = new Set();
+  if (spaces.length) {
+    const members = await SpaceCamera.findAll({
+      where: { spaceId: spaces.map((s) => s.id) },
+      attributes: ['cameraId'],
+    });
+    members.forEach((m) => taken.add(String(m.cameraId)));
+  }
+
+  const cameras = await Camera.findAll({
+    where: { userId: req.user.id },
+    attributes: ['id', 'name', 'monitorId', 'channel', 'groupId'],
+    include: [{ model: CameraGroup, as: 'group', attributes: ['id', 'name', 'siteId'] }],
+    order: [['name', 'ASC']],
+  });
+
+  res.json({
+    success: true,
+    data: cameras.filter((c) => !taken.has(String(c.id))),
+  });
 });
 
 const createSpace = asyncHandler(async (req, res) => {
@@ -186,4 +241,6 @@ const liveOccupancy = asyncHandler(async (req, res) => {
   });
 });
 
-module.exports = { listSpaces, createSpace, updateSpace, deleteSpace, liveOccupancy };
+module.exports = {
+  listSpaces, unassignedCameras, createSpace, updateSpace, deleteSpace, liveOccupancy,
+};

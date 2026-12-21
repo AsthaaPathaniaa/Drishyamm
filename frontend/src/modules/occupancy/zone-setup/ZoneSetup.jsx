@@ -63,11 +63,21 @@
  * mode), so a link from the dashboard opens the right thing, and a reload
  * keeps it. `zone` and `gate` are never set together: one thing is edited at
  * a time, and moving between them goes through the unsaved-changes prompt.
+ *
+ * `?for=` is the one parameter that is not a selection. It is the operator's
+ * INTENT for a zone that does not exist yet -- counting, or guard -- and it is
+ * read once, when the editor seeds a zone the store has never seen
+ * (zone-kind.js). Before it, a zone drawn here was always seeded
+ * `mode: 'public'`, so a no-entry zone drawn from the Restricted zone link
+ * raised no intrusion event at all. It is cleared whenever the selection
+ * moves, because an intent answers for the zone it arrived with and for no
+ * other.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  ArrowRight, CameraOff, CircleHelp, Loader2, MapPin, PenTool, Save, ScanEye, Trash2, Waypoints, Wrench,
+  ArrowRight, CameraOff, CircleHelp, Loader2, MapPin, PenTool, Save, ScanEye, ShieldAlert,
+  Trash2, Users, Waypoints, Wrench,
 } from 'lucide-react';
 import { Button } from '@/core/ui/button';
 import { EmptyState, LoadingState } from '@/core/ui/states';
@@ -77,16 +87,20 @@ import {
 } from '@/core/layout/OperationsPage';
 import Panel from '@/core/ui/panel';
 import ConfirmDialog from '@/core/ui/confirm-dialog';
+import {
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
+} from '@/core/ui/dialog';
 import ZoneCanvas from '@/modules/headcount/ZoneCanvas';
 import { aiService } from '@/core/services/ai';
 import { buildEnablePayload } from '@/core/services/aiCamera';
 import { useOccupancy } from '../useOccupancy';
+import { consentCopy } from '@/modules/headcount/counting-status';
 import { defaultRoom, removeRoom, saveRoom } from '../room-settings';
 import {
-  boundaryOn, colorsOnCamera, hasShape, newZoneId, zoneProblems, zonesOnCamera,
+  boundaryOn, colorsOnCamera, hasShape, newZoneId, zonesOnCamera,
 } from '../zone-model';
 import {
-  applyZoneEntry, enableBodyDetection, zoneDetectorProblem, zoneEntry,
+  applyZoneEntry, enableBodyDetection, zoneEntry,
 } from '@/core/services/zoneDetector';
 import { ZoneDetectorDialog } from '@/core/components/ZoneDetectorDialog';
 import ZoneRail from './ZoneRail';
@@ -98,10 +112,23 @@ import CleanFeed from './CleanFeed';
 import GateEditor from './GateEditor';
 import GateLineEditor from './GateLineEditor';
 import {
-  CanvasFrame, CanvasLoading, ResultNote, SetupGrid, SetupHeader, StepTitle,
+  CanvasFrame, CanvasLoading, CountingLeftOnNote, ResultNote, SetupGrid, SetupHeader, StepTitle,
 } from './SetupChrome';
+// Converting a counting area into a lockout leaves head counting ON, on
+// purpose (room-settings.js says why). What was missing is the sentence that
+// comment promised, and the switch beside it.
+import { countingLeftOn } from './counting-left-on';
 import { useZoneDetections } from './useZoneDetections';
-import { defaultAccess } from './access-data';
+// The save sentence is DERIVED from the enforcement table rather than typed
+// here. Typed here, it had drifted into claiming the access mode and the
+// whitelist never left the browser -- the opposite of what toApi does, and
+// the one rule that decides whether the zone alarms at all.
+import { savedSummary } from './rule-enforcement';
+import { COUNTING_ONLY_AI, countingAiGate, zoneSaveProblems } from './save-problems';
+import { alarmsOnEntry, defaultAccess } from './access-data';
+import {
+  GUARD, KINDS, accessForKind, kindFromParam, needsKindChoice,
+} from './zone-kind';
 
 // What the canvas shows. The zone's shape and the camera's entry line are
 // drawn on the same picture, so they are two tools on one canvas, not two pages.
@@ -148,6 +175,13 @@ export default function ZoneSetup() {
   const gateCam = params.get('gate');
   const gateCamera = gateCam ? cameras.find((c) => c.id === gateCam) : null;
   const editing = params.get('zone');
+  // The zone the URL states a GUARD intent for: `?for=` names the intent and
+  // `?zone=` names the zone it was stated about. The rail reports a zone that
+  // is sitting in counting mode despite it (zone-rows' countingOnly), which is
+  // the one case `?for=` cannot fix by seeding -- a zone already stored as a
+  // counting area must keep its own mode when opened, so the mismatch can only
+  // be reported, not corrected.
+  const guardIntent = kindFromParam(params) === GUARD ? editing : null;
   const zone = regionZones.find((z) => z.id === editing)
     || (pending?.id === editing ? pending : null)
     // Saved, but none of its cameras is counting right now. Still editable,
@@ -177,13 +211,23 @@ export default function ZoneSetup() {
     fn(...args);
   };
 
-  const switchZone = guard((id, cam) => go({ zone: id, cam: cam || null, gate: null }));
+  // `for: null` on every move. The intent answered for ONE zone -- the one the
+  // click or the link was about -- and a parameter left behind would seed the
+  // next camera opened with nothing drawn on it as a locked room.
+  const switchZone = guard((id, cam) => go({ zone: id, cam: cam || null, gate: null, for: null }));
   // The same zone under another camera is only a change of view: nothing is
   // discarded, so nothing is asked.
   const pickZone = (id, cam) => (!gateCam && id === zone?.id ? go({ cam: cam || null }) : switchZone(id, cam));
-  const pickGate = guard((m) => go({ gate: m, zone: null, cam: null }));
+  const pickGate = guard((m) => go({ gate: m, zone: null, cam: null, for: null }));
 
-  const addZone = guard((cam) => {
+  // The camera whose new zone is waiting on an answer. Holding the camera id
+  // and NOTHING ELSE is the whole of rule 4: there is no draft to abandon, no
+  // `?zone=` pointed at an id that was never made, and dismissing is therefore
+  // a no-op by construction rather than by a cleanup path that has to be
+  // right. See zone-kind.js.
+  const [askingKind, setAskingKind] = useState(null);
+
+  const createZone = guard((cam, kind) => {
     const id = newZoneId();
     setPending({
       id,
@@ -193,8 +237,34 @@ export default function ZoneSetup() {
       capacity: 0,
       floor: camByMonitor[cam]?.groupName || '',
     });
-    go({ zone: id, cam, gate: null });
+    // `for` goes in the URL rather than onto the draft, so the editor has one
+    // reader of the intent whichever door it came through, and a reload of
+    // this URL still means what the click meant.
+    go({ zone: id, cam, gate: null, for: kind || null });
   });
+
+  /**
+   * "+ Add zone", from the rail.
+   *
+   * ASKS BEFORE IT CREATES, and the order is the point. This door carries no
+   * intent -- the feature links do (`?for=`), this is a chip inside a camera
+   * row -- and the editor used to fill the gap with `defaultAccess()`, which
+   * is a counting zone. Half the zones drawn here are meant to alarm, and
+   * none of them did.
+   *
+   * NOT wrapped in `guard`: nothing is being left yet. The unsaved-changes
+   * prompt belongs to `createZone`, where the draft is actually replaced, so
+   * an operator who opens this question and closes it again keeps both their
+   * edits and the prompt that protects them.
+   */
+  const addZone = (cam) => {
+    const kind = kindFromParam(params);
+    if (needsKindChoice({ isNew: true, kind })) {
+      setAskingKind(cam);
+      return;
+    }
+    createZone(cam, kind);
+  };
 
   const cancel = () => navigate('/occupancy');
   const onGroup = (g) => go({ group: g === 'camera' ? null : g });
@@ -220,7 +290,7 @@ export default function ZoneSetup() {
     if (pending?.id === deletedId) setPending(null);
     if (!gateCam && deletedId === zone?.id) {
       dirtyRef.current = false;
-      go({ zone: null, cam: null });
+      go({ zone: null, cam: null, for: null });
     }
   };
 
@@ -286,6 +356,24 @@ export default function ZoneSetup() {
     <DeleteZoneDialog onCancel={() => setDeleting(null)} onConfirm={runDelete} target={deleting} />
   );
 
+  // Rendered in BOTH branches that show the rail -- the zone editor and the
+  // gate editor -- because "+ Add zone" is in the rail and the rail is in
+  // both. A dialog mounted under only one of them is a chip that does nothing
+  // while a gate is open.
+  const kindDialog = (
+    <ZoneKindDialog
+      onCancel={() => setAskingKind(null)}
+      onChoose={(kind) => {
+        const cam = askingKind;
+        // Closed first, so the unsaved-changes prompt `createZone` may raise is
+        // not asked from behind a dialog.
+        setAskingKind(null);
+        createZone(cam, kind);
+      }}
+      open={Boolean(askingKind)}
+    />
+  );
+
   if (gateCamera) {
     // The gates come from their own call, which the camera list does not wait
     // for. Mounting the editor before it answers is what hid saved lines: the
@@ -326,6 +414,7 @@ export default function ZoneSetup() {
               cameras={cameras}
               camByMonitor={camByMonitor}
               gates={gates}
+              guardIntent={guardIntent}
               mode={group}
               onAddZone={addZone}
               onDeleteZone={askDelete}
@@ -343,6 +432,7 @@ export default function ZoneSetup() {
         />
         {deleteDialog}
         {stopGateDialog}
+        {kindDialog}
       </>
     );
   }
@@ -391,8 +481,14 @@ export default function ZoneSetup() {
         footfallDown={footfallDown}
         gatesReady={gatesReady}
         group={group}
+        guardIntent={guardIntent}
         isNew={pending?.id === zone.id}
         key={zone.id}
+        kind={kindFromParam(params)}
+        // Which rules section a link asked to open (`?rules=access`), straight
+        // through to the drawer. Read here rather than in the drawer so the
+        // page keeps one reader of the URL.
+        openSection={params.get('rules') || null}
         onAddZone={addZone}
         onRefreshRegistry={refreshRegistry}
         onAskDelete={askDelete}
@@ -416,6 +512,7 @@ export default function ZoneSetup() {
       />
       {deleteDialog}
       {stopGateDialog}
+      {kindDialog}
     </>
   );
 }
@@ -489,6 +586,75 @@ function DeleteZoneDialog({ target, onCancel, onConfirm }) {
   );
 }
 
+/**
+ * What is this zone for? Asked by "+ Add zone", before anything is created.
+ *
+ * A CHOICE, NOT A CONFIRMATION -- the same shape as the detector question
+ * (ZoneDetectorDialog), and for the same reason: the two answers are different
+ * trade-offs, and this component picking for the operator would be picking
+ * wrong about half the time. That is not hypothetical. It is what the page did
+ * until now: every zone drawn from the rail was seeded `mode: 'public'`, so a
+ * no-entry zone raised no intrusion event and nothing said so.
+ *
+ * It is a FIRST STEP, not a toll gate. Nothing is asked by opening the page,
+ * by listing zones, or by clicking between saved ones; only the create action
+ * asks, and only when the URL has not already answered (zone-kind.js).
+ *
+ * DISMISSING CREATES NOTHING, and that is the rule that matters. There is no
+ * default button and no third option, because a cancel that fell through to
+ * counting would rebuild the exact defect behind a dialog that looks like it
+ * fixed it. The footer says what leaving means rather than saying "Cancel".
+ */
+function ZoneKindDialog({ open, onChoose, onCancel }) {
+  return (
+    <Dialog onOpenChange={(v) => { if (!v) onCancel?.(); }} open={open}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>What should this zone do?</DialogTitle>
+          <DialogDescription className="mt-1">
+            {/* Named as a thing that cannot be inferred, so the question does
+                not read as a formality to click through. */}
+            A zone&apos;s shape does not say what it is for, and the two kinds behave
+            differently the moment somebody walks in. You can change this later in the
+            zone&apos;s rules.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="flex flex-col gap-2.5">
+          {KINDS.map((k) => (
+            <button
+              className="group rounded-xl border border-line bg-surface px-4 py-3 text-left transition
+                         hover:border-brand/50 hover:bg-brand-soft/40 focus-visible:outline-none
+                         focus-visible:ring-2 focus-visible:ring-brand"
+              key={k.id}
+              onClick={() => onChoose?.(k.id)}
+              type="button"
+            >
+              <span className="flex items-center gap-2 text-body font-semibold text-fg">
+                {k.id === GUARD
+                  ? <ShieldAlert className="h-4 w-4 shrink-0" strokeWidth={2.25} />
+                  : <Users className="h-4 w-4 shrink-0" strokeWidth={2.25} />}
+                {k.label}
+              </span>
+              <span className="mt-1 block text-caption leading-relaxed text-fg-muted">
+                {k.detail}
+              </span>
+            </button>
+          ))}
+        </div>
+
+        <DialogFooter>
+          <Button onClick={() => onCancel?.()} type="button" variant="outline">
+            {/* Not "Cancel". Leaving is a legitimate answer, and this says what
+                leaving means: no zone is created, and nothing is changed. */}
+            Don&apos;t add a zone
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /** The implicit whole-view zone of a camera nobody has drawn on yet. */
 function cameraZone(cam) {
   return cam ? { id: cam.id, cameraIds: [cam.id], label: '', floor: cam.floor, count: cam.count, capacity: 0 } : null;
@@ -501,10 +667,18 @@ function cameraZone(cam) {
  * has on it -- matched by id, by name, or as the camera's only area when no
  * other zone claims it -- so a zone drawn before this page existed opens with
  * its polygon rather than a blank canvas.
+ *
+ * `kind` is the operator's intent for a zone the store has never seen, from
+ * `?for=` (zone-kind.js). It is the ONE thing that decides whether a new zone
+ * alarms, and it is read here because this is the only place a new zone's
+ * access record is invented.
  */
-function seedFrom(zone, saved, camByMonitor) {
+function seedFrom(zone, saved, camByMonitor, kind) {
   const stored = saved[zone.id];
-  const base = { ...defaultRoom(zone), ...(stored || {}) };
+  // The kind seeds the NUMBERS as well as the access mode, and only for a
+  // zone with nothing stored -- the same rule the access line below states.
+  // A stored zone keeps the profile and limits it was saved with.
+  const base = { ...defaultRoom(zone, stored ? undefined : kind), ...(stored || {}) };
   const boundaries = { ...(base.boundaries || {}) };
   for (const m of base.cameras) {
     if (hasShape(boundaries[m])) continue;
@@ -519,19 +693,35 @@ function seedFrom(zone, saved, camByMonitor) {
     id: zone.id,
     name: base.name || zone.label || '',
     boundaries,
-    access: { ...defaultAccess(), ...(stored?.access || {}) },
+    // The kind answers only for a zone with NOTHING STORED. A saved zone
+    // carries its own mode and must open as itself -- seeding a stored zone
+    // from an intent would let a stale `?for=` rewrite what an existing zone
+    // does as a side effect of opening it. A stored zone from before access
+    // modes existed still falls back to `defaultAccess()`, exactly as before.
+    access: { ...(stored ? defaultAccess() : accessForKind(kind)), ...(stored?.access || {}) },
   };
 }
 
 function ZoneEditorPage({
   zone, saved, regionZones, cameras, camByMonitor, camParam, group, onGroup, gates, onRefreshGates, isNew,
   pendingId, onPickZone, onPickGate, onStopGate, onAddZone, onAskDelete, onCam, onSaved, onCancel,
-  ready, dirtyRef, flash, footfallDown, gatesReady, onRefreshRegistry,
+  ready, dirtyRef, flash, footfallDown, gatesReady, onRefreshRegistry, kind,
+  guardIntent = null, openSection = null,
 }) {
-  const [draft, setDraft] = useState(() => seedFrom(zone, saved, camByMonitor));
+  // Read ONCE, by a lazy initialiser keyed on the zone (`key={zone.id}`
+  // above). The intent is a starting point, not a setting: once the editor is
+  // open the mode is the operator's to change in the rules drawer, and an
+  // effect that re-applied `?for=` would undo that change under them.
+  const [draft, setDraft] = useState(() => seedFrom(zone, saved, camByMonitor, kind));
   const [baseline, setBaseline] = useState(() => JSON.stringify(draft));
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState(null);
+  // The cameras the last save left counting for nobody, and which of them is
+  // currently being switched off. Its own state rather than the result's,
+  // because it reports the state of a CAMERA rather than what the save did,
+  // and it outlives the save: it stays until the operator acts on it.
+  const [countingLeft, setCountingLeft] = useState(null);
+  const [stoppingCam, setStoppingCam] = useState(null);
   const [canvasMode, setCanvasMode] = useState('draw');
   // The inline "catch people with no visible face" action in the access step.
   // Its own state rather than the save's, because it is a change to the
@@ -546,6 +736,10 @@ function ZoneEditorPage({
   // operator answers which detector they should use. The save that raised the
   // question resumes once they have.
   const [zoneGate, setZoneGate] = useState(null);
+  // The cameras whose master AI switch has to come on before a COUNTING zone
+  // can count. A different question from `zoneGate` with a different answer:
+  // that one picks a detector, this one only needs a yes.
+  const [countingGate, setCountingGate] = useState(null);
 
   const dirty = JSON.stringify(draft) !== baseline;
   // An entry line moved but not saved is unsaved work too.
@@ -686,15 +880,11 @@ function ZoneEditorPage({
   };
 
   const save = async ({ detectorChosen = false, carried = [] } = {}) => {
-    const problems = zoneProblems(draft, saved, nameOf);
-    // A zone cannot be ARMED on a camera with nothing detecting people: the
-    // backend refuses it with a 409, and an operator should never have to send
-    // a save to find that out. Checked per view, because a zone can span
-    // cameras and only one of them may be anonymous.
-    for (const m of draft.cameras || []) {
-      const problem = zoneDetectorProblem(camByMonitor[m], nameOf(m));
-      if (problem) problems.push(problem);
-    }
+    // Names, boundaries, and -- for a zone that ALARMS only -- whether a
+    // detector could raise a breach on each of its cameras. Both halves live
+    // in save-problems.js so they can be tested: a counting zone used to be
+    // held back by the armed-zone detector check, which it has no need of.
+    const problems = zoneSaveProblems({ draft, saved, nameOf, camByMonitor });
     if (problems.length) {
       setResult({ blocked: problems });
       return;
@@ -716,13 +906,48 @@ function ZoneEditorPage({
     // written to as well (`touched` in saveRoom), but asking an operator to
     // switch AI on for a camera they are taking this zone off would be the
     // wrong question about the right event.
-    if (!detectorChosen) {
+    //
+    // And only for a zone that ALARMS on entry, because only that zone needs
+    // to know WHO crossed the boundary. A zone that merely counts is fed by
+    // the head-count detector, which needs neither producer -- so asking this
+    // of a counting zone sent an operator to pick a detector that has no
+    // effect on their zone, and the "Recognise faces" option there would have
+    // spent a face licence for nothing. `zoneEntry` itself is untouched: its
+    // copy and its options are right for the restricted zones it is still
+    // raised for.
+    if (!detectorChosen && alarmsOnEntry(draft)) {
       const gate = zoneEntry(
         (draft.cameras || []).map((m) => camByMonitor[m]).filter(Boolean),
         (row) => nameOf(row.monitorId),
+        // An allow-list zone is excused the body-detection question, because
+        // zone-guard's boxes carry no name and the engine could not excuse an
+        // authorised person from one -- see zoneDetector for the whole of it.
+        // Read from the DRAFT, so switching the mode in the rules drawer
+        // changes which question the next save asks.
+        { allowList: draft.access?.mode === 'restricted' },
       );
       if (gate) {
         setZoneGate(gate);
+        return;
+      }
+    }
+
+    // The same question for the OTHER kind of zone, in the words that fit it.
+    //
+    // A counting zone needs no producer, which is why it skips the gate above
+    // -- but it does need the master switch. headcountCameras() selects
+    // through `eligible()`, which filters on `isAiEnabled`, so a zone on an
+    // AI-off camera is stored, shows a green tick, and counts nothing. Ever.
+    //
+    // Until the gate above became conditional this was caught by accident: an
+    // AI-off camera has no producer either, so `zoneEntry` swept it up and
+    // asked about detectors. Right outcome, wrong question. Now it is asked on
+    // purpose, with head count's own consent copy -- which states what the
+    // detector dialog could not, that faces are NOT matched.
+    if (!detectorChosen) {
+      const needAi = countingAiGate(draft, camByMonitor);
+      if (needAi) {
+        setCountingGate(needAi);
         return;
       }
     }
@@ -750,12 +975,51 @@ function ZoneEditorPage({
       ? { ...res, error: [res.error, ...carried].filter(Boolean).join(' ') }
       : res);
     setBoundaryEdited(false);
+    // Read from the POST-save rooms, so a camera this save has just taken the
+    // last counting zone off is judged on what is true now rather than on
+    // what was true when the operator opened the page.
+    setCountingLeft(countingLeftOn({
+      zone: res.rooms?.[draft.id] || draft, rooms: res.rooms || saved, camByMonitor, nameOf,
+    }));
     // The server id comes back on the first save. Without it in the draft the
     // next save would create a second copy of this zone instead of updating it.
     const next = { ...draft, zoneId: res.rooms?.[draft.id]?.zoneId ?? draft.zoneId };
     setDraft(next);
     setBaseline(JSON.stringify(next));
     if (res.rooms) onSaved(res.rooms);
+  };
+
+  /**
+   * Switch head counting off on one camera the converted zone left running.
+   *
+   * `{ enabled: false }` ALONE. The endpoint spreads the camera's previous
+   * headcount block over what it is sent (ai.controller.js setCameraHeadcount
+   * says so at length), so omitting the zones and the threshold keeps them --
+   * and rebuilding them here would be a second copy of a payload that already
+   * has one owner in pushCameras.
+   *
+   * On failure the row stays, with the message. A button that reports success
+   * it did not have is worse than one that says it could not.
+   */
+  const stopCounting = async (entry) => {
+    setStoppingCam(entry.cameraId);
+    try {
+      await aiService.setHeadcount(entry.cameraId, { enabled: false });
+      setCountingLeft((prev) => {
+        if (!prev) return prev;
+        const stoppable = prev.stoppable.filter((e) => e.cameraId !== entry.cameraId);
+        return stoppable.length || prev.kept.length ? { ...prev, stoppable } : null;
+      });
+      setResult({ message: `${entry.cameraName} has stopped counting.` });
+      // So the rail and the access panel stop describing a camera that is no
+      // longer counting. Without it the page keeps the row it polled before
+      // the switch for up to one poll.
+      onRefreshRegistry?.();
+    } catch {
+      setResult({ error: `${entry.cameraName} could not be switched off. It is still counting.` });
+    } finally {
+      setStoppingCam(null);
+    }
   };
 
   const isSaved = Boolean(saved[draft.id]);
@@ -791,6 +1055,7 @@ function ZoneEditorPage({
               locked={awaitingShape}
               lockedOut={lockedOut}
               onPickZone={(id) => onPickZone(id, activeCam)}
+              openSection={openSection}
               set={set}
               suggestions={suggestions}
               zonesHere={zonesHere}
@@ -829,7 +1094,13 @@ function ZoneEditorPage({
         <ResultNote
           flash={flash}
           result={result}
-          savedText="Zone saved. Its boundaries and capacity are armed on its cameras; behaviour, access mode and whitelist are held on this browser."
+          savedText={savedSummary()}
+        />
+
+        <CountingLeftOnNote
+          busyId={stoppingCam}
+          note={countingLeft}
+          onStop={stopCounting}
         />
 
         <SetupGrid
@@ -840,6 +1111,7 @@ function ZoneEditorPage({
               cameras={cameras}
               camByMonitor={camByMonitor}
               gates={gates}
+              guardIntent={guardIntent}
               mode={group}
               onAddZone={onAddZone}
               onDeleteZone={onAskDelete}
@@ -941,8 +1213,8 @@ function ZoneEditorPage({
                       to {draft.name || 'this zone'}; dashed outlines are the other zones on this view.
                       {draft.cameras.length > 1
                         ? ' This zone spans several cameras: draw its own slice on each, without overlapping, so nobody is counted twice.'
-                        : ' With no shape drawn, the whole view counts.'}
-                      {notCounting ? ` Head counting is not on for ${nameOf(activeCam)} yet: saving this zone turns it on.` : ''}
+                        : (lockedOut ? ' With no shape drawn, the whole view is the zone.' : ' With no shape drawn, the whole view counts.')}
+                      {notCounting && !lockedOut ? ` Head counting is not on for ${nameOf(activeCam)} yet: saving this zone turns it on.` : ''}
                     </>
                   ) : canvasMode === 'line' ? (
                     <>
@@ -970,9 +1242,21 @@ function ZoneEditorPage({
                       <span>
                         {draft.cameras.length > 1
                           ? `Spans ${draft.cameras.length} cameras`
-                          : hasShape(points) ? `Boundary · ${points.length} corners` : 'No boundary — whole view counts'}
+                          : hasShape(points)
+                            ? `Boundary · ${points.length} corners`
+                            // A lockout over an empty boundary is the whole
+                            // view GUARDED, not counted. Same shape, opposite
+                            // sentence, and the counting one was printed for
+                            // both.
+                            : (lockedOut ? 'No boundary — the whole view is the zone' : 'No boundary — whole view counts')}
                       </span>
-                      {notCounting ? (
+                      {/* A LOCKOUT DOES NOT COUNT, so promising that counting
+                          starts on save is a promise about the wrong feature
+                          -- and saveRoom deliberately does NOT switch head
+                          counting on for an alarm-only zone, so the sentence
+                          was describing something that was never going to
+                          happen. */}
+                      {notCounting && !lockedOut ? (
                         <span className="inline-flex items-center gap-1">
                           <span className="h-1.5 w-1.5 rounded-full bg-info" />
                           Counting starts on save
@@ -1024,6 +1308,54 @@ function ZoneEditorPage({
       }}
       onOpenChange={(open) => { if (!open) setZoneGate(null); }}
       open={Boolean(zoneGate)}
+    />
+
+    {/* Switch the master AI on so a COUNTING zone can actually count. Head
+        count's own wording (consentCopy), because this is head count's
+        question and the promise inside it -- faces are not matched -- is held
+        to by contracts/headcount-camera-row.json at both ends. */}
+    <ConfirmDialog
+      cancelLabel="Leave AI off"
+      confirmLabel={countingGate ? consentCopy(countingGate).confirmLabel : 'Switch AI on'}
+      description={countingGate ? consentCopy(countingGate).body : null}
+      onConfirm={async () => {
+        // Sequential, not Promise.all: each one is a licence check and a
+        // settings write, and a burst is how a batch half-lands.
+        const cams = countingGate || [];
+        const failed = [];
+        for (const row of cams) {
+          try {
+            // COUNTING_ONLY_AI through buildEnablePayload: master on, faces
+            // explicitly OFF, and every other stored choice preserved, so no
+            // second detector is started. The payload is asserted against the
+            // contract in save-problems.test.js.
+            await aiService.updateCameraAiLifecycle(row.id, buildEnablePayload(row, COUNTING_ONLY_AI));
+          } catch (err) {
+            failed.push(`${nameOf(row.monitorId)}: ${
+              err?.response?.data?.message || err?.message || 'the request was refused'}`);
+          }
+        }
+        // THROWN, which is how ConfirmDialog stays open and shows why: it
+        // closes itself the moment onConfirm resolves. A camera still switched
+        // off is a camera this zone will never count on, so saving now would
+        // be saving a known lie -- the same reason the detector dialog above
+        // throws rather than returning.
+        if (failed.length) {
+          throw new Error(`Not switched on — ${failed.join('; ')}. The zone was not saved.`);
+        }
+        // Re-read first: the editor's own warnings are derived from the
+        // registry and would otherwise describe cameras that just changed.
+        await onRefreshRegistry?.();
+        setCountingGate(null);
+        // `detectorChosen` is the flag that skips BOTH gates, and the question
+        // has been answered -- the registry in this closure is still the old
+        // one, so asking again would ask about the cameras just fixed.
+        await save({ detectorChosen: true });
+      }}
+      onOpenChange={(open) => { if (!open) setCountingGate(null); }}
+      open={Boolean(countingGate?.length)}
+      title={countingGate ? consentCopy(countingGate).title : ''}
+      tone="warning"
     />
     </>
   );

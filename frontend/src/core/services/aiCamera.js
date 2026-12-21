@@ -86,7 +86,29 @@ export const AI_FEATURES = [
   // writer of /restricted-zones. /ai-feed draws AI DETECTION areas — a
   // different thing on a near-identical canvas, which saves successfully and
   // arms nothing.
-  { key: 'restricted_zone', kind: 'setup', label: 'Restricted zone', short: 'Zone', note: 'Alerts when someone enters an area you draw.', setupLabel: 'Draw a zone', setupPath: '/occupancy/zone-setup', setupParam: 'zone' },
+  {
+    key: 'restricted_zone', kind: 'setup', label: 'Restricted zone', short: 'Zone',
+    note: 'Alerts when someone enters an area you draw.',
+    setupLabel: 'Draw a zone', setupPath: '/occupancy/zone-setup', setupParam: 'zone',
+    // THE INTENT, carried separately from the id. This row and the head-count
+    // row above both set `setupParam: 'zone'`, so featureSetupPath built the
+    // identical URL for two different features -- and the editor, told
+    // nothing, seeded every new zone as a counting area (`defaultAccess()`).
+    // A no-entry zone drawn through this link raised no intrusion event,
+    // because the engine takes its `alertOnEntry === false` exit.
+    //
+    // NOT by changing `setupParam` to a second parameter name. `?zone=` is
+    // overloaded in ZoneSetup.jsx -- it resolves a zone id, an unsaved draft,
+    // a saved-but-not-counting zone, or a bare camera id ("where its first
+    // zone gets drawn", which is what this link relies on) -- so repurposing
+    // it would break opening an existing zone to serve a new one.
+    //
+    // `?for=` is read by zone-kind.js's `kindFromParam`, and only the editor
+    // reads it. The head-count row deliberately has no `setupIntent`: its
+    // kind IS the default, so stating it would be two places to change if the
+    // default ever moves.
+    setupIntent: 'guard',
+  },
   // A CHILD of the row above, and labelled for what it DOES rather than for
   // the service that implements it: an operator choosing this is deciding
   // whether a hooded or turned-away person sets the zone off, not whether to
@@ -307,7 +329,31 @@ export function cameraFeatures(row) {
         ...(isForced ? { forced: true, forcedReason: ZONE_BODY_REQUIRED_NOTE } : null),
       };
     }
-    return { ...f, on: aiOn && drawn[f.key], needsSetup: !aiOn && drawn[f.key], hidden: false };
+    // A setup row has TWO answers, and collapsing them is what made the AI
+    // drawer unable to offer counting on a camera with nothing drawn.
+    //
+    //   `drawn` is there a shape on this camera? It is the row's SETUP state,
+    //           and the drawer shows "Ready" and "Edit areas" from it.
+    //   `on`    is the feature doing anything? For head count that is also
+    //           true of a camera counting its WHOLE VIEW -- the detector
+    //           counts every track when no zone is configured (head-count
+    //           zones.py) -- so a camera ticked for counting with no shape is
+    //           counting, and the chip row has to say so. Reading `drawn`
+    //           alone left the operator with a switch they had just turned on
+    //           and a camera list that denied it.
+    //
+    // Only head count has the second reading. A footfall line and a
+    // restricted zone ARE their geometry: neither has a whole-view form, so
+    // for them the two answers stay the same answer.
+    const counting = f.key === 'head_count' && row?.headcount?.enabled === true;
+    const set = drawn[f.key] || counting;
+    return {
+      ...f,
+      drawn: drawn[f.key],
+      on: aiOn && set,
+      needsSetup: !aiOn && set,
+      hidden: false,
+    };
   });
 }
 
@@ -338,12 +384,21 @@ export function cameraFeatures(row) {
  * it does not fit is the worst kind to guess at.
  *
  * All three take the monitorId, which is what ZoneSetup matches on.
+ *
+ * `setupIntent` is appended as `&for=`, and it is the second half of the same
+ * problem. `zone` says WHICH CAMERA to open; it cannot say what the operator
+ * came to draw, and the restricted-zone row and the head-count row ask for
+ * the same URL. Without this the editor guessed, and guessed counting every
+ * time -- see AI_FEATURES above and zone-kind.js. A row with no intent is
+ * unchanged, so the gate and counting-area links keep the URLs they had.
  */
 export function featureSetupPath(feature, row) {
   const base = feature?.setupPath || '';
   const monitorId = row?.monitorId;
   if (!base || !feature?.setupParam || !monitorId) return base;
-  return `${base}?${feature.setupParam}=${encodeURIComponent(monitorId)}`;
+  const url = `${base}?${feature.setupParam}=${encodeURIComponent(monitorId)}`;
+  if (!feature.setupIntent) return url;
+  return `${url}&for=${encodeURIComponent(feature.setupIntent)}`;
 }
 
 export function visibleFeatures(row) {

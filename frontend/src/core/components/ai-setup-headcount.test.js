@@ -14,8 +14,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { readFileSync } from 'node:fs';
+
 import {
-  HEADCOUNT_NEEDS_AI, aiOnAfterSave, planHeadcountChange,
+  HEADCOUNT_NEEDS_AI, IN_AREAS_LABEL, IN_AREAS_NOTE, WHOLE_VIEW_LABEL, WHOLE_VIEW_NOTE,
+  aiOnAfterSave, countingAreasLink, countingScope, planHeadcountChange,
 } from './ai-setup-headcount.js';
 
 /** One row as GET /ai/cameras serialises it (serializeAiCamera, backend). */
@@ -162,4 +165,143 @@ test('a payload with no mode resolves it the way the save will', () => {
     }).refuse,
     HEADCOUNT_NEEDS_AI,
   );
+});
+
+/* ── The switch is offered whether or not a shape exists ─────────────────── */
+
+test('a camera with nothing drawn is offered the whole view, not a dead end', () => {
+  // THE PREMISE. Counting with no area is a real configuration, not an
+  // unfinished one: ai/head-count zones.py counts every track when no zone is
+  // configured. So the row has to be able to say so.
+  const scope = countingScope({ hasArea: false });
+  assert.equal(scope.label, WHOLE_VIEW_LABEL);
+  assert.equal(scope.note, WHOLE_VIEW_NOTE);
+  // And it must say WHOLE VIEW, not "no area" alone -- the operator is being
+  // told what will happen, not what is missing.
+  assert.match(scope.note, /whole view/i);
+  // The wording never claims an area that is not there.
+  assert.doesNotMatch(scope.label, /inside|area/i);
+});
+
+test('a camera with areas drawn is offered those areas instead', () => {
+  const scope = countingScope({ hasArea: true });
+  assert.equal(scope.label, IN_AREAS_LABEL);
+  assert.equal(scope.note, IN_AREAS_NOTE);
+  assert.match(scope.label, /inside/i);
+  // Not the whole view: counting a drawn camera over its whole picture is the
+  // reading the operator did NOT ask for.
+  assert.doesNotMatch(scope.note, /whole view/i);
+});
+
+test('a note is returned before the switch is touched, not after', () => {
+  // The sentence answers "what would this do?", which is a question an
+  // operator has BEFORE the click. It takes no `counting` argument at all, so
+  // it cannot be made to appear only once counting has started.
+  for (const hasArea of [true, false]) {
+    assert.equal(typeof countingScope({ hasArea }).note, 'string');
+    assert.ok(countingScope({ hasArea }).note.length > 0);
+  }
+  // And a missing argument is the un-drawn camera, not a crash: the drawer
+  // reads `drawn[key]`, which is undefined for a feature with no entry.
+  assert.deepEqual(countingScope(), countingScope({ hasArea: false }));
+  assert.deepEqual(countingScope({}), countingScope({ hasArea: false }));
+  assert.deepEqual(countingScope({ hasArea: undefined }), countingScope({ hasArea: false }));
+});
+
+test('the counting-areas link changes its verb, never its existence', () => {
+  // Both states return a label, so the caller has nothing to render "instead"
+  // of the link. A camera that already has areas is the one whose areas get
+  // changed, so it keeps the way in.
+  assert.equal(countingAreasLink(false), 'Draw areas');
+  assert.equal(countingAreasLink(true), 'Edit areas');
+  assert.ok(countingAreasLink(undefined));
+  assert.notEqual(countingAreasLink(true), countingAreasLink(false));
+});
+
+/* ── The drawer renders both, in both states ─────────────────────────────── */
+
+/**
+ * Read from source, because the switch's PRESENCE is the defect being closed
+ * and a pure function cannot assert it. The old row put the switch inside the
+ * `drawn[f.key] ?` branch, so a camera with nothing drawn had no control; the
+ * test that matters is that the head-count row is no longer inside that
+ * branch at all.
+ */
+const drawerSource = () => readFileSync(new URL('./AiSetupDrawer.jsx', import.meta.url), 'utf8');
+
+/**
+ * Is the switch a plain sibling element, rather than the branch of a ternary?
+ *
+ * Structural rather than textual: everything between the end of the element
+ * before it and the switch itself must be whitespace. A `{... ? (` wrapper
+ * leaves its own characters there, so nesting the switch inside any
+ * conditional fails this -- which is the defect being closed, and the test
+ * below runs the check against the old row to prove it.
+ */
+function switchIsDirectChild(block) {
+  const at = block.indexOf('<Switch');
+  if (at === -1) return false;
+  const prevClose = block.lastIndexOf('>', at);
+  if (prevClose === -1) return false;
+  return block.slice(prevClose + 1, at).trim() === '';
+}
+
+/** The head-count row's own block, up to the `}` that closes it. */
+function headCountBlock(src) {
+  const at = src.indexOf("if (f.key === 'head_count')");
+  assert.notEqual(at, -1, 'the head-count row is handled on its own');
+  const after = src.slice(at);
+  return after.slice(0, after.indexOf('\n            }') + 1);
+}
+
+test('the head-count switch is rendered without asking whether a shape exists', () => {
+  const block = headCountBlock(drawerSource());
+  // The switch and the link are both in the row, unconditionally.
+  assert.match(block, /<Switch/);
+  assert.match(block, /<Link/);
+  assert.match(block, /countingScope\(\{ hasArea: drawn\[f\.key\] \}\)/);
+  assert.match(block, /countingAreasLink\(drawn\[f\.key\]\)/);
+  // `drawn` may only decide WORDING and styling here, never presence.
+  assert.equal(switchIsDirectChild(block), true);
+  // The aria-label comes from the scope, so the switch cannot describe areas
+  // a camera does not have.
+  assert.match(block, /label=\{scope\.label\}/);
+  // The note is shown on the row rather than hidden in a tooltip.
+  assert.match(block, /note=\{scope\.note\}/);
+});
+
+test('the presence check would have failed against the row this replaced', () => {
+  // Proves the guard above is not vacuous. This is the shape the row had: the
+  // switch nested inside `drawn[f.key] ?`, so a camera with nothing drawn got
+  // a link and no control. `switchIsDirectChild` has to reject it.
+  const before = `
+    <FeatureLine key={f.key} feature={f}>
+      {drawn[f.key] ? (
+        <span className="flex shrink-0 items-center gap-3">
+          <Link to={featureSetupPath(f, camera)} className="x">Ready</Link>
+          {f.key === 'head_count' ? (
+            <Switch label="Count people inside this area" />
+          ) : null}
+        </span>
+      ) : (
+        <SetupLink camera={camera} feature={f} />
+      )}
+    </FeatureLine>
+  `;
+  assert.equal(switchIsDirectChild(before), false);
+});
+
+test('footfall and restricted zones are deliberately left without a switch', () => {
+  // Not an omission. A gate line has no whole-view reading, and a restricted
+  // zone IS its polygon -- /restricted-zones stores no record for "the whole
+  // camera" -- so a switch here would save and arm nothing.
+  const src = drawerSource();
+  const block = headCountBlock(src);
+  const rest = src.slice(src.indexOf(block) + block.length);
+  const fallthrough = rest.slice(0, rest.indexOf('\n          })'));
+  assert.doesNotMatch(fallthrough, /<Switch/);
+  // They keep a link in BOTH states, which is the half of the change that
+  // does apply to them.
+  assert.match(fallthrough, /<Link/);
+  assert.match(fallthrough, /<SetupLink/);
 });

@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_log = logging.getLogger(__name__)
+
+# The grouping gap a search sends when it does not say (journey.py's
+# _DEFAULT_GAP_SEC, and the browser's PRESENCE_GAP_SEC). Only used to warn that
+# a break gap at or above it can never be reached.
+_DEFAULT_GROUPING_GAP_SEC = 300
 
 
 class Settings(BaseSettings):
@@ -88,6 +96,76 @@ class Settings(BaseSettings):
     journey_similarity_threshold: float = 0.50      # appearance ANN cosine floor
     journey_search_top_k: int = 5000                # max appearance hits per search
     journey_cluster_window_sec: int = 30            # same-camera sighting cluster gap
+    # Server-side grouping (POST /journey/search?group=true). The ungrouped path
+    # still takes exactly journey_search_top_k in one call; grouping instead walks
+    # the window in journey_search_page_size pages so a full day is covered rather
+    # than only its best-scoring journey_search_top_k hits. The hard cap is the
+    # ceiling that stops a pathological window (a whole month, a near-zero
+    # threshold) from walking the entire collection; hitting it sets `capped` on
+    # the response so the UI can say the day was cut short instead of implying it
+    # is complete. Cap must exceed one page or the first page would always cap.
+    # Service-wide refusal of server-side grouping. The browser asks for it per
+    # request (group=true), which is the right default for a feature, but a
+    # per-request flag cannot be turned off without shipping a new browser
+    # bundle. This is the one change that alters what /journey/search returns,
+    # so it is the one most likely to need backing out in a hurry: with this
+    # false the route ignores `group` and answers the ungrouped shape every
+    # caller already understands.
+    journey_server_grouping_enabled: bool = True
+    # The page size divides into the cap to give the number of Qdrant trips,
+    # and each trip pays again for every record it was told to skip: 50000/1000
+    # is 50 trips and ~1,275,000 records of skipping, 50000/5000 is 10 trips and
+    # ~275,000. The cap itself no longer bounds the reply -- see
+    # journey_search_max_wire_candidates, which does -- so it can stay high
+    # enough that a real window is not cut short.
+    journey_search_page_size: int = 5000
+    journey_search_hard_cap: int = 50000
+    # How many raw records may travel with a grouped reply, across all the
+    # blocks on the page. This is what keeps the reply inside the gateway's
+    # ceiling: a record serialises to ~537 bytes, so the whole window's 46,000
+    # records is ~25 MB and the gateway refuses it -- the operator sees a 502
+    # with no results, although the stays were built and correct. The blocks are
+    # never thinned; only the records behind them, sampled across the time each
+    # stay covers (see cluster.thin_by_time) so a trimmed list cannot read as
+    # "seen only at the start". The drawer's filmstrip samples one frame per 10
+    # minutes, so 500 is already far more than any screen renders. Raise it for
+    # a forensic deployment that wants the raw table whole.
+    journey_search_max_wire_candidates: int = 500
+    # Gap inside one stay that counts as a break — the person stood still, or the
+    # camera lost them, long enough to be worth showing. Only gaps narrower than
+    # the grouping gap can ever be breaks (a wider one starts a new stay), so this
+    # is read against the request's gap_sec (default 300), not against
+    # journey_cluster_window_sec. Mirrors the browser's BREAK_GAP_SEC so a
+    # server-grouped block and a browser-grouped one count breaks the same way.
+    # Must also stay below the grouping gap the caller sends (default 300),
+    # since a wider gap ends the stay instead.
+    #
+    # 60 because the throttle ships disabled, so rows arrive every second or two
+    # and a quiet minute is a real absence. This was briefly 240 -- raised to
+    # clear a throttled track's regular writes, which at 60 would have read as
+    # "3 breaks over a minute" on a stay where nobody moved -- but the throttle
+    # then shipped off and the raised number stayed behind. The cost of that is
+    # paid in silence: a two-minute absence goes unreported to guard against a
+    # rhythm nothing is producing.
+    #
+    # Turning APPEARANCE_THROTTLE_ENABLED on means raising this above
+    # APPEARANCE_MIN_INTERVAL_SEC in the same change. It is not derived
+    # automatically on purpose -- see tests/test_settings_consistency.py, which
+    # records why a silently corrected number is worse than a warned one --
+    # config_notes() and /healthz say so if the pair ever clashes.
+    journey_block_break_gap_sec: int = 60
+    # How long a cached query vector stays usable (POST /journey/query). Live
+    # tracking polls search every few seconds; re-detecting and re-embedding the
+    # same uploaded photo each time is the same GPU work for the same answer.
+    # The cache holds the face vector and the body signals derived from the
+    # photo, so a poll reuses all of it. An expiry this long covers a watch
+    # session; past it the browser uploads the photo again.
+    journey_query_ttl_sec: int = 1800
+    # A record is captured, then saved to the index a moment later. Past this
+    # much lag the two times are different facts and the UI shows both, so an
+    # operator does not read "nothing after 14:02" as the person leaving when it
+    # means the index had not caught up. Below it, the gap is pipeline noise.
+    journey_save_delay_notice_sec: int = 30
     clip_pad_before_sec: int = 2                    # FFmpeg clip lead-in
     clip_pad_after_sec: int = 4                     # FFmpeg clip lead-out
     # Per-sighting clip cap. Track-aware clustering can merge a long linger on one
@@ -206,6 +284,41 @@ class Settings(BaseSettings):
     insightface_serialize_calls: bool = False
     insightface_det_threshold: float = 0.5
     insightface_rec_threshold: float = 0.62
+
+    # ── Enrolling a person from photos ────────────────────────────────────
+    #
+    # Both of these were read at call sites before they were ever declared
+    # here, which is an AttributeError on a pydantic settings object, not a
+    # fallback: every enrolment upload raised 500 and the rename path raised
+    # 500 instead of the 409 it had a sentence written for.
+    #
+    # The ceiling is what one request may carry. Five is the page's own limit
+    # and the number the operator is shown, so the server agrees with the UI
+    # rather than refusing a sixth photo with a different sentence.
+    enrollment_max_photos: int = 5
+    # The floor for "is this the same person as one already enrolled?". It is
+    # deliberately BELOW this deployment's live 1:N match floor
+    # (INSIGHTFACE_REC_THRESHOLD, 0.62 above): enrolment asks a laxer question
+    # than recognition on purpose, because the cost of the two mistakes is not
+    # the same. A missed duplicate splits one person into two records, which an
+    # admin can merge; a false duplicate blocks a real enrolment and is
+    # answered by confirming. If 0.62 changes, this reasoning changes with it.
+    #
+    # Not yet measured against real vectors from this deployment -- it is a
+    # defensible starting point, not a verified one.
+    enrollment_same_person_min_similarity: float = 0.45
+
+    # ── Renaming a person ─────────────────────────────────────────────────
+    #
+    # Off, and meant to stay off until attendance stops identifying people by
+    # name: a rename today would split one person's attendance history in two.
+    # The route turns this into a 409 carrying that sentence, and saves every
+    # other field in the same request, so fixing a category is not blocked by
+    # a rename nobody asked for.
+    person_rename_enabled: bool = False
+    # Once a day, as the dialog tells the operator. Read BEFORE the switch
+    # above, so it has to exist even while renaming is off.
+    person_rename_interval_hours: int = 24
     # Crowd false-positive guard: a live 1:N match is only asserted when the top
     # identity beats the nearest DIFFERENT identity by at least this cosine margin.
     # In dense scenes two enrolled people can both sit near a live face — asserting
@@ -320,6 +433,56 @@ class Settings(BaseSettings):
     # what stops a brief occlusion resetting a name to "Unknown".
     identity_latch_reassoc_sec: float = 30.0
     identity_latch_reassoc_min_cosine: float = 0.70
+
+    # --- Appearance-log throttle (search index writes) ---
+    #
+    # A LATCHED track re-verifies every identity_latch_reverify_sec (12 s). Each
+    # re-check used to append a row to the search index, so one person who
+    # stands in view of one camera all day produced ~7,200 records — 7,200 rows
+    # describing one stay, all of which a forensic search then has to fetch,
+    # rank and cluster back down to that one stay.
+    #
+    # Once a track HAS an identity, the extra rows add nothing a search can use:
+    # same person, same camera, seconds apart. So for an identified track the
+    # index takes a record only when it is the track's first, when the crop is
+    # appearance_quality_jump better than the best one already indexed, or when
+    # appearance_min_interval_sec has passed. An UNIDENTIFIED track is never
+    # throttled — an unknown face is exactly what someone searches for later,
+    # and its records are the only trail it leaves.
+    #
+    # This throttles the index write ONLY. DetectionEvent rows, alerts and the
+    # latch's verdict channel are untouched, so live overlays, the AI feed and
+    # time-to-identity behave exactly as before.
+    # Ships OFF, and that is the project rule for a new flag rather than a lack
+    # of confidence in it: this is the one irreversible change in the feature.
+    # A row the throttle declines is not delayed, it is never written, so if the
+    # identity latch is ever wrong about someone the thinner index is also
+    # thinner evidence of the mistake. Turn it on per environment, watch
+    # vms_appearance_write_decisions_total by reason for a day, then decide.
+    appearance_throttle_enabled: bool = False
+    appearance_min_interval_sec: int = 180
+    # Quality improvement that earns a record even inside the interval. Defaults
+    # to the latch's own jump, which is the same question ("is this crop enough
+    # better to be worth acting on?") asked of the same score.
+    appearance_quality_jump: float = 0.10
+
+    # --- Audit de-duplication (human search reads) ---
+    #
+    # Find a person re-runs its search every 5 seconds so sightings stay fresh,
+    # and each re-run wrote an audit row: ~720 an hour for one page nobody is
+    # touching. That is an evidence problem rather than a storage one — a log in
+    # which a genuine lookup is one row among a hundred thousand identical ones
+    # cannot answer "who looked this person up, and when".
+    #
+    # A search by one user in one tenant now earns a row once per window. A
+    # DIFFERENT search always writes immediately, and paging through the same
+    # answer is the same search (services/audit_throttle.py says why). If Redis
+    # cannot answer, the row is written: a duplicate is noise, a missing row is
+    # a real search that left no trace.
+    #
+    # 0 or less switches the de-duplication off, so an environment that must log
+    # every read can have that without a code change.
+    audit_search_dedupe_sec: int = 60
 
     # --- Gallery cache (L2 hot set + L3 local gallery, in front of Qdrant) ---
     # The match worker holds the enrolled gallery in RAM and answers 1:N with a
@@ -596,6 +759,7 @@ class Settings(BaseSettings):
     # want gallery thumbnails cleaned up post-upload.
     enrollment_auto_enhance: bool = False
     enrollment_auto_enhance_fidelity: float = 0.7
+
     # Face-learning thumbnail enhance — disabled. The /face-learning/
     # samples/<id>/snapshot endpoint stays gated on this flag and serves
     # the raw MinIO bytes when False.
@@ -874,10 +1038,65 @@ class Settings(BaseSettings):
             raise ValueError("insightface_providers cannot be empty")
         return v
 
+    def config_notes(self) -> list[str]:
+        """Settings that will not do what the operator probably intended.
+
+        Nothing here changes a value and nothing here stops the service. Every
+        number is used exactly as configured — the operator keeps exact control
+        of the knob, and this is how they find out it is set to something
+        self-defeating. The alternative designs were both worse: refusing to
+        boot turns a tuning edit into an outage, and silently correcting the
+        value means the number on screen is not the number in the file.
+
+        Returned rather than logged so a test can assert on them and so the
+        same sentences can appear at boot and on /healthz.
+        """
+        notes: list[str] = []
+        gap = self.journey_block_break_gap_sec
+        if self.appearance_throttle_enabled and gap <= self.appearance_min_interval_sec:
+            notes.append(
+                f"JOURNEY_BLOCK_BREAK_GAP_SEC={gap} is at or below "
+                f"APPEARANCE_MIN_INTERVAL_SEC={self.appearance_min_interval_sec}. A throttled "
+                f"track writes one index record every {self.appearance_min_interval_sec}s while "
+                f"standing perfectly still, so those regular writes will be reported as breaks "
+                f"in a stay. Raise the break gap above the throttle interval, or lower the "
+                f"interval. The configured {gap}s is being used as set."
+            )
+        # A break only exists INSIDE a stay: a gap wider than the grouping gap
+        # ends the stay instead. So a break gap at or above the grouping gap can
+        # never be reached, and no stay will ever report one.
+        if gap >= _DEFAULT_GROUPING_GAP_SEC:
+            notes.append(
+                f"JOURNEY_BLOCK_BREAK_GAP_SEC={gap} is at or above the grouping gap "
+                f"({_DEFAULT_GROUPING_GAP_SEC}s), so no stay can ever report a break — a gap "
+                f"that wide ends the stay instead. Lower it, or raise the gap_sec the search "
+                f"sends."
+            )
+        return notes
+
     def assert_consistent(self) -> None:
         """Cross-field validation that pydantic field validators can't easily
         express. Called from process startup so misconfigurations fail loud
         at boot rather than mid-frame."""
+        # The break gap / throttle interval relationship is NOT asserted here.
+        # It used to be, and that was the wrong tool: both values are editable
+        # on a server, so a tuning edit to APPEARANCE_MIN_INTERVAL_SEC could
+        # stop the service from starting at all — a config change taking face
+        # search down instead of making it less good. Nor is the value silently
+        # corrected: the number in the file is the number that runs. A bad pair
+        # is a warning, and the worst it costs is a wrong "n breaks" label on a
+        # stay until someone fixes it. No record is lost and no search breaks.
+        for note in self.config_notes():
+            _log.warning("%s", note)
+        # A hard cap at or below one page would cap every grouped search on its
+        # first page, so every result would claim to be truncated.
+        if self.journey_search_hard_cap <= self.journey_search_page_size:
+            raise ValueError(
+                f"JOURNEY_SEARCH_HARD_CAP={self.journey_search_hard_cap} must exceed "
+                f"JOURNEY_SEARCH_PAGE_SIZE={self.journey_search_page_size}, or every "
+                "grouped search would report itself capped on its first page."
+            )
+
         # Batched detect bypasses FaceAnalysis.get(), which means
         # FaceObservation.embedding always comes back None. The
         # `insightface_arc` recognizer relies on that bundled embedding —
