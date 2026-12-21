@@ -123,7 +123,10 @@ function evidenceSection(ctx) {
     const subject = p.matchedName ? String(p.matchedName).trim() : null;
     if (subject && V.isPersonSubject(e)) {
       const bits = [subject];
-      if (p.role === 'blacklist' || p.kind === 'alert') bits.push('Watchlist');
+      // The same question the detail line asks, and it has to give the same
+      // answer: this said 'Watchlist' for everyone, so an evidence row could
+      // call a barred person watched.
+      if (V.isWatched(p)) bits.push(V.watchListName(p));
       if (p.similarity != null) bits.push(`similarity ${V.pct(p.similarity)}`);
       full.push({ dt: 'Matched', dd: bits.join(' · '), key: 'M', wrap: true });
     } else if (p.zoneName) {
