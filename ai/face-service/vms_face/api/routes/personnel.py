@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vms_face.api.deps import bus, current_tenant_id, db_session, operator_id
 from vms_face.config import settings
-from vms_face.domain.enums import EventKind, PersonRole
+from vms_face.domain.enums import EventKind, PersonRole, WatchLevel, raises_alert
 from vms_face.domain.models import Camera, DetectionEvent, FaceEnrollment, Person
 from vms_face.infra.redis_bus import RedisBus
 from vms_face.services import audit as audit_log
@@ -237,7 +237,12 @@ async def _stats(session: AsyncSession, *, tenant_id: uuid.UUID | None) -> dict[
         .where(
             *filters,
             or_(
-                Person.role == PersonRole.BLACKLIST,
+                # Being watched is a WatchLevel, not a category. The legacy
+                # `role == BLACKLIST` this replaced stopped counting anyone the
+                # moment 0010_watch_level moved those rows to watch_level, so
+                # this tile read zero for watchlisted people and for everyone a
+                # later migration had moved.
+                Person.watch_level != WatchLevel.NONE,
                 (DetectionEvent.kind == EventKind.ALERT) & (DetectionEvent.occurred_at >= review_since),
             ),
         )
@@ -273,6 +278,11 @@ def _person_payload(
         "external_id": person.external_id,
         "full_name": person.full_name,
         "role": person.role.value,
+        # The level ships; the NOTE deliberately does not. watch_note is why
+        # somebody was flagged, written for an admin, and a search result is
+        # read by anyone who can open the page -- see also the report
+        # vocabulary, which keeps it out of printed text for the same reason.
+        "watch_level": WatchLevel(person.watch_level).value,
         "role_label": person.role.value.replace("_", " ").title(),
         "department": _metadata_text(metadata, "department", "dept", "course", "class", default="Not assigned"),
         "group": _metadata_text(metadata, "group", "batch", "designation", default=None),
@@ -299,7 +309,11 @@ def _person_payload(
 
 
 def _status(person: Person, latest: dict[str, Any] | None) -> str:
-    if person.role == PersonRole.BLACKLIST:
+    # Watchlist and Blacklist both read as "alert" here: this field says the
+    # person is one to act on, and HOW loud belongs to the alert's own
+    # severity, not to a row in a list. `raises_alert` treats an unreadable
+    # level as NONE, so a bad row shows as offline rather than alarming.
+    if raises_alert(person.watch_level):
         return "alert"
     if not person.is_active:
         return "offline"
