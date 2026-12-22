@@ -8,6 +8,8 @@ const withAccount = require('../middleware/withAccount');
 const requireAiCapability = require('../middleware/requireAiCapability');
 const requireFeature = require('../middleware/requireFeature');
 const ctrl = require('../controllers/investigate.controller');
+const validate = require('../middleware/validate');
+const v = require('../validations/investigate.validation');
 
 const router = Router();
 
@@ -42,12 +44,14 @@ router.get ('/journey/stitch/:jobId',       ctrl.stitchStatus);
 router.get ('/journey/stitch/:jobId/video', ctrl.stitchVideo);
 // File import (I-7)
 const imports = require('../controllers/imports.controller');
-router.get   ('/imports',           imports.list);
-router.post  ('/imports',           imports.create);
-router.get   ('/imports/:id',       imports.get);
-router.post  ('/imports/:id/index', imports.reindex);
-router.get   ('/imports/:id/video', imports.video);
-router.delete('/imports/:id',       imports.remove);
+// Import video (I-7) is its own opt-in key: off, the toolkit works only from the VMS's cameras.
+const IMPORT = requireFeature('investigate_import');
+router.get   ('/imports', IMPORT,           imports.list);
+router.post  ('/imports', IMPORT,           imports.create);
+router.get   ('/imports/:id', IMPORT,       imports.get);
+router.post  ('/imports/:id/index', IMPORT, imports.reindex);
+router.get   ('/imports/:id/video', IMPORT, imports.video);
+router.delete('/imports/:id', IMPORT,       imports.remove);
 // Ask Drishyam (I-8) and AI Summaries (I-9): their own opt-in switch.
 router.post('/ask',     requireFeature('investigate_ask'), searchLimiter, ctrl.ask);
 router.get ('/summary', requireFeature('investigate_ask'), ctrl.summary);
@@ -61,5 +65,11 @@ router.get ('/synopsis/:jobId',          ctrl.synopsisStatus);
 router.get ('/synopsis/:jobId/video',    ctrl.synopsisVideo);
 // Smart Skim (I-6)
 router.get ('/activity',            ctrl.activity);
+
+// Recording backfill (I-1): index a camera's past footage from this server's recordings.
+router.post  ('/backfill',          searchLimiter, validate(v.startBackfill), ctrl.backfill);
+router.get   ('/backfill',          validate(v.listBackfill), ctrl.backfillList);
+router.get   ('/backfill/:jobId',   validate(v.backfillJob), ctrl.backfillStatus);
+router.delete('/backfill/:jobId',   validate(v.backfillJob), ctrl.backfillCancel);
 
 module.exports = router;

@@ -11,6 +11,7 @@
     POST /investigate/speech/transcribe   transcribe an imported video or a recorded range (Audio Search)
     GET  /investigate/speech          search what was said
     POST /investigate/imports         index an uploaded video file (I-7); GET/DELETE /investigate/imports/{id}
+    POST /investigate/backfill        index a camera's past recordings (I-1); GET …/{id}, DELETE …/{id}, GET ?camera_code=
     POST /investigate/search/photo    a photo instead of words (same filters)
     GET  /investigate/tracks/{id}     one track: camera, times, attributes, 1 pt/s path
     GET  /investigate/tracks/{id}/crop  the track's best photo (JPEG)
@@ -168,10 +169,12 @@ def _filters_meta(f: SearchFilters) -> dict:
 
 
 async def _run(tenant_id, vector, filters, top_k, to_score, cam_codes, *, gender_ok: bool = False,
-               embedder=None, browse: bool = False, describes: bool = False) -> tuple[list[dict], list[dict]]:
+               embedder=None, browse: bool = False, describes: bool = False,
+               extra: bool = False, contrast: tuple | None = None) -> tuple[list[dict], list[dict]]:
     """Run a search → (result rows, notices for the page)."""
     from vms_face.investigate.search import (
-        GENDER_PROMPTS, apply_margins, baseline_text, browse_tracks, count_unknown_colour, gender_filter,
+        GENDER_PROMPTS, apply_contrast, apply_margins, baseline_text, browse_tracks, count_unknown_colour,
+        gender_filter,
     )
 
     store = get_qdrant_tracks()
@@ -200,11 +203,23 @@ async def _run(tenant_id, vector, filters, top_k, to_score, cam_codes, *, gender
             notices.append({"kind": "gender_unsure", "count": unsure,
                             "message": f"{unsure} more {'person' if unsure == 1 else 'people'} left out: "
                                        "seen from above or too far to tell man from woman."})
-    if use_margin:
+    if use_margin and contrast is not None:
+        before = len(hits)
+        hits = apply_contrast(hits, vector, contrast[1])
+        if before and not hits:
+            notices.append({"kind": "no_good_match", "message": f"Nobody here clearly has {contrast[0]}. "
+                            "Small things (a phone, earphones) are hard to see from far or from above."})
+    elif use_margin:
         loop = asyncio.get_running_loop()
         cls = filters.object_classes[0] if len(filters.object_classes) == 1 else None
-        base = (await loop.run_in_executor(get_gpu_pool(), embedder.embed_texts, [baseline_text(cls)]))[0]
-        vouched = bool(filters.attribute_chips() or use_gender)
+        base_text = baseline_text(cls, gender=filters.gender if use_gender else None, top=filters.top_colour,
+                                  bottom=filters.bottom_colour, vehicle_colour=filters.vehicle_colour,
+                                  vehicle_type=filters.vehicle_type)
+        base = (await loop.run_in_executor(get_gpu_pool(), embedder.embed_texts, [base_text]))[0]
+        # Chips (a colour, man/woman) vouch for a result only when they ARE the
+        # whole description. "man, headphones": being a man isn't enough, the
+        # picture must fit "headphones" better than plain "a man" does.
+        vouched = bool(filters.attribute_chips() or use_gender) and not extra
         before = len(hits)
         hits = apply_margins(hits, base, keep_below_zero=vouched)
         if before and not hits:
@@ -264,11 +279,24 @@ async def search(
                    for place in parsed.unknown_places]
         results: list[dict] = []
     else:
-        vector = None if parsed.browse else \
-            (await loop.run_in_executor(get_gpu_pool(), embedder.embed_texts, [parsed.text]))[0]
+        contrast = None
+        if parsed.browse:
+            vector = None
+        elif parsed.extra and parsed.object_class != "vehicle":
+            # Words beyond the chips: search with "a man with headphones" and
+            # keep only who fits it clearly better than everyday objects.
+            from vms_face.investigate.search import baseline_text, contrast_texts
+            base = baseline_text(parsed.object_class, gender=filters.gender if body.allow_gender else None,
+                                 top=filters.top_colour, bottom=filters.bottom_colour)
+            probe, others = contrast_texts(base, parsed.extra_words)
+            vecs = await loop.run_in_executor(get_gpu_pool(), embedder.embed_texts, [probe, *others])
+            vector, contrast = vecs[0], (" and ".join(parsed.extra_words), vecs[1:])
+            parsed.text = probe            # what was embedded: the audit and the page show it
+        else:
+            vector = (await loop.run_in_executor(get_gpu_pool(), embedder.embed_texts, [parsed.text]))[0]
         results, notices = await _run(tenant_id, vector, filters, body.top_k, text_relevance, cam_codes,
                                       gender_ok=body.allow_gender, embedder=embedder, browse=parsed.browse,
-                                      describes=parsed.describes)
+                                      describes=parsed.describes, extra=parsed.extra, contrast=contrast)
         if parsed.browse:
             notices.insert(0, {"kind": "browse", "message": "Everyone in this time and place, newest first."})
         notices = off_notice + notices
@@ -948,6 +976,180 @@ async def search_speech(
         "id": str(r.id), "camera_code": codes.get(str(r.camera_id)), "start": r.start_ts.isoformat(), "end": r.end_ts.isoformat(),
         "text": r.text, "lang": r.lang, "source": r.source,
     } for r in rows]}
+
+
+# ── Recording backfill (I-1): index past footage of a camera ────────────
+
+
+class StagedFile(BaseModel):
+    """A stretch the backend pulled from the camera's NVR into the staging folder."""
+    path: str
+    start: dt.datetime                     # wall-clock time of the file's first frame
+    duration_s: float = Field(gt=0, le=3600)
+
+
+class BackfillRequest(BaseModel):
+    camera_code: str
+    since: dt.datetime
+    until: dt.datetime
+    scope_codes: list[str] | None = None
+    files: list[StagedFile] | None = Field(None, max_length=1000)
+
+
+def _utc(t: dt.datetime) -> dt.datetime:
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+async def _backfill_camera(session: AsyncSession, tenant_id: uuid.UUID, code: str) -> Camera:
+    """The AI camera row for `code`. A camera without live AI has none yet (the
+    backend registers cameras when AI is switched on), so analysing its past
+    footage registers it switched off, never streamed live. Switching AI on
+    later finds this row and enables it (legacy camera upsert)."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from vms_face.api.routes.legacy import _ensure_tenant_by_id
+
+    q = select(Camera).where(Camera.tenant_id == tenant_id, Camera.code == code).order_by(Camera.enabled.desc())
+    cam = (await session.execute(q)).scalars().first()
+    if cam is not None:
+        return cam
+    await _ensure_tenant_by_id(session, tenant_id)
+    await session.execute(pg_insert(Camera).values(
+        id=uuid.uuid4(), tenant_id=tenant_id, code=code, name=code, rtsp_url=f"backfill://{code}", enabled=False,
+        config_json={"backfill_only": True},
+    ).on_conflict_do_nothing(index_elements=["tenant_id", "code"]))
+    await session.commit()
+    return (await session.execute(q)).scalars().first()
+
+
+@router.post("/backfill", status_code=202)
+async def start_backfill(
+    body: BackfillRequest,
+    session: AsyncSession = Depends(db_session),
+    actor: str = Depends(operator_id),
+    tenant_id: uuid.UUID = Depends(current_tenant_id),
+) -> dict[str, Any]:
+    """Index a camera's past footage from this server's recordings (never the recorder),
+    so it can be searched and tracked like a camera indexed live."""
+    _enabled()
+    from vms_face.investigate import backfill as bf
+    from vms_face.investigate import file_import as fi
+    from vms_face.journey import recordings
+
+    since, until = _utc(body.since), _utc(body.until)
+    max_h = float(settings.investigate_backfill_max_hours)
+    if until <= since or until - since > dt.timedelta(hours=max_h):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"the range must be positive and at most {max_h:g} hours")
+    now = dt.datetime.now(dt.timezone.utc)
+    if since >= now:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "the range must start in the past")
+    until = min(until, now)
+    if body.camera_code.startswith("file:"):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "an imported video is indexed from the Imports page")
+    if body.scope_codes is not None and body.camera_code not in body.scope_codes:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "camera not found")
+    cam = await _backfill_camera(session, tenant_id, body.camera_code)
+    running = bf.active_for_camera(tenant_id, cam.id)
+    if running is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, {"message": "this camera is already being analysed", "job": running.view()})
+    if bf.active_count() >= int(settings.investigate_backfill_max_active):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "too many recordings are waiting to be analysed; try again later")
+    segs = list(await asyncio.get_running_loop().run_in_executor(None, recordings.locate_window, body.camera_code, since, until))
+    # Stretches the backend pulled from the NVR (explicitly asked for, one
+    # session, within the recorder's budget): read from the staging folder.
+    staged = []
+    for f in body.files or []:
+        try:
+            path = fi.safe_path(settings.investigate_staging_root, f.path)
+        except ValueError:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "a staged file is not in the staging folder") from None
+        staged.append(recordings.WindowSegment(path=path, seek_sec=0.0, take_sec=float(f.duration_s),
+                                               segment_started_at=_utc(f.start)))
+    segs = sorted(segs + staged, key=lambda x: x.segment_started_at)
+    if not segs:
+        # The AI never replays the NVR itself (rule 1); the backend stages NVR footage.
+        raise HTTPException(status.HTTP_404_NOT_FOUND,
+                            "no recordings of that camera for that time, on this server or fetched from the recorder")
+    job = bf.submit(bf.BackfillJob(job_id=str(uuid.uuid4()), tenant_id=tenant_id, camera_id=cam.id,
+                                   camera_code=body.camera_code, since=since, until=until, segments=segs,
+                                   sample_fps=float(settings.investigate_backfill_sample_fps)))
+    await audit_log.record(actor=f"user:{actor}", actor_kind="user", action="investigate_backfill", tenant_id=tenant_id,
+                           target_type="camera", target_id=body.camera_code,
+                           metadata={"since": since.isoformat(), "until": until.isoformat(), "segments": len(segs),
+                                     "from_recorder": len(staged), "job_id": job.job_id})
+    return job.view()
+
+
+@router.get("/backfill/coverage")
+async def backfill_coverage(
+    camera_code: str = Query(...),
+    since: dt.datetime = Query(...),
+    until: dt.datetime = Query(...),
+    tenant_id: uuid.UUID = Depends(current_tenant_id),
+) -> dict[str, Any]:
+    """Which parts of [since, until] this server has recordings for, so the
+    backend fetches only the rest from the NVR. Only times are returned, no
+    footage; the backend asks only for the caller's own cameras."""
+    _enabled()
+    from vms_face.journey import recordings
+
+    since, until = _utc(since), _utc(until)
+    if until <= since or until - since > dt.timedelta(hours=float(settings.investigate_backfill_max_hours)):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "bad range")
+    segs = await asyncio.get_running_loop().run_in_executor(None, recordings.locate_window, camera_code, since, until)
+    spans: list[list[dt.datetime]] = []
+    for x in segs:
+        a = x.segment_started_at + dt.timedelta(seconds=x.seek_sec)
+        b = a + dt.timedelta(seconds=x.take_sec)
+        if spans and a <= spans[-1][1] + dt.timedelta(seconds=2):
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+    return {"spans": [[a.isoformat(), b.isoformat()] for a, b in spans]}
+
+
+def _own_backfill(job_id: str, tenant_id: uuid.UUID):
+    from vms_face.investigate import backfill as bf
+
+    job = bf.get_job(job_id)
+    if job is None or job.tenant_id != tenant_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found (jobs are kept until the AI service restarts)")
+    return job
+
+
+@router.get("/backfill")
+async def list_backfill(
+    camera_code: str | None = Query(None),
+    tenant_id: uuid.UUID = Depends(current_tenant_id),
+) -> dict[str, Any]:
+    _enabled()
+    from vms_face.investigate import backfill as bf
+
+    return {"jobs": [j.view() for j in bf.jobs_for(tenant_id, camera_code)[:50]]}
+
+
+@router.get("/backfill/{job_id}")
+async def backfill_status(job_id: str, tenant_id: uuid.UUID = Depends(current_tenant_id)) -> dict[str, Any]:
+    _enabled()
+    return _own_backfill(job_id, tenant_id).view()
+
+
+@router.delete("/backfill/{job_id}")
+async def cancel_backfill(
+    job_id: str,
+    actor: str = Depends(operator_id),
+    tenant_id: uuid.UUID = Depends(current_tenant_id),
+) -> dict[str, Any]:
+    _enabled()
+    from vms_face.investigate import backfill as bf
+
+    job = _own_backfill(job_id, tenant_id)
+    if job.active:
+        bf.cancel(job)
+        await audit_log.record(actor=f"user:{actor}", actor_kind="user", action="investigate_backfill_cancel",
+                               tenant_id=tenant_id, target_type="camera", target_id=job.camera_code,
+                               metadata={"job_id": job.job_id})
+    return job.view()
 
 
 @router.get("/status")

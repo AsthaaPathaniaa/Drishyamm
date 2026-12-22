@@ -97,3 +97,19 @@ test('text results show a match label, never a fake percentage; photo results ke
   assert.equal(matchBadge({ score: null }, { photo: true }), null);
   assert.equal(matchBadge(undefined), null);
 });
+
+test('emptyHint: a time window outside the index says so, not "remove a filter"', async () => {
+  const { emptyHint } = await import('./search-model.js');
+  const status = { tracks: 1, oldest: '2026-12-19T09:32:14Z', newest: '2026-12-19T09:32:19Z' };
+  const today = { since: '2026-12-22T08:00:00+05:30', until: '2026-12-22T11:00:00+05:30' };
+  const h = emptyHint(today, status, [], 'en-GB');
+  assert.match(h.title, /Nothing has been indexed between/);
+  assert.match(h.detail, /holds 1 person/);
+  assert.match(h.detail, /Analyse recordings/);
+  // Removing the time chip drops the window: back to the filter advice.
+  assert.match(emptyHint(today, status, ['time']).title, /No one matched/);
+  // A window that overlaps the index: filters are the reason.
+  const overlap = { since: '2026-12-19T09:00:00Z', until: '2026-12-19T10:00:00Z' };
+  assert.match(emptyHint(overlap, status).title, /No one matched/);
+  assert.equal(emptyHint(null, { tracks: 0 }).detail, null);
+});

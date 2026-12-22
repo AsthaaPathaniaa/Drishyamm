@@ -22,6 +22,7 @@ import { itemFrom } from './case-model';
 import {
   colourLabel, isBrowse, isImported, matchBadge, playbackLink, readSearchState, removeChip, searchOverrides, visibleChips, whenLabel,
   writeSearchState,
+  emptyHint,
 } from './search-model';
 
 const EXAMPLES = ['man, red top, backpack, 1–4 pm', 'woman in yellow kurta, yesterday evening', 'लाल शर्ट वाला आदमी, आज'];
@@ -108,6 +109,7 @@ export default function SmartSearch() {
   const results = data?.results || [];
   const chips = photo ? [] : visibleChips(data?.parsed, urlState.clear);
   const empty = status && status.enabled && status.tracks === 0;
+  const hint = emptyHint(data?.parsed, status, urlState.clear);
 
   return (
     <OperationsPage>
@@ -214,7 +216,8 @@ export default function SmartSearch() {
         {data && !results.length && !state.loading ? (
           <div className="flex flex-col items-center gap-2 py-12 text-center text-fg-muted">
             <SearchX className="h-8 w-8" />
-            <p>No one matched. Remove a filter or describe them differently.</p>
+            <p>{hint.title}</p>
+            {hint.detail ? <p className="max-w-xl text-small">{hint.detail}</p> : null}
           </div>
         ) : null}
 

@@ -51,7 +51,7 @@ const SECTION_FEATURES = {
   detections: ['ai_feed'],
   'smart-search': ['investigate_search'],
   ask: ['investigate_ask'],
-  imports: ['investigate_search', 'investigate_audio'],
+  imports: ['investigate_import', 'investigate_audio'],
   cases: ['investigate_cases', 'evidence_export'],
   reports: ['reports'],
   cameras: ['camera_setup'],

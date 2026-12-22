@@ -94,6 +94,42 @@ All of these ride on the same index (step 2 above). Each has its own account swi
 - **Imported videos** are hashed while uploading and indexed on the GPU (about 4× faster than real time measured locally). Their people are dated from the recording time in the file (or what the uploader enters) and are kept until the import is deleted, not by age.
 - **Vehicles** come from the same YOLO pass as people (car, motorcycle, bus, truck, bicycle; auto-rickshaws and tempos show up as one of those). Number plates need a plate-reading model that is not in the repo yet; vehicles are followed by appearance.
 
+## Analyse recordings: indexing past footage (I-1 backfill)
+
+Cameras that weren't indexed live (no live AI, or the index was switched on later) can be
+indexed from their recordings. In **Playback**, the **Analyse recordings** button (magnifier
+icon, shown when Smart Search is on) indexes the visible range: at most 24 hours per run, one
+run per camera at a time, queued behind file imports on the same GPU queue.
+
+- Uses this server's recordings (MediaMTX segments) first. Stretches this server doesn't have
+  (recording sync uploads clips to S3 and deletes them locally after 2 minutes, and the AI
+  can't read S3) are fetched from the NVR by the backend (`services/investigate/nvrIndex.js`),
+  in 5-minute pieces, into a staging folder the AI reads (`INVESTIGATE_STAGING_DIR`, default
+  `/recordings/_investigate`; recording sync skips `_`-prefixed folders). The staged files are
+  deleted when the run ends; only the index is kept.
+- NVR safety (README §6 rule 1): only when someone clicks; one camera; at most
+  `INVESTIGATE_NVR_MAX_HOURS` (4) fetched per run; one NVR session at a time and only while the
+  recorder has spare sessions (waits up to `INVESTIGATE_NVR_ROOM_WAIT_SEC`, 600 s); gives way at
+  once when the same user opens Playback/Export on that recorder, then resumes; stops on the first
+  login or network error (no retry loop); stretches the NVR has no footage for are skipped.
+  Fetching runs at about real time (1 hour ≈ 1 hour), plus the analysis.
+- A camera without live AI gets an AI camera row automatically (`enabled=false`,
+  `backfill_only`), so it can be indexed without switching AI on.
+- Recording stretches that already have live-indexed tracks are skipped, so nobody is indexed twice.
+  Running the same range again replaces what the earlier run found.
+- Tracks are written with `source='backfill'`, dated by recording time, and expire with normal
+  retention (`INVESTIGATE_RETENTION_DAYS`).
+- Job state is in memory: restarting `smart-cam-ai` loses running jobs; start the range again.
+
+Settings (AI `.env`): `INVESTIGATE_BACKFILL_MAX_HOURS` (24), `INVESTIGATE_BACKFILL_SAMPLE_FPS` (8),
+`INVESTIGATE_BACKFILL_MAX_ACTIVE` (20 queued + running jobs, all tenants).
+Backend `.env`: `INVESTIGATE_NVR_CHUNK_SEC` (300), `INVESTIGATE_NVR_MAX_HOURS` (4),
+`INVESTIGATE_NVR_ROOM_WAIT_SEC` (600), `INVESTIGATE_STAGING_DIR`.
+API: `POST/GET /api/investigate/backfill`, `GET/DELETE /api/investigate/backfill/:jobId`.
+
+Still to measure before calling I-1 done: "1 hour of recording indexed in under 15 minutes on
+one GPU" (README §7). Time a 1-hour run on the lab GPU and note it here.
+
 ## Ask Drishyam: built-in or Claude
 
 By default Ask Drishyam answers **on this server** with a rule-based planner (English and Hindi question shapes: when / how many / where / alerts / summary / find). It works air-gapped.
@@ -113,6 +149,9 @@ Every answer's `[n]` citations are checked against what the tools returned; a ci
 - **Man / woman** is a separate opt-in switch per account: Licences & features → **Smart Search: man / woman filter** (`investigate_gender`). Gender is a sensitive attribute, so it's off by default; until it's on, "man" still searches but the page says it isn't filtering by gender. When it's on, it's judged from each person's picture at search time and only confident readings count. Nothing about gender is stored.
 - **Places:** "gate 2", "gate no. 2", "गेट 2" and part of a longer camera name ("Main Gate 2 Entry") all match. A place that matches no camera is reported with suggestions and nothing is searched. A camera whose AI is off is named as such.
 - **"movement", "anyone", "हलचल"** with no description lists everyone in that time and place, newest first, with no match score.
+- **Words beyond the filters must match (2026-12-22).** "man, headphones": the search sentence becomes "a photo of a man with headphones", and a person is shown only when their picture fits it clearly better than it fits the same sentence with ~15 everyday objects (cup, pen, bag…), and close to the best match (`CONTRAST_MIN` 0.025, `CONTRAST_SPREAD` 0.01 in `investigate/search.py`). Before, "man" vouched for every man and the extra words only re-ordered them. Tuned on the office lab cameras (195 tracks): re-check on the testing server. Searches made only of filters ("man", "black top") are unchanged.
+- **Import video is its own opt-in switch (`investigate_import`), off by default.** Off, the toolkit works only from the VMS's cameras: `/api/investigate/imports` returns 403 and imported videos are left out of every search scope.
+- **An empty search says why:** a time window outside what the index holds says "Nothing has been indexed between …" with what it does hold, instead of "remove a filter".
 - **Re-read colours of people indexed before this change** (top colour now comes from the upper body). Run it once per server; it's safe to run again:
   `docker exec drishyam-ai sh -c 'cd /srv/app/face_detection && python -m vms_face.investigate.tools.recolour'` (add `--dry-run` to only report).
 

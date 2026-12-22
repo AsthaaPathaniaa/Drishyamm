@@ -39,9 +39,13 @@ async function ownCameras(userOrId) {
   const ids = [...new Set([user?.id, user?.parentUserId].filter(Boolean))];
   if (!ids.length) return [];
   const cams = await Camera.findAll({ where: { userId: ids }, attributes: ['monitorId', 'name'] });
-  // Imported videos (I-7) are searched like cameras: `file:<importId>`.
+  // Imported videos (I-7) are searched like cameras (`file:<importId>`), but
+  // only while the account has Import video switched on: off, every
+  // investigation tool works strictly from the cameras in this VMS.
   let imported = [];
-  try { imported = await require('./imports.controller').importCameras(user); } catch (_) { /* no imports table yet */ }
+  if (await importsAllowed(user)) {
+    try { imported = await require('./imports.controller').importCameras(user); } catch (_) { /* no imports table yet */ }
+  }
   return [...cams.filter((c) => c.monitorId).map((c) => ({ code: c.monitorId, name: c.name || null })), ...imported];
 }
 
@@ -67,6 +71,16 @@ function mapUpstreamError(err, where) {
   }
   return new AppError(`Smart Search ${where} failed: ${typeof detail === 'string' ? detail : 'upstream error'}`,
     status >= 400 && status < 600 ? status : 502);
+}
+
+async function importsAllowed(user) {
+  if (!user?.id) return false;
+  try {
+    const { getEntitlements, allowsAny } = require('../services/entitlements.service');
+    return allowsAny(await getEntitlements(user.id), ['investigate_import']);
+  } catch (_) {
+    return false;                    // fail closed: VMS cameras only
+  }
 }
 
 async function genderAllowed(user) {
@@ -383,6 +397,78 @@ const synopsisVideo = asyncHandler(async (req, res) => {
   }
 });
 
+// ── Recording backfill (I-1): "Analyse recordings" ────────────────
+// POST /api/investigate/backfill { monitorId, from, to }
+// Indexes a camera's past footage: this server's own recordings, plus what
+// only the camera's NVR has, fetched one session at a time within the
+// recorder's budget (services/investigate/nvrIndex.js). One job per camera.
+const nvrIndex = () => require('../services/investigate/nvrIndex').service();
+
+const backfill = asyncHandler(async (req, res) => {
+  const { monitorId, from, to } = req.body;
+  if (String(monitorId).startsWith('file:')) throw new AppError('Camera not found.', 404);
+  const cameras = await ownCameras(req.user);
+  if (!cameras.some((c) => c.code === monitorId)) throw new AppError('Camera not found.', 404);
+  const fromMs = new Date(from).getTime();
+  const toMs = Math.min(new Date(to).getTime(), Date.now());
+  if (!(toMs > fromMs)) throw new AppError('The range must start in the past.', 422);
+  if (toMs - fromMs > 24 * 3600_000) throw new AppError('One run covers at most 24 hours.', 422);
+  const { nvrPull } = require('./playback.controller');
+  // The camera as Playback sees it (its NVR, brand, site relay). Same owner
+  // check as Recordings: the account owner's cameras.
+  let cam;
+  try {
+    cam = await nvrPull.loadCamera(req.user.parentUserId || req.user.id, monitorId);
+  } catch (err) {
+    if (!req.user.parentUserId) throw err;
+    cam = await nvrPull.loadCamera(req.user.id, monitorId);   // filed under the sub-user themself
+  }
+  let out;
+  try {
+    out = await nvrIndex().start({
+      cam, ownerId: cam.camera.userId ?? null, monitorId, from: fromMs, to: toMs, headers: () => aiHeaders(req),
+    });
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    throw mapUpstreamError(err, 'backfill');
+  }
+  if (out.conflict) return res.status(409).json({ success: false, message: 'This camera is already being analysed.', job: out.job });
+  audit('investigate.backfill', {
+    req, targetType: 'camera', targetId: monitorId,
+    meta: { from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), jobId: out.job.job_id,
+      fromRecorderSec: out.job.from_recorder.planned_s },
+  });
+  return res.status(202).json(out.job);
+});
+
+// GET /api/investigate/backfill?monitorId=  (only the caller's cameras)
+const backfillList = asyncHandler(async (req, res) => {
+  const cameras = await ownCameras(req.user);
+  const mine = cameras.map((c) => c.code);
+  const { monitorId } = req.query;
+  if (monitorId && !mine.includes(monitorId)) throw new AppError('Camera not found.', 404);
+  res.json({ jobs: nvrIndex().list(monitorId ? [monitorId] : mine) });
+});
+
+/** One job, only if it is on one of the caller's cameras. */
+async function ownBackfillJob(req) {
+  const j = nvrIndex().get(req.params.jobId);
+  const cameras = await ownCameras(req.user);
+  if (!j || !cameras.some((c) => c.code === j.monitorId)) throw new AppError('Job not found.', 404);
+  return j;
+}
+
+const backfillStatus = asyncHandler(async (req, res) => {
+  res.json(nvrIndex().view(await ownBackfillJob(req)));
+});
+
+const backfillCancel = asyncHandler(async (req, res) => {
+  const j = await ownBackfillJob(req);
+  const out = nvrIndex().cancel(j);
+  audit('investigate.backfill_cancel', { req, targetType: 'camera', targetId: j.monitorId, meta: { jobId: j.id } });
+  res.json(out);
+});
+
 // ── Audio Search (phase 4): what was said ─────────────────────────
 // POST /api/investigate/speech/transcribe { monitorId, from?, to? }  (imported video: from/to optional)
 const transcribe = asyncHandler(async (req, res) => {
@@ -464,6 +550,7 @@ const summary = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  backfill, backfillList, backfillStatus, backfillCancel,
   ask, summary, companions, synopsis, synopsisStatus, synopsisVideo, transcribe, transcribeStatus, speechSearch,
   search, searchPhoto, getTrack, getTrackCrop, status,
   trackAt, journey, review, stitch, stitchStatus, stitchVideo, activity,
