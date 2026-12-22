@@ -10,7 +10,10 @@ const path = require('node:path');
 
 const SRC = path.join(__dirname, '..', 'src');
 // Constants allowed as the message: each must itself be fixed text (checked below).
-const CONSTANTS = { INDEX_OFF: path.join(SRC, 'utils', 'aiIndexOff.js') };
+const CONSTANTS = {
+  INDEX_OFF: path.join(SRC, 'utils', 'aiIndexOff.js'),
+  MODEL_MISSING: path.join(SRC, 'utils', 'aiIndexOff.js'),
+};
 
 function walk(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => {
