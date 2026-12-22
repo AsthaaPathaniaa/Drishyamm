@@ -125,6 +125,8 @@ const FEATURE_GROUPS = Object.freeze([
         description: 'Customer can narrow Smart Search to men or women (“man in a red top”). Judged from each person’s picture at search time, confident readings only; nothing about gender is stored. Gender is a sensitive attribute: switch on only where that is lawful and expected. New: off until switched on here.' },
       { key: 'investigate_audio', label: 'Audio Search', optIn: true,
         description: 'Customer sees “Audio search”: speech in imported videos and chosen recorded ranges is turned into text they can search. Speech is personal data: switch on only where recording audio is lawful and people are told. Runs only when someone asks for a video or range. New: off until switched on here.' },
+      { key: 'investigate_import', label: 'Import video', optIn: true,
+        description: 'Customer sees “Import video”: upload outside footage (phone, USB, another recorder’s export) and search it next to their cameras. Off means the investigation tools work only from the cameras in this VMS: uploads are refused and imported videos are left out of every search. New: off until switched on here.' },
       { key: 'investigate_ask', label: 'Ask Drishyam & Summaries', optIn: true,
         description: 'Customer sees “Ask Drishyam”: questions in English or Hindi answered from search, journeys, counts and alerts, every fact linked; and short summaries (“last night in 3 lines”). New: off until switched on here.' },
       { key: 'investigate_search', label: 'Smart Search', optIn: true,

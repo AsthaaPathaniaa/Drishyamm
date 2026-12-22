@@ -638,6 +638,14 @@ class Settings(BaseSettings):
     # imported tracks are kept until the import is deleted, not by age.
     investigate_imports_root: str = "/recordings/_imports"
     investigate_import_sample_fps: float = 8.0    # detector samples per second of video
+    # Recording backfill (I-1): index a camera's past footage from the recordings
+    # this server keeps (never the NVR). One job at a time on the import queue.
+    investigate_backfill_max_hours: float = 24.0      # longest range one job may cover
+    investigate_backfill_sample_fps: float = 8.0      # detector samples per second of recording
+    investigate_backfill_max_active: int = 20         # queued + running jobs, all tenants
+    # Footage the backend pulls from an NVR for backfill is staged here (we only
+    # read it; the backend deletes it once indexed). Must be under recordings_root.
+    investigate_staging_root: str = "/recordings/_investigate"
     # Vehicle journey (I-10): index cars, motorcycles, buses, trucks and
     # bicycles from the same YOLO pass that finds people (no extra model).
     investigate_vehicles_enabled: bool = True

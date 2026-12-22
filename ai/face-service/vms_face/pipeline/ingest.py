@@ -27,6 +27,18 @@ AV_DECODE_ERRORS = tuple(
 )
 
 
+# Values that mean "decode on the CPU". RTSP_HWACCEL=none is the obvious
+# thing to write on a box without a GPU, but handed to FFmpeg it is a device
+# name, and every camera then fails with "Unknown hardware device type: none".
+_SOFTWARE = {"", "none", "off", "no", "false", "0", "cpu", "software", "sw"}
+
+
+def hwaccel_device(value) -> str:
+    """The FFmpeg hardware device type to open, or "" for software decode."""
+    v = (value or "").strip().lower()
+    return "" if v in _SOFTWARE else v
+
+
 @dataclass(slots=True)
 class Frame:
     """One decoded frame with monotonic ingest timestamp (epoch seconds)."""
@@ -178,7 +190,7 @@ class RTSPIngest:
         # left is the download + NV12->BGR conversion (docs/FACE_SYSTEM_DESIGN.md
         # §1.2). Frames arrive as nv12 and `to_ndarray("bgr24")` converts them
         # like any other format, so nothing downstream changes.
-        hwaccel = (settings.rtsp_hwaccel or "").strip().lower()
+        hwaccel = hwaccel_device(settings.rtsp_hwaccel)
         hw = None
         if hwaccel:
             from av.codec.hwaccel import HWAccel

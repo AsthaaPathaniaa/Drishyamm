@@ -515,7 +515,9 @@ class RouteTest(unittest.TestCase):
         pts = [SimpleNamespace(id=str(uuid.UUID(int=1)), score=0.14, vector=[0.10, 0.0],
                                payload={"tenant_id": str(TENANT), "camera_id": "ai-g2", "first_seen_ts": 1_800_000_000,
                                         "object_class": "person"})]
-        out, _ = self.run_search("person with a backpack", points=pts)
+        # Only chips ("red top"): the margin path. Words beyond the chips go
+        # through the everyday-object comparison (test_investigate_extra_words).
+        out, _ = self.run_search("person in a red top", points=pts)
         self.assertEqual(out["results"][0]["match"], "strong")
 
     def test_only_man_or_woman_is_accepted_as_a_gender_chip(self):

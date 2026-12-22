@@ -157,7 +157,7 @@ const NAV_SECTIONS = [
       { to: '/investigate/track',    label: 'Click to track', icon: Footprints, feature: 'investigate_search', hint: 'Pick a person and see where they went across your cameras' },
       { to: '/investigate/ask',      label: 'Ask Drishyam',   icon: MessageCircleQuestion, feature: 'investigate_ask', hint: 'Ask about what your cameras saw, in English or Hindi; summaries of last night' },
       { to: '/investigate/audio',    label: 'Audio search',   icon: AudioLines, feature: 'investigate_audio', hint: 'Search what was said in imported videos and transcribed recordings' },
-      { to: '/investigate/imports',  label: 'Import video',   icon: Upload,     feature: 'investigate_search', hint: 'Bring in phone, USB or recorder video and search it like a camera' },
+      { to: '/investigate/imports',  label: 'Import video',   icon: Upload,     feature: 'investigate_import', hint: 'Bring in phone, USB or recorder video and search it like a camera' },
       { to: '/investigate/cases',    label: 'Cases',          icon: FolderOpen, feature: 'investigate_cases', hint: 'One workspace per incident: people, clips, notes, legal hold' },
       { to: '/investigate/evidence', label: 'Evidence',     icon: ShieldCheck, feature: 'evidence_export', hint: 'Sealed evidence packs: export log and verify' },
     ],
