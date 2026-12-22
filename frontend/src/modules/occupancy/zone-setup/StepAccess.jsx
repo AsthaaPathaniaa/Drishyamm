@@ -14,7 +14,7 @@
  */
 import { useMemo, useState } from 'react';
 import {
-  AlertTriangle, Check, CircleAlert, Clock, Plus, ShieldCheck, UserPlus, Users, X,
+  AlertTriangle, Check, CircleAlert, Clock, Info, Plus, ShieldCheck, UserPlus, Users, X,
 } from 'lucide-react';
 import { Field, InfoTip, Segmented } from '../components/bits';
 import {
@@ -26,7 +26,7 @@ import { zoneCoverage } from '@/core/services/zoneDetector';
 const INPUT = 'mt-1 w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-body text-fg placeholder:text-fg-subtle focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/25';
 
 export default function StepAccess({
-  access, onChange, suggestions = [], severity, alertAfterSec, onRule,
+  access, onChange, suggestions = [], suggestionsNote = '', severity, alertAfterSec, onRule,
   camera = null, onEnableBodyDetection, enablingBody = false, bodyNote = '',
 }) {
   const [query, setQuery] = useState('');
@@ -39,9 +39,10 @@ export default function StepAccess({
     [access.roles],
   );
 
-  // Names the cameras have actually recognised, or that were enrolled on this
-  // browser — minus whoever is already on the list. Suggesting a name that is
-  // already whitelisted is just a way to create duplicates.
+  // Names the cameras have actually recognised, or that are enrolled in the
+  // organisation's watchlist — minus whoever is already on the list.
+  // Suggesting a name that is already whitelisted is just a way to create
+  // duplicates.
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
     const already = new Set((access.people || []).map((p) => p.name.toLowerCase()));
@@ -224,7 +225,7 @@ export default function StepAccess({
           <Group icon={UserPlus} title="Individual whitelist">
             <Field
               hintAs="tooltip"
-              hint="Search the people these cameras have recognised, or type any name or employee ID and press Enter."
+              hint="Search the people enrolled under Known people and anyone these cameras have recognised, or type any name or employee ID and press Enter."
               htmlFor="wl-search"
               label="Add a person"
             >
@@ -242,6 +243,17 @@ export default function StepAccess({
                 value={query}
               />
             </Field>
+
+            {/* The enrolled half of the list is missing. Said here, beside the
+                search it affects, because the risk is specific: a short list
+                reads as "they are not enrolled", and the operator types a
+                name from memory instead. */}
+            {suggestionsNote ? (
+              <p className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-warning-line bg-warning-soft px-2.5 py-1.5 text-small font-semibold text-warning-ink" role="status">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={2.25} />
+                <span>{suggestionsNote}</span>
+              </p>
+            ) : null}
 
             {matches.length ? (
               <ul className="mt-1.5 flex flex-col gap-1 rounded-lg border border-line bg-surface-sunken p-1">

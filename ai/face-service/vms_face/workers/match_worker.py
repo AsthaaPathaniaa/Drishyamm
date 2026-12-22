@@ -62,7 +62,7 @@ from vms_face.core.tracing import (
     shutdown_tracing,
     use_extracted,
 )
-from vms_face.domain.enums import EventKind, PersonRole
+from vms_face.domain.enums import EventKind, PersonRole, WatchLevel, raises_alert
 from vms_face.domain.models import DetectionEvent, Person
 from vms_face.domain.schemas import FaceCandidate, MatchResult
 from vms_face.infra.postgres import session_scope
@@ -205,6 +205,7 @@ async def _process_one(
 
     person_full_name: str | None = None
     role: PersonRole | None = None
+    watch_level: WatchLevel = WatchLevel.NONE
     event_id: uuid.UUID | None = None
 
     async with session_scope() as session:
@@ -212,13 +213,20 @@ async def _process_one(
             person = await session.get(Person, result.person_id)
             if person is not None:
                 role = person.role
+                watch_level = person.watch_level or WatchLevel.NONE
                 person_full_name = person.full_name
         else:
             person = None
 
         if result.person_id is None:
             kind = EventKind.UNKNOWN
-        elif role == PersonRole.BLACKLIST:
+        elif raises_alert(watch_level) or role == PersonRole.BLACKLIST:
+            # The level decides. The legacy role is still honoured because the
+            # one thing this change must not do is quietly stop alerting on
+            # somebody: migration 0010 moves every flagged person onto a level,
+            # but a database restored from an older backup, or a row written by
+            # an older build, would arrive with the role and no level. Keeping
+            # both can only ever raise an alert the old code also raised.
             kind = EventKind.ALERT
         else:
             kind = EventKind.MATCH
@@ -251,6 +259,15 @@ async def _process_one(
         except Exception as e:  # noqa: BLE001
             log.debug("verdict publish failed", err=str(e), track_id=candidate.track_id)
 
+        # Stamp the level onto the stored event, so an alert keeps the level it
+        # was raised at. Clearing someone's level later must not rewrite what
+        # the alerts list said at the time; an event is a record of a decision,
+        # not a live view of the person. A copy, never a mutation of
+        # candidate.extra, which the appearance row also reads.
+        event_extra = dict(candidate.extra or {})
+        if result.person_id is not None:
+            event_extra["watch_level"] = WatchLevel(watch_level).value
+
         event = DetectionEvent(
             tenant_id=candidate.tenant_id,
             camera_id=candidate.camera_id,
@@ -262,7 +279,7 @@ async def _process_one(
             quality_score=candidate.quality_score,
             bbox=candidate.bbox,
             snapshot_uri=candidate.snapshot_uri,
-            extra=candidate.extra,
+            extra=event_extra,
             occurred_at=candidate.occurred_at,
         )
         session.add(event)
@@ -396,6 +413,11 @@ async def _process_one(
             "camera_id": str(candidate.camera_id),
             "track_id": candidate.track_id,
             "kind": kind.value,
+            # Carried so the forwarder can set severity from the level rather
+            # than making every alert critical. Absent for an unmatched face.
+            "watch_level": (
+                WatchLevel(watch_level).value if result.person_id is not None else None
+            ),
             "person_id": str(result.person_id) if result.person_id else None,
             "person_name": person_full_name,
             "similarity": result.similarity,

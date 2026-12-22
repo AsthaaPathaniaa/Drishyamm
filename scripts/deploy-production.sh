@@ -9,8 +9,9 @@
 # deploy/production/README.md.
 #
 # What it touches: the images and containers of smart-cam-backend and
-# smart-cam-app, nothing else. Datastores, their volumes, stream-service, the AI
-# services, cloudflared, gpu-bridge and every .env file are left alone.
+# smart-cam-app, plus the `tunnel` and `tunnel-watchdog` services (recreated only
+# when their compose config changes). Datastores, their volumes, stream-service,
+# the AI services, gpu-bridge and every .env file are left alone.
 #
 #   1. checks   kill switch, lock, commit is on origin/production, disk space
 #   2. build    drishyam/backend:<sha12>, drishyam/app:<sha12> (skipped if present);
@@ -24,6 +25,7 @@
 #   5. deploy   recreate the two containers; the backend runs its migrations on start
 #   6. health   local backend + app, then the public URL
 #               unhealthy → automatic rollback to the previous images
+#               then tunnel + watchdog up (never fatal, never rolls back)
 #   7. record   $STATE_DIR/last-deployed and history.log
 #
 # Env (defaults are the prod server's layout):
@@ -148,6 +150,27 @@ main() {
   docker logs --since 10m drisyam-original-backend 2>&1 | grep -iE "migrat" | tail -5 | sed 's/^/    /' || true
   ROLLBACK_ARMED=0
 
+  # Tunnel + watchdog: compose recreates them only when their config changed.
+  # Never fatal and never a reason to roll back backend/app: on any problem the
+  # tunnel that is already serving is left as it is.
+  step "6/7 tunnel + watchdog"
+  if dc up -d --no-deps tunnel tunnel-watchdog; then
+    if legacy_tunnel_present; then
+      # One-time handover from the hand-started container: both serve tunnel
+      # 6339aae5, so the old one goes only once the new one has connections.
+      if wait_tunnel_ready 120; then
+        docker rm -f drisyam-cloudflared >/dev/null \
+          && echo "    removed the hand-started drisyam-cloudflared (handover done)"
+      else
+        err "drisyam-tunnel not ready after 120s: legacy drisyam-cloudflared left running"
+      fi
+    fi
+    wait_healthy "$public_url/api/health/live" 90 \
+      || err "public URL failing after the tunnel step: docker logs drisyam-tunnel"
+  else
+    err "could not start tunnel/tunnel-watchdog: the existing tunnel is left as it is"
+  fi
+
   # ── 7. record ────────────────────────────────────────────────────────────
   step "7/7 record"
   local now; now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -167,6 +190,23 @@ dc() {
 step() { printf '\n==> %s\n' "$*"; }
 err()  { printf '✖ %s\n' "$*" >&2; }
 image_tag() { docker inspect -f '{{.Config.Image}}' "$1" | sed 's/^.*://'; }
+
+# The pre-compose tunnel container (started by hand, no compose label).
+legacy_tunnel_present() {
+  docker inspect drisyam-cloudflared >/dev/null 2>&1 \
+    && [[ -z "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' drisyam-cloudflared)" ]]
+}
+
+# cloudflared's /ready answers 200 once it has at least one edge connection.
+# Asked from the watchdog container, which is on the compose network and has wget.
+wait_tunnel_ready() {
+  local limit="$1" waited=0
+  until docker exec drisyam-tunnel-watchdog wget -q -T 5 -O /dev/null http://drisyam-tunnel:20241/ready 2>/dev/null; do
+    if (( waited >= limit )); then return 1; fi
+    sleep 5; waited=$((waited + 5))
+  done
+  echo "    ok  drisyam-tunnel ready  (${waited}s)"
+}
 
 # Files under $1 that are Git LFS pointers. public/demos is skipped: it is not
 # fetched and Dockerfile.prod leaves it out of the image.

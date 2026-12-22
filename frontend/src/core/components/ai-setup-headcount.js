@@ -147,3 +147,59 @@ export function countingScope({ hasArea = false } = {}) {
 export function countingAreasLink(drawn) {
   return drawn ? 'Edit areas' : 'Draw areas';
 }
+
+/* ── turning the master OFF while counting is on ────────────────────────────
+ *
+ * The mirror of HEADCOUNT_NEEDS_AI above, and the direction nothing asked
+ * about. Switching a camera's AI on FOR counting raises a consent dialog,
+ * because using a camera for AI is a privacy and a cost choice. Switching it
+ * back off, on a camera that is counting right now, took no answer at all:
+ * one click on "Turn AI off" and the count stopped.
+ *
+ * The stop itself is correct and stays. `eligible` on the server drops a
+ * camera whose master is off (aiFeatureCameras.service.js), which is the rule
+ * that makes one switch govern the services it appears to govern. What was
+ * missing is that the operator was never told the click had that second
+ * effect. The counting tick lives on ANOTHER page, so the consequence was
+ * invisible from here -- and head count's own strip then reported the camera
+ * as not counting, explaining a state this drawer had created silently.
+ *
+ * So it is a QUESTION, not a block: turning AI off is a legitimate thing to
+ * want, and a camera the operator is done with must stay switchable-off.
+ */
+
+/**
+ * Does turning this camera's AI off stop a count that is running?
+ *
+ * Read from the STORED row rather than the draft: the tick in this drawer
+ * governs the second call, and this is about what the camera is doing now.
+ * `=== true` strictly, matching `wanted` in modules/headcount/counting-status.
+ */
+export function countingStopsOnAiOff(camera) {
+  return camera?.headcount?.enabled === true;
+}
+
+/**
+ * What the dialog says, as `{ title, body, confirmLabel, cancelLabel }`.
+ *
+ * Names the three things an operator needs in order to answer: what stops,
+ * that it is not only counting that stops, and what is KEPT -- because the
+ * reasonable fear here is that turning AI off discards the counting area they
+ * drew, and it does not. The lifecycle route writes `settings.ai` alone, so
+ * the tick and the zones survive and counting resumes when the master comes
+ * back on. Saying so is what makes "Turn AI off" a reversible decision rather
+ * than one an operator avoids out of doubt.
+ */
+export function aiOffWarningCopy(camera) {
+  const name = camera?.name || camera?.monitorId || 'This camera';
+  return {
+    title: 'Turn AI off and stop counting people?',
+    body: `${name} is counting people right now. Turning AI off stops the count, `
+      + 'along with every other AI feature on this camera. Nothing is lost — the '
+      + 'counting area stays drawn and the camera stays ticked, so counting starts '
+      + 'again as soon as you switch AI back on.',
+    confirmLabel: 'Turn AI off and stop counting',
+    // Not "Cancel": leaving is a real answer, and this says what it means.
+    cancelLabel: 'Keep AI on',
+  };
+}

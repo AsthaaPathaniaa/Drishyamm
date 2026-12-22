@@ -52,7 +52,7 @@ import RuleSections from './RuleSections';
 import { StepTitle } from './SetupChrome';
 
 export default function RulesDrawer({
-  draft, set, access, lockedOut, suggestions, locked = false,
+  draft, set, access, lockedOut, suggestions, suggestionsNote = '', locked = false,
   count = 0, live = false, dirty = false,
   zonesHere, cameraName, isNew, onPickZone,
   // Straight through to the access step, which is where a zone's coverage --
@@ -152,6 +152,7 @@ export default function RulesDrawer({
             openSection={openSection}
             set={set}
             suggestions={suggestions}
+            suggestionsNote={suggestionsNote}
           />
         </div>
 

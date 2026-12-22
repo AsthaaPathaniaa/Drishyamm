@@ -1001,8 +1001,26 @@ function RegisterFaceDialog({ open, onOpenChange, initialName = '' }) {
       fd.append('name', name.trim());
       fd.append('file', file);
       const r = await fetch(`${AI_BASE}/upload`, { method: 'POST', body: fd });
-      setResult(r.ok ? 'ok' : 'fail');
-      if (r.ok) { setName(''); setFile(null); if (fileRef.current) fileRef.current.value = ''; }
+      if (r.ok) {
+        setResult('ok');
+        setName(''); setFile(null); if (fileRef.current) fileRef.current.value = '';
+      } else {
+        // Why it was refused, not just that it was. This dialog used to show
+        // "check the AI service is running" for every failure -- including the
+        // one it now gets most often: a person of this name is already
+        // enrolled, which the service refuses rather than quietly adding the
+        // photo to whoever had the name first. Told to check a server, an
+        // operator cannot act on an answer that is about the name they typed.
+        let said = '';
+        try {
+          const body = await r.json();
+          const detail = body?.detail;
+          said = typeof detail === 'string'
+            ? detail
+            : (detail && typeof detail.detail === 'string' ? detail.detail : '');
+        } catch { /* a refusal with no readable body falls back below */ }
+        setResult(said || 'fail');
+      }
     } catch {
       setResult('fail');
     } finally {
@@ -1041,7 +1059,11 @@ function RegisterFaceDialog({ open, onOpenChange, initialName = '' }) {
             />
           </label>
           {result === 'ok' ? <p className="text-caption font-semibold text-success-ink">Face saved. Recognition will pick it up shortly.</p> : null}
-          {result === 'fail' ? <p className="text-caption font-semibold text-danger-ink">Upload failed. Check the AI service is running.</p> : null}
+          {result && result !== 'ok' ? (
+            <p className="text-caption font-semibold text-danger-ink">
+              {result === 'fail' ? 'Upload failed. Check the AI service is running.' : result}
+            </p>
+          ) : null}
           <div className="flex justify-end gap-2 pt-1">
             <button type="button" onClick={() => onOpenChange(false)} className="h-9 rounded-lg border border-line bg-surface px-4 text-small font-semibold text-fg-secondary transition hover:bg-surface-sunken">
               Close

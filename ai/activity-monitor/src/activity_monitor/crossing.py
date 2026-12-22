@@ -58,7 +58,11 @@ class LineCrosser:
         events = []
         for p in people:
             box = p["box"]
+            # Track by the TRACK, not by the name. A name was only ever a stand-in
+            # for an identity here, and the person's real id (when the pipeline
+            # knows it) is carried through to the event instead.
             key = p.get("name") or f'#{p["id"]}'
+            person_id = p.get("person_id")
             self._seen[key] = self._seen.get(key, 0) + 1
             fx = ((box[0] + box[2]) / 2.0) / fw
             fy = box[3] / fh                       # feet = bottom-centre
@@ -72,13 +76,15 @@ class LineCrosser:
             if prev is None or self._seen[key] < self._min_frames:
                 continue
             if prev < 0 and side > 0:              # crossed IN
-                self.inside[key] = {"key": key, "name": p.get("name"), "entered_at": now}
-                events.append({"key": key, "name": p.get("name"), "direction": "in", "ts": now})
+                self.inside[key] = {"key": key, "name": p.get("name"),
+                                    "person_id": person_id, "entered_at": now}
+                events.append({"key": key, "name": p.get("name"), "person_id": person_id,
+                               "direction": "in", "ts": now})
             elif prev > 0 and side < 0:            # crossed OUT
                 ent = self.inside.pop(key, None)
                 dur = (now - ent["entered_at"]) if ent else None
-                events.append({"key": key, "name": p.get("name"), "direction": "out",
-                               "ts": now, "duration_sec": dur})
+                events.append({"key": key, "name": p.get("name"), "person_id": person_id,
+                               "direction": "out", "ts": now, "duration_sec": dur})
         return events
 
     def snapshot(self, now: float) -> dict:

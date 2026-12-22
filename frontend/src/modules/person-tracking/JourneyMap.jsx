@@ -24,6 +24,7 @@ import {
   Clock3,
   Hourglass,
   Download,
+  Lock,
   Loader2,
   Play,
   Radio,
@@ -35,17 +36,16 @@ import {
   UserRound,
 } from 'lucide-react';
 
-import { AI_BASE } from '@/core/config/endpoints';
 import { PageIcon } from '@/core/layout/OperationsPage';
-import { DEMO_FACE_PHOTO, DEMO_SUBJECT_FULL_NAME } from '@/core/demo/demoIdentity';
+import { FAILURE, aiFailure } from '@/core/services/ai-failure';
+import { aiService } from '@/core/services/ai';
 import RoutePlayer from './journey/RoutePlayer';
 import TimeScrubber from './journey/TimeScrubber';
 import RouteHistoryPanel from './journey/RouteHistoryPanel';
 import {
   ORDER, buildNodes, buildTimeAxis, filterHistory, isTruncated, terminalNodes,
 } from './journey/journey-model';
-
-const SAMPLE_CLIP = '/demos/human-detection.mp4';
+import { EMPTY_JOURNEY, normalizeJourney } from './journey/journey-payload';
 
 // The event cap we ask /journey/map for, and the one signal that a journey came
 // back incomplete. The service keeps the OLDEST `limit` events, so a response
@@ -55,42 +55,15 @@ const EVENT_LIMIT = 400;
 
 const ORDER_KEY = 'journey-history-order';
 
-const FALLBACK = {
-  subject: {
-    id: 'sample',
-    full_name: DEMO_SUBJECT_FULL_NAME,
-    external_id: 'Sample journey',
-    role_label: 'Known',
-    department: 'AI Events',
-    photo_url: DEMO_FACE_PHOTO,
-  },
-  summary: {
-    first_seen_label: '10:14 AM',
-    last_seen_label: 'Live now',
-    cameras_visited: 4,
-    total_duration_label: '15 min',
-    events: 4,
-    alerts: 1,
-    search_ms: 0,
-  },
-  // Sample clips are windows into the shared demo reel, so the route plays as
-  // four different shots. If the reel is not deployed the player holds on each
-  // sighting instead and carries on.
-  stops: [
-    { label: 'Main Gate - CAM 01', zone: 'Entry', first_seen_at: '2026-05-08T10:14:00Z', last_seen_at: '2026-05-08T10:14:34Z', duration_sec: 34, note: 'First seen at campus entry', type: 'start', x: 14, y: 70, clip_url: SAMPLE_CLIP, clip_start_sec: 0, clip_end_sec: 6 },
-    { label: 'Reception - CAM 04', zone: 'Public Area', first_seen_at: '2026-05-08T10:18:00Z', last_seen_at: '2026-05-08T10:20:00Z', duration_sec: 120, note: 'Moved through reception', type: 'normal', x: 34, y: 54, clip_url: SAMPLE_CLIP, clip_start_sec: 6, clip_end_sec: 12 },
-    { label: 'Office Floor - CAM 09', zone: 'Staff Area', first_seen_at: '2026-05-08T10:22:00Z', last_seen_at: '2026-05-08T10:27:00Z', duration_sec: 300, note: 'Waited near meeting room', type: 'normal', x: 56, y: 36, clip_url: SAMPLE_CLIP, clip_start_sec: 12, clip_end_sec: 18 },
-    { label: 'Server Room - CAM 12', zone: 'Restricted', first_seen_at: '2026-05-08T10:29:00Z', last_seen_at: '2026-05-08T10:29:00Z', duration_sec: 0, note: 'Restricted area entry', type: 'alert', x: 78, y: 48, clip_url: SAMPLE_CLIP, clip_start_sec: 18, clip_end_sec: 24 },
-  ],
-  timeline: [],
-};
-
 export default function JourneyMap() {
   const [params, setParams] = useSearchParams();
   const [search, setSearch] = useState(params.get('q') || '');
-  const [payload, setPayload] = useState(FALLBACK);
+  const [payload, setPayload] = useState(EMPTY_JOURNEY);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // Which kind of failure, so the chip and the banner do not describe a 403 as
+  // an outage. See core/services/ai-failure.js.
+  const [errorKind, setErrorKind] = useState('');
 
   // ── The two pieces of shared state, and only two ────────────────────────
   // `cursorMs` is the single idea of "now" -- the canvas and the history panel
@@ -173,25 +146,32 @@ export default function JourneyMap() {
     async function loadJourney() {
       setLoading(true);
       setError('');
+      setErrorKind('');
       try {
-        const url = new URL('/journey/map', AI_BASE);
-        if (personId) url.searchParams.set('person_id', personId);
-        if (cameraId && trackId) {
-          url.searchParams.set('camera_id', cameraId);
-          url.searchParams.set('track_id', trackId);
-        }
-        if (!personId && query) url.searchParams.set('q', query);
-        url.searchParams.set('since_hours', '168');
-        url.searchParams.set('limit', String(EVENT_LIMIT));
-
-        const response = await fetch(url, { signal: controller.signal });
-        if (!response.ok) throw new Error(`Journey failed (${response.status})`);
-        const data = await response.json();
+        // Through the backend, which attaches this organisation's AI token.
+        // Called straight at smart-cam-ai this request carried no login, so the
+        // AI could not scope the route to the organisation asking for it — and
+        // in production, where AI_BASE is the relative `/ai`, `new URL` threw
+        // before any request left the page.
+        const data = await aiService.journeyMap(
+          {
+            ...(personId ? { person_id: personId } : {}),
+            ...(cameraId && trackId ? { camera_id: cameraId, track_id: trackId } : {}),
+            ...(!personId && query ? { q: query } : {}),
+            since_hours: 168,
+            limit: EVENT_LIMIT,
+          },
+          { signal: controller.signal },
+        );
         setPayload(normalizeJourney(data));
       } catch (err) {
-        if (err.name === 'AbortError') return;
-        setError('Journey service is not reachable. Showing sample route.');
-        setPayload(FALLBACK);
+        const failure = aiFailure(err, 'Journey service is not reachable right now.');
+        if (failure.kind === FAILURE.ABORTED) return;
+        setError(failure.message);
+        setErrorKind(failure.kind);
+        // No sample route. A made-up chain of stops on this page is read as
+        // real movement by whoever is looking at it.
+        setPayload(EMPTY_JOURNEY);
       } finally {
         setLoading(false);
       }
@@ -298,13 +278,29 @@ export default function JourneyMap() {
               <div className="flex min-w-0 items-center gap-2.5">
                 <h1 className="truncate text-xl font-bold leading-tight tracking-tight text-fg">Where they went</h1>
                 {(loading || error) && (
+                  /* The chip used to read "Sample route" — which was true of
+                     what the page then drew, and is the last thing a route
+                     should ever be. It now names the failure, and the banner
+                     below carries the sentence. */
                   <span
-                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${error ? 'border-warning-line bg-warning-soft text-warning-ink' : 'border-info-line bg-info-soft text-info-ink'}`}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
+                      !error
+                        ? 'border-info-line bg-info-soft text-info-ink'
+                        : errorKind === FAILURE.ACCESS
+                          ? 'border-danger-line bg-danger-soft text-danger-ink'
+                          : 'border-warning-line bg-warning-soft text-warning-ink'
+                    }`}
                     role={error ? 'alert' : undefined}
                     title={error || 'Loading latest journey data'}
                   >
-                    {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-                    {loading ? 'Loading' : 'Sample route'}
+                    {loading
+                      ? <Loader2 className="h-3 w-3 animate-spin" />
+                      : errorKind === FAILURE.ACCESS
+                        ? <Lock className="h-3 w-3" />
+                        : <RefreshCw className="h-3 w-3" />}
+                    {loading
+                      ? 'Loading'
+                      : errorKind === FAILURE.ACCESS ? 'No access' : 'No route loaded'}
                   </span>
                 )}
               </div>
@@ -357,7 +353,11 @@ export default function JourneyMap() {
           <div className="flex min-w-0 items-center gap-2.5">
             <SubjectFace subject={subject} />
             <h2 className="truncate text-sm font-semibold leading-tight text-fg sm:text-base">{subject?.full_name || 'Unknown person'}</h2>
-            {payload.summary?.alerts ? (
+            {/* "No alert" is a finding about a route, so it needs a route to be
+                about. With no journey loaded there is nothing to clear anybody
+                of, and a green tick on a failed call is the same false
+                reassurance the sample route was. */}
+            {!hasJourney ? null : payload.summary?.alerts ? (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-danger-line bg-danger-soft px-2.5 py-0.5 text-xs font-medium leading-normal text-danger-ink">
                 <AlertTriangle className="h-3 w-3" />
                 Restricted area entry
@@ -409,6 +409,27 @@ export default function JourneyMap() {
              card: without this line, a partial route reads as a complete one
              and "last seen" reads as the truth. Remove once /journey/map
              orders newest-first before applying the limit. */}
+        {error ? (
+          <div
+            className={`flex shrink-0 items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-snug ${
+              errorKind === FAILURE.ACCESS
+                ? 'border-danger-line bg-danger-soft text-danger-ink'
+                : 'border-warning-line bg-warning-soft text-warning-ink'
+            }`}
+            role="alert"
+          >
+            {errorKind === FAILURE.ACCESS
+              ? <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              : <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
+            <span>
+              <strong className="font-semibold">{error}</strong>{' '}
+              {errorKind === FAILURE.ACCESS
+                ? 'Journey mapping is not switched on for this account, or your session has ended. Ask an administrator to turn it on, or sign in again.'
+                : 'No route is shown below — this page will not stand in a sample route for one it could not load.'}
+            </span>
+          </div>
+        ) : null}
+
         {truncated ? (
           <div
             className="flex shrink-0 items-start gap-2 rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-xs leading-snug text-warning-ink"
@@ -495,17 +516,6 @@ export default function JourneyMap() {
       </div>
     </div>
   );
-}
-
-function normalizeJourney(data) {
-  return {
-    ...FALLBACK,
-    ...data,
-    subject: data.subject || FALLBACK.subject,
-    summary: { ...FALLBACK.summary, ...(data.summary || {}) },
-    stops: Array.isArray(data.stops) ? data.stops : [],
-    timeline: Array.isArray(data.timeline) ? data.timeline : [],
-  };
 }
 
 function diffSeconds(fromIso, toIso) {

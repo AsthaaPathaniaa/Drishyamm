@@ -9,6 +9,7 @@ router.use(authenticate);
 router.use(requireFeature('headcount')); // rooms are part of Head Count & Flow
 
 router.get('/live', c.liveOccupancy);   // before /:id so it isn't captured
+router.get('/unassigned', c.unassignedCameras);  // likewise: a literal, not an id
 router.get('/', c.listSpaces);
 router.post('/', c.createSpace);
 router.put('/:id', c.updateSpace);

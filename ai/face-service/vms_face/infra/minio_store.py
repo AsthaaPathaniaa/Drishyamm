@@ -78,6 +78,27 @@ class ObjectStore:
         except S3Error:
             return False
 
+    def remove_bytes(self, bucket: str, key: str) -> bool:
+        """Delete one object. True when it is gone, False when the store
+        refused -- the caller decides whether that is fatal.
+
+        Named `remove_bytes` to sit beside put_bytes/get_bytes rather than
+        shadowing minio's own `remove_object`, and added because deleting ONE
+        photo previously had no path at all: the only delete in this file's
+        callers reached past the wrapper into `objects._client`, so every new
+        caller would have had to copy that reach.
+        """
+        try:
+            self._client.remove_object(bucket, key)
+            return True
+        except S3Error as e:
+            # Already absent is success as far as the caller is concerned: the
+            # object they asked to be rid of is not there.
+            if getattr(e, "code", "") in ("NoSuchKey", "NoSuchBucket"):
+                return True
+            log.warning("object delete failed", bucket=bucket, key=key, err=str(e))
+            return False
+
     @staticmethod
     def parse_s3_uri(uri: str) -> tuple[str | None, str | None]:
         """s3://bucket/key → (bucket, key); (None, None) when not an s3 uri."""

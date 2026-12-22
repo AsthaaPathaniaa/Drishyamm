@@ -71,6 +71,52 @@ function isPersonSubject(evt) {
   return Boolean(p.personId) && !/^zone:/i.test(String(p.personId)) && !p.zoneName;
 }
 
+/**
+ * Which list the person was actually on — "Watchlist" or "Blacklist".
+ *
+ * The printed report is the copy that leaves the building, and until now it
+ * said "Watchlist" for every flagged person, whatever level they were on. The
+ * screen and the notifications learned the difference when watch levels
+ * shipped; this file did not, so a handed-over PDF contradicted the alert it
+ * was printed from.
+ *
+ * A MISSING level reads as Blacklist, the same way it does in alertEngine: an
+ * alert with no level was raised before levels existed, and every one of those
+ * was a blacklist hit. `role` is still read because rows written before
+ * migration 0010 carry the level there, under the old name.
+ *
+ * Takes the PAYLOAD, not the event — that is what eventDetail already has in
+ * hand. An event is accepted too, so passing the wrong one of the two cannot
+ * quietly downgrade a blacklist subject to the default.
+ */
+/**
+ * Was this event's subject on a list at all?
+ *
+ * The trigger for the suffix, kept beside the name it chooses so the two
+ * cannot drift apart. It reads the LEVEL first and the role only as a
+ * fallback: since watch levels were split out of the category, a person can
+ * be STAFF and watchlisted at once, and a trigger that only knew roles would
+ * print nothing for exactly the people the split was built for.
+ *
+ * `kind === 'alert'` stays as the last resort for events written before
+ * levels existed.
+ */
+function isWatched(payloadOrEvent) {
+  const p = payloadOrEvent?.payload && typeof payloadOrEvent.payload === 'object'
+    ? payloadOrEvent.payload
+    : (payloadOrEvent || {});
+  const level = String(p.watchLevel || p.watch_level || p.role || '').toLowerCase();
+  return level === 'blacklist' || level === 'watchlist' || p.kind === 'alert';
+}
+
+function watchListName(payloadOrEvent) {
+  const p = payloadOrEvent?.payload && typeof payloadOrEvent.payload === 'object'
+    ? payloadOrEvent.payload
+    : (payloadOrEvent || {});
+  const level = String(p.watchLevel || p.watch_level || p.role || '').toLowerCase();
+  return level === 'watchlist' ? 'Watchlist' : 'Blacklist';
+}
+
 /** The one-line "what exactly" under the event type: which zone, who, how many. */
 function eventDetail(evt) {
   const p = evt?.payload && typeof evt.payload === 'object' ? evt.payload : {};
@@ -79,7 +125,9 @@ function eventDetail(evt) {
   const bits = [];
   if (p.zoneName) bits.push(`Zone: ${p.zoneName}`);
   if (subject) {
-    bits.push(person && (p.role === 'blacklist' || p.kind === 'alert') ? `${subject} · Watchlist` : subject);
+    bits.push(person && isWatched(p)
+      ? `${subject} · ${watchListName(p)}`
+      : subject);
   } else if (p.kind === 'unknown') {
     bits.push('Face not enrolled');
   }
@@ -182,6 +230,7 @@ const pct = (v) => (v == null || Number.isNaN(Number(v)) ? null
   : `${Math.round(Number(v) <= 1 ? Number(v) * 100 : Number(v))}%`);
 
 module.exports = {
-  EVENT_LABELS, eventLabel, eventDetail, isFaceEvent, isPersonSubject, SEVERITY, severityOf, reportCode,
+  EVENT_LABELS, eventLabel, eventDetail, isWatched, watchListName, isFaceEvent, isPersonSubject,
+  SEVERITY, severityOf, reportCode,
   offsetMinutes, localParts, fmtDate, fmtTime, fmtDateTime, fmtPeriod, fmtOsd, tzLabel, nf, pct,
 };

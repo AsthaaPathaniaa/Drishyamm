@@ -40,7 +40,7 @@ function CameraLegend({ cameras }) {
           <span className={`h-2.5 w-2.5 flex-none rounded-sm ${seriesClass(c.colorIndex)}`} aria-hidden />
           <span className="font-medium text-fg">{stayLabel(c)}</span>
           <span className="text-fg-muted">
-            {c.stays} stay{c.stays === 1 ? '' : 's'} · {secondsToHuman(c.seenSec)}
+            {c.stays} appearance{c.stays === 1 ? '' : 's'} · {secondsToHuman(c.seenSec)}
           </span>
           {c.site === NO_SITE && <span className="text-fg-subtle">· no camera group</span>}
         </li>
@@ -68,12 +68,12 @@ function DayLevel({ day, onOpen, resolveCover, onPlayDay, stitching }) {
   const stays = day.blocks.length;
   const first = new Date(day.blocks[0].startMs).toISOString();
   const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
-  // Said on the header, because the times alone cannot say it: a stay listed
-  // as ending 00:20 under Monday ended on Tuesday, and one starting 00:00 is
-  // the middle of a visit, not an arrival.
+  // Said on the header, because the times alone cannot say it: an appearance
+  // listed as ending 00:20 under Monday ended on Tuesday, and one starting
+  // 00:00 is the middle of a visit, not an arrival.
   const crossing = [
-    day.continuesFromPreviousDay && 'a stay carries on from the day before',
-    day.continuesIntoNextDay && 'a stay runs past midnight',
+    day.continuesFromPreviousDay && 'an appearance carries on from the day before',
+    day.continuesIntoNextDay && 'an appearance runs past midnight',
   ].filter(Boolean).join(' · ');
 
   return (
@@ -83,7 +83,7 @@ function DayLevel({ day, onOpen, resolveCover, onPlayDay, stitching }) {
           <CalendarDays size={16} className="flex-none text-brand" /> {shortDay(day.startMs)}
         </SheetTitle>
         <SheetDescription className="mt-1">
-          {stays} stay{stays === 1 ? '' : 's'} · {day.cameras.length} camera
+          {stays} appearance{stays === 1 ? '' : 's'} · {day.cameras.length} camera
           {day.cameras.length === 1 ? '' : 's'} · {secondsToHuman(day.seenSec)} seen ·{' '}
           {shortTime(first)} to {shortTime(last)}
         </SheetDescription>
@@ -111,7 +111,7 @@ function DayLevel({ day, onOpen, resolveCover, onPlayDay, stitching }) {
           <Film size={15} /> {stitching ? 'Rendering a clip…' : 'Play this whole day'}
         </button>
         <p className="text-caption text-fg-subtle">
-          Every stay of this day, in order, as one clip.
+          Every appearance of this day, in order, as one clip.
         </p>
       </div>
     </>

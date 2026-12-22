@@ -158,8 +158,12 @@ const FEATURE_GROUPS = Object.freeze([
   },
   {
     id: 'vehicles', label: 'Vehicles', ai: true,
-    items: [{ key: 'anpr', label: 'Vehicles (ANPR)', note: 'All vehicle tabs', demo: true,
-      description: 'Customer sees “Number plates”: plate reads, vehicle search, outside vehicles. Demo: sample data, off until switched on here.' }],
+    items: [
+      { key: 'anpr', label: 'Vehicles (ANPR)', note: 'All vehicle tabs', demo: true,
+        description: 'Customer sees “Number plates”: plate reads, vehicle search, outside vehicles. Demo: sample data, off until switched on here.' },
+      { key: 'parking', label: 'Smart parking', demo: true,
+        description: 'Customer sees “Smart parking”: live 3D car park, violation tickets with evidence, gate plate reads, AI insights, send to client. Demo: sample data, off until switched on here.' },
+    ],
   },
   {
     id: 'feed', label: 'Live feed', ai: true,

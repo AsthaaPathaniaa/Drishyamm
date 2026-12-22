@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
+  ChevronDown,
   Clock3,
   Filter,
   X,
   HelpCircle,
   Loader2,
+  Lock,
   MapPin,
   Radio,
   RefreshCw,
@@ -21,8 +23,14 @@ import {
   Video,
 } from 'lucide-react';
 
-import { AI_BASE } from '@/core/config/endpoints';
 import { OperationsPage, PageHeader, PageContent } from '@/core/layout/OperationsPage';
+import { FAILURE, aiFailure } from '@/core/services/ai-failure';
+import { aiService } from '@/core/services/ai';
+import { watchBadge } from './known-people';
+// Paging: what to ask for, and how the pages combine without the list jumping.
+import {
+  PAGE_SIZE, canLoadMore, mergePeople, nextWindow, pageWindows, remaining,
+} from './person-page';
 import WebRTCStream from '@/core/players/WebRTCStream';
 import { HeaderInfo } from '@/core/ui/header-info';
 import { MetricCard } from '@/core/ui/metric-card';
@@ -35,13 +43,56 @@ import { MetricCard } from '@/core/ui/metric-card';
 // state + error banner instead — never fake data while live data is what
 // the operator is asking for.
 
+// The chips above the results. Two different questions sit in one strip
+// because they read as one to the operator -- but they are not the same
+// question, and the API is asked differently for each:
+//
+//   a CATEGORY  ("who is staff")      -> role=staff
+//   a WATCH LEVEL ("who is flagged")  -> watch_level=watchlist
+//
+// Being watched is not a category. A flagged member of staff is staff AND on a
+// list, so they appear under both chips; before watch levels existed, flagging
+// them overwrote the fact that they were staff and they disappeared from
+// "Staff" entirely.
 const ROLE_FILTERS = [
   { label: 'All', value: '' },
   { label: 'Students', value: 'student' },
   { label: 'Staff', value: 'staff' },
   { label: 'Faculty', value: 'faculty' },
+  { label: 'Security', value: 'security' },
   { label: 'Visitors', value: 'visitor' },
+  { label: 'Not set', value: 'unknown' },
+  { label: 'Watchlist', value: 'watch:watchlist', tone: 'warning' },
+  { label: 'Blacklist', value: 'watch:blacklist', tone: 'danger' },
 ];
+
+/**
+ * The amber or red badge beside a flagged person's name.
+ *
+ * Drawn from the same rule as the Known people page (watchBadge in
+ * known-people.js) so one person cannot read as watchlisted on one screen and
+ * as nothing on the other. Amber is "keep an eye out", red is "act" -- before
+ * watch levels there was one colour and one word for both.
+ */
+function WatchBadge({ level, className = '' }) {
+  const badge = watchBadge(level);
+  if (!badge) return null;
+  const tone = badge.tone === 'danger'
+    ? 'border-danger-line bg-danger-soft text-danger-ink'
+    : 'border-warning-line bg-warning-soft text-warning-ink';
+  return (
+    <span className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-xs font-semibold leading-normal ${tone} ${className}`}>
+      {badge.label}
+    </span>
+  );
+}
+
+/** The chip's value as the query the API understands. */
+function filterParams(value) {
+  if (!value) return {};
+  if (value.startsWith('watch:')) return { watch_level: value.slice(6) };
+  return { role: value };
+}
 
 const statusMeta = {
   live: {
@@ -81,6 +132,11 @@ export default function PersonnelSearch() {
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // WHY the search failed, not just that it did. A 403 and an outage read as
+  // the same red banner otherwise, and the empty state below then tells an
+  // operator whose account simply lacks the feature that the service is
+  // offline — so they wait for a service that is already up.
+  const [errorKind, setErrorKind] = useState('');
   // Which row the operator has actually clicked. Drives the right-hand
   // "Selected Person" panel and the Live button there. Without this, the
   // panel was hard-coded to people[0] — clicking Live on anyone always
@@ -91,50 +147,102 @@ export default function PersonnelSearch() {
   // same panel as a slide-over instead of silently doing nothing.
   const [detailOpen, setDetailOpen] = useState(false);
 
-  // Shared fetch — used by both the debounced search effect and the
-  // real-time polling effect below. `silent=true` suppresses the spinner
-  // so the grid doesn't flash on every poll tick.
-  const runSearch = useCallback(async ({ silent = false, signal } = {}) => {
+  const [loadingMore, setLoadingMore] = useState(false);
+  // How many pages are loaded. The 5-second refresh re-reads ALL of them, so
+  // expanding the list to 150 and then standing still does not snap it back
+  // to 50 under the operator's cursor a tick later.
+  //
+  // A ref, not state: nothing renders the page COUNT — the button is decided
+  // by how many people are on screen against the total — and as state it would
+  // tear down and restart the poll interval on every Load more, so the tick
+  // after one always came late.
+  const pagesRef = useRef(1);
+  // Bumped whenever the search itself changes. A reply that was in flight when
+  // the operator typed another letter belongs to the previous question, and
+  // must not land on the new one's list.
+  const searchGen = useRef(0);
+
+  // One request per page window, as `pageWindows`/`nextWindow` describe them.
+  // Returns the pages' items joined and de-duplicated, or throws.
+  const fetchWindows = useCallback(async (windows, signal) => {
+    const base = {
+      ...(query.trim() ? { q: query.trim() } : {}),
+      ...filterParams(role),
+    };
+    // Through the backend, which attaches this organisation's AI token. The
+    // page used to call smart-cam-ai directly with `new URL(path, AI_BASE)`
+    // and no login at all: the AI could not tell which organisation was
+    // asking, and in production — where AI_BASE is the relative `/ai` —
+    // `new URL` threw before a request was ever sent, so the page showed
+    // "not reachable" for a service that was running fine.
+    //
+    // In parallel: the windows are independent reads, and a long list
+    // refreshing three pages one after another would take three round trips
+    // of the five seconds it has before the next tick.
+    const payloads = await Promise.all(
+      windows.map((w) => aiService.searchPersonnel({ ...base, ...w }, { signal })),
+    );
+    const lists = payloads.map((p) => (Array.isArray(p.items) ? p.items.map(mapApiPerson) : []));
+    const last = payloads[payloads.length - 1] || {};
+    const items = mergePeople(...lists);
+    return { items, stats: last.stats || null, total: Number(last.total ?? items.length) };
+  }, [query, role]);
+
+  // Shared fetch — used by the debounced search effect and the polling effect
+  // below. `silent=true` suppresses the spinner so the grid doesn't flash on
+  // every poll tick.
+  const runSearch = useCallback(async ({ silent = false, signal, pageCount } = {}) => {
+    const gen = searchGen.current;
     if (!silent) setLoading(true);
     setError('');
+    setErrorKind('');
     try {
-      const url = new URL('/personnel/search', AI_BASE);
-      if (query.trim()) url.searchParams.set('q', query.trim());
-      if (role) url.searchParams.set('role', role);
-      url.searchParams.set('limit', '50');
-
-      const response = await fetch(url, { signal });
-      if (!response.ok) throw new Error(`Search failed (${response.status})`);
-      const payload = await response.json();
-      const nextPeople = Array.isArray(payload.items) ? payload.items.map(mapApiPerson) : [];
-      setPeople(nextPeople);
-      setStats(payload.stats || null);
-      setTotal(Number(payload.total || nextPeople.length));
+      const { items, stats: nextStats, total: nextTotal } =
+        await fetchWindows(pageWindows(pageCount ?? pagesRef.current), signal);
+      // The search moved on while this was in flight. Dropping the reply is
+      // the whole point of the generation: applying it would show results for
+      // a query that is no longer in the box.
+      if (gen !== searchGen.current) return;
+      setPeople(items);
+      setStats(nextStats);
+      setTotal(nextTotal);
     } catch (err) {
-      if (err.name === 'AbortError') return;
+      const failure = aiFailure(err, 'AI search service is not reachable right now. Retrying every 5s.');
+      if (failure.kind === FAILURE.ABORTED) return;
+      if (gen !== searchGen.current) return;
       if (silent) {
         // Polling failures are transient — keep the previous data on screen
-        // instead of dropping the user back to fallback samples mid-session.
+        // instead of dropping the user back to an empty grid mid-session.
+        // That now includes the pages they loaded by hand: a blip must not
+        // cost them the Load more they already clicked.
         return;
       }
       // No fake fallback rows here — see the comment near the top of this
       // file. Operators reading "Server Room - CAM 12" while the AI is down
       // is worse than reading "AI search service is not reachable" and
       // seeing the empty state.
-      setError('AI search service is not reachable right now. Retrying every 5s.');
+      setError(failure.message);
+      setErrorKind(failure.kind);
       setPeople([]);
       setStats(null);
       setTotal(0);
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [query, role]);
+  }, [fetchWindows]);
 
   // Debounced search — fires 280 ms after the user stops typing.
+  //
+  // Back to page one, every time. An offset belongs to the search that
+  // produced it: kept across a change of query or role, "offset 100" asks for
+  // the hundredth match of a search that may have twelve, and the list comes
+  // back empty with nothing on screen to explain it.
   useEffect(() => {
+    searchGen.current += 1;
+    pagesRef.current = 1;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      runSearch({ silent: false, signal: controller.signal });
+      runSearch({ silent: false, signal: controller.signal, pageCount: 1 });
     }, 280);
     return () => {
       window.clearTimeout(timer);
@@ -146,6 +254,9 @@ export default function PersonnelSearch() {
   // people, fresh sightings, and updated "last seen at" labels show up
   // without the operator needing to refresh or re-type. Silent so the
   // results grid doesn't flicker on each tick.
+  //
+  // It reads `pagesRef`, not `pages`, so a Load more does not restart the
+  // interval — and so the tick after one always covers the new page.
   useEffect(() => {
     const controller = new AbortController();
     const tick = () => runSearch({ silent: true, signal: controller.signal });
@@ -155,6 +266,44 @@ export default function PersonnelSearch() {
       controller.abort();
     };
   }, [runSearch]);
+
+  // Load more — one extra page, appended. Only the NEW page is fetched: the
+  // rows already on screen are not re-read, so nothing above the operator's
+  // position moves while they are reading it.
+  const loadMore = useCallback(async () => {
+    if (loadingMore) return;
+    const gen = searchGen.current;
+    setLoadingMore(true);
+    try {
+      const { items, stats: nextStats, total: nextTotal } =
+        await fetchWindows([nextWindow(pagesRef.current)]);
+      if (gen !== searchGen.current) return;
+      // Counted from the page that came back, not from the click: a page that
+      // returned nothing (everyone past the offset was removed between the
+      // two reads) must not leave the button offering a page that is not there.
+      if (items.length) {
+        pagesRef.current += 1;
+        setPeople((prev) => mergePeople(prev, items));
+      }
+      setStats(nextStats);
+      setTotal(nextTotal);
+    } catch (err) {
+      const failure = aiFailure(err, 'AI search service is not reachable right now. Retrying every 5s.');
+      if (failure.kind === FAILURE.ABORTED) return;
+      if (gen !== searchGen.current) return;
+      // The rows already loaded stay. Only the attempt to add more failed, and
+      // that is what the message says.
+      setError(failure.kind === FAILURE.ACCESS
+        ? failure.message
+        : 'Could not load more people just now. The list below is what loaded.');
+      setErrorKind(failure.kind);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [fetchWindows, loadingMore]);
+
+  const moreToLoad = canLoadMore(total, people.length);
+  const stillToCome = remaining(total, people.length);
 
   // Default to the top row until the operator picks someone; once they
   // click a row, keep showing THAT person — even after the 5-second poll
@@ -181,6 +330,33 @@ export default function PersonnelSearch() {
       { label: 'Last result in', value: s.search_ms ? `${fmtNumber(s.search_ms, 0)} ms` : 'Ready', sub: 'How fast we found these people', Icon: CheckCircle2, tone: 'brand' },
     ];
   }, [people, stats, total]);
+
+  // The empty grid means three different things and must say which. Telling an
+  // operator whose account has person search switched off that the service is
+  // offline sends them to wait for an outage that is not happening; no link is
+  // offered with it because the switch lives in the admin console, which they
+  // cannot open — a control they cannot reach is not a fix.
+  const emptyState = useMemo(() => {
+    if (errorKind === FAILURE.ACCESS) {
+      return {
+        title: 'You do not have access to this',
+        body: 'Person search is not switched on for this account, or your session has ended. Ask an administrator to turn it on, or sign in again.',
+      };
+    }
+    if (errorKind === FAILURE.UNREACHABLE) {
+      return {
+        title: 'Live data unavailable',
+        body: 'The AI search service is offline. We will not show sample data here while real data is what you are asking for.',
+      };
+    }
+    if (errorKind === FAILURE.FAILED) {
+      return { title: 'That search was refused', body: error };
+    }
+    return {
+      title: 'No matching person found',
+      body: 'Try a shorter name, employee ID, roll number, or another role filter.',
+    };
+  }, [error, errorKind]);
 
   return (
     <OperationsPage>
@@ -229,20 +405,31 @@ export default function PersonnelSearch() {
                 />
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {ROLE_FILTERS.map((filter) => (
-                  <button
-                    className={`rounded-full border px-3 py-1.5 text-small font-semibold transition ${
-                      role === filter.value
-                        ? 'border-brand bg-brand text-white shadow-sm'
-                        : 'border-line bg-surface text-fg-secondary hover:bg-surface-sunken'
-                    }`}
-                    key={filter.label}
-                    onClick={() => setRole(filter.value)}
-                    type="button"
-                  >
-                    {filter.label}
-                  </button>
-                ))}
+                {ROLE_FILTERS.map((filter) => {
+                  const active = role === filter.value;
+                  // The two watch chips carry their own colour when active, so
+                  // the strip says which KIND of filter is on without reading
+                  // the words -- and the colours are the same amber and red the
+                  // badges on the rows use.
+                  const activeTone = filter.tone === 'danger'
+                    ? 'border-danger bg-danger text-white shadow-sm'
+                    : filter.tone === 'warning'
+                      ? 'border-warning bg-warning text-white shadow-sm'
+                      : 'border-brand bg-brand text-white shadow-sm';
+                  return (
+                    <button
+                      aria-pressed={active}
+                      className={`rounded-full border px-3 py-1.5 text-small font-semibold transition ${
+                        active ? activeTone : 'border-line bg-surface text-fg-secondary hover:bg-surface-sunken'
+                      }`}
+                      key={filter.label}
+                      onClick={() => setRole(filter.value)}
+                      type="button"
+                    >
+                      {filter.label}
+                    </button>
+                  );
+                })}
 
                 {/* The tip was a permanent two-line banner restating advice you
                     need once. On hover (and on focus, so it is not mouse-only)
@@ -256,8 +443,20 @@ export default function PersonnelSearch() {
               </div>
 
               {error ? (
-                <div className="flex items-center gap-2 rounded-xl border border-warning-line bg-warning-soft px-3 py-2 text-small font-semibold text-warning-ink" role="alert">
-                  <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                /* An access refusal is not an outage: no spinning retry icon,
+                   and the lock rather than the refresh arrow, because nothing
+                   about waiting will clear it. */
+                <div
+                  className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-small font-semibold ${
+                    errorKind === FAILURE.ACCESS
+                      ? 'border-danger-line bg-danger-soft text-danger-ink'
+                      : 'border-warning-line bg-warning-soft text-warning-ink'
+                  }`}
+                  role="alert"
+                >
+                  {errorKind === FAILURE.ACCESS
+                    ? <Lock className="h-3.5 w-3.5 shrink-0" />
+                    : <RefreshCw className="h-3.5 w-3.5 shrink-0" />}
                   {error}
                 </div>
               ) : null}
@@ -269,7 +468,15 @@ export default function PersonnelSearch() {
                   className="inline-flex min-w-0 items-center gap-2 text-body font-semibold text-fg"
                 >
                   {loading ? <Loader2 className="h-4 w-4 shrink-0 animate-spin text-fg-muted" /> : <Filter className="h-4 w-4 shrink-0 text-fg-muted" />}
-                  {loading ? 'Searching' : `${fmtNumber(total)} result${total === 1 ? '' : 's'}`}
+                  {/* While part of the list is still unloaded, say BOTH
+                      numbers. "120 results" above 50 rows reads as 70 people
+                      the search could not find — which is what the page
+                      looked like before there was anything to click. */}
+                  {loading
+                    ? 'Searching'
+                    : moreToLoad
+                      ? `${fmtNumber(people.length)} of ${fmtNumber(total)} shown`
+                      : `${fmtNumber(total)} result${total === 1 ? '' : 's'}`}
                 </span>
                 <div className="ml-auto flex flex-wrap items-center gap-2">
                   <Link
@@ -295,18 +502,44 @@ export default function PersonnelSearch() {
                         onSelect={() => { setSelectedId(person.id); setDetailOpen(true); }}
                       />
                     ))}
+
+                    {/* At the END of the list, so it moves down as the list
+                        grows and the rows already read stay where they were.
+                        It says how many are left rather than just "Load more":
+                        the one thing to know before clicking is whether this
+                        is the last page or the first of six. */}
+                    {moreToLoad ? (
+                      <button
+                        className="mt-1 inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-line bg-surface text-body font-semibold text-fg-secondary transition hover:bg-surface-sunken disabled:cursor-wait disabled:opacity-70"
+                        disabled={loadingMore}
+                        onClick={loadMore}
+                        type="button"
+                      >
+                        {loadingMore
+                          ? <Loader2 className="h-4 w-4 animate-spin" />
+                          : <ChevronDown className="h-4 w-4" strokeWidth={2.5} />}
+                        {loadingMore
+                          ? 'Loading'
+                          : `Load ${fmtNumber(Math.min(stillToCome, PAGE_SIZE))} more`}
+                        {!loadingMore && stillToCome > PAGE_SIZE ? (
+                          <span className="text-small font-medium text-fg-subtle">
+                            {fmtNumber(stillToCome)} left
+                          </span>
+                        ) : null}
+                      </button>
+                    ) : null}
                   </div>
                 ) : (
                   <div className="flex min-h-[250px] items-center justify-center rounded-2xl border border-dashed border-line bg-surface-sunken p-6 text-center">
                     <div>
-                      <Search className="mx-auto h-8 w-8 text-fg-subtle" />
+                      {errorKind === FAILURE.ACCESS
+                        ? <Lock className="mx-auto h-8 w-8 text-fg-subtle" />
+                        : <Search className="mx-auto h-8 w-8 text-fg-subtle" />}
                       <h3 className="mt-3 text-sm font-semibold text-fg sm:text-base">
-                        {error ? 'Live data unavailable' : 'No matching person found'}
+                        {emptyState.title}
                       </h3>
                       <p className="mt-1 max-w-sm text-body text-fg-muted">
-                        {error
-                          ? 'The AI search service is offline. We will not show sample data here while real data is what you are asking for.'
-                          : 'Try a shorter name, employee ID, roll number, or another role filter.'}
+                        {emptyState.body}
                       </p>
                     </div>
                   </div>
@@ -384,6 +617,7 @@ function SelectedPersonPanel({ selected, onClose }) {
               <span className="text-fg-subtle"> · </span>
               {selected.group ? `${selected.role} · ${selected.group}` : selected.role}
             </p>
+            <WatchBadge className="mt-1.5" level={selected.watchLevel} />
           </div>
           {/* Only rendered in the drawer, where there is no other way out. */}
           {onClose ? (
@@ -615,6 +849,10 @@ function PersonRow({ person, isSelected, onSelect }) {
             {person.group ? `${person.role} · ${person.group}` : person.role}
           </p>
 
+          {/* Beside the category, never instead of it: the whole point of the
+              split is that a watched person still has a category. */}
+          <WatchBadge className="mt-1.5" level={person.watchLevel} />
+
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <span className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border border-line bg-surface-muted px-1.5 py-0.5 text-xs font-medium text-fg-secondary">
               <MapPin className="h-3 w-3 shrink-0 text-fg-subtle" />
@@ -663,6 +901,13 @@ function mapApiPerson(person) {
   // staff/faculty → "Employee", student → "Student". Avoids the "Unknown -
   // Not assigned" string the UI used to show for every un-tagged person.
   const role = friendlyRole(person.role_label || person.role);
+  // The level the badge is drawn from. A row still carrying the legacy
+  // `blacklist` CATEGORY (migration 0010 has not reached it) is read as
+  // blacklisted, because the cameras are already treating it that way.
+  const rawLevel = String(person.watch_level || 'none').toLowerCase();
+  const watchLevel = rawLevel !== 'none'
+    ? rawLevel
+    : (String(person.role || '').toLowerCase() === 'blacklist' ? 'blacklist' : 'none');
   const group = friendlyText(person.department || person.group) || '';
   const status = normalizeStatus(person.status);
   const similarity = Number(person.similarity);
@@ -679,6 +924,7 @@ function mapApiPerson(person) {
     externalId: person.external_id,
     name,
     role,
+    watchLevel,
     // If the backend didn't assign a department, blank it out so the UI
     // can show role alone instead of "Employee - Not assigned".
     group,
@@ -721,24 +967,36 @@ function friendlyText(value) {
   return text;
 }
 
-// Map backend role enum to user-facing labels. "unknown" is the
-// catch-all the AI service emits when the operator hasn't assigned
-// a role yet; for the typical office VMS that's an Employee.
+// Map the backend's category to a user-facing label.
+//
+// Two of these changed when watch levels arrived:
+//
+//   `unknown` read as "Employee". It is not: it is the AI service's answer for
+//   "nobody has said yet", and showing it as a job title hid every person who
+//   needed filing -- which was everyone enrolled before the category picker
+//   existed. It now says "Not set", the same words the Known people page uses,
+//   so the two pages agree about the same person.
+//
+//   `blacklist` read as "Watchlist". It was a CATEGORY once, which is why
+//   flagging a member of staff erased that they were staff. It is a level now,
+//   shown as a badge beside the category, so a row still carrying the old
+//   value shows no category rather than a wrong one.
 const ROLE_LABELS = {
   student:   'Student',
-  staff:     'Employee',
-  faculty:   'Employee',
+  staff:     'Staff',
+  faculty:   'Faculty',
+  security:  'Security',
   employee:  'Employee',
   visitor:   'Visitor',
   guest:     'Visitor',
   contractor: 'Contractor',
-  blacklist: 'Watchlist',
-  unknown:   'Employee',   // sensible default for office deployments
+  blacklist: 'Not set',
+  unknown:   'Not set',
 };
 function friendlyRole(value) {
   const key = String(value || '').trim().toLowerCase();
   if (ROLE_LABELS[key]) return ROLE_LABELS[key];
-  if (!key) return 'Employee';
+  if (!key) return 'Not set';
   // Title-case anything we don't know about (so a custom role like "vendor"
   // shows as "Vendor", not blank).
   return key[0].toUpperCase() + key.slice(1);

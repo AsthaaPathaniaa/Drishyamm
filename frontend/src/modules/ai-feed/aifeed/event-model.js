@@ -31,6 +31,7 @@
  */
 
 import { aiService } from '@/core/services/ai';
+import { alertWatchName, isWatchlistLevel } from '@/core/services/watch-level';
 
 // ── Categories — the filter tabs ─────────────────────────────────────────────
 export const CATEGORIES = [
@@ -199,12 +200,32 @@ export function normalizeEvent(evt, cameras = {}) {
   const cam = cameras[monitorId] || null;
   const p = evt.payload || {};
 
+  // Which list the recognised person is on. Three spellings are read because
+  // the row reaches this page by three routes (the live socket, the stored
+  // event, and the activity-monitor fold-in) and only one of them nests it
+  // under `payload`.
+  //
+  // A MISSING level reads as Blacklist. Every face alert raised before watch
+  // levels existed was a critical one, so defaulting the other way would
+  // retroactively relabel thousands of rows as the gentler kind.
+  const watchLevel = String(p.watchLevel ?? evt.watchLevel ?? evt.watch_level ?? '').toLowerCase();
+  const isFaceAlert = rawType === 'alert' || rawType === 'person.alert' || rawType === 'activity.watchlist';
+  const watchName = alertWatchName(watchLevel);
+
   // The backend's own grading wins upward only — a detector may escalate a
   // default-info event, never demote a high one.
   const backendSeverity = BACKEND_SEVERITY[String(evt.severity || '').toLowerCase()] || null;
-  const severity = backendSeverity && SEVERITY_RANK[backendSeverity] > SEVERITY_RANK[meta.severity]
-    ? backendSeverity
-    : meta.severity;
+  // The one exception, and the reason the level exists: a WATCHLIST hit is
+  // graded by the service as a warning, and the escalate-only rule above would
+  // pull it straight back up to the registry's `high`. So a watchlist hit —
+  // and only a watchlist hit — is allowed to come in below its registry
+  // default. Anything with no level, or on the blacklist, keeps the old
+  // behaviour and stays red.
+  const severity = isFaceAlert && isWatchlistLevel(watchLevel)
+    ? (backendSeverity || 'medium')
+    : (backendSeverity && SEVERITY_RANK[backendSeverity] > SEVERITY_RANK[meta.severity]
+      ? backendSeverity
+      : meta.severity);
   const tone = SEVERITY_TONE[severity];
 
   const matched = p.matchedName ?? evt.person_name ?? evt.name ?? evt.full_name ?? null;
@@ -247,7 +268,9 @@ export function normalizeEvent(evt, cameras = {}) {
     more: meta.more || null,
     severity,
     tone,
-    title: meta.title,
+    // "Watchlist Match" for everyone was the defect: the registry title cannot
+    // know which list this person is on, only the event can.
+    title: isFaceAlert ? `${watchName} Match` : meta.title,
     detail,
     model: meta.model,
     iconName: meta.iconName,
@@ -260,6 +283,9 @@ export function normalizeEvent(evt, cameras = {}) {
     count,
     confidence,
     zoneName: p.zoneName || p.zone_name || null,
+    // Null for everything that is not an identity alert, so a card can badge
+    // the level without having to re-derive "is this a face alert?".
+    watchLevel: isFaceAlert ? (watchLevel === 'watchlist' ? 'watchlist' : 'blacklist') : null,
     trackId: evt.trackId || evt.track_id || null,
     acknowledged: Boolean(evt.acknowledgedAt),
     raw: evt,

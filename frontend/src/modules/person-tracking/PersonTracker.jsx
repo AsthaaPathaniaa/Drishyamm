@@ -21,6 +21,8 @@ import {
   ChevronRight,
   Clock3,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   Filter,
   Loader2,
@@ -58,6 +60,13 @@ import {
   showsDayView,
 } from './view-mode';
 import { isSearchLanding } from './search-landing';
+// Aliased: this file already has RESULTS_PAGE, a route, and an unsuffixed
+// RESULT beside it reads as the same thing. These four are steps on a rail.
+import {
+  CURRENT, DONE,
+  RENDER as RENDER_STEP, RESULT as RESULT_STEP, REVIEW as REVIEW_STEP, UPLOAD as UPLOAD_STEP,
+  connectorFilled, stepStates,
+} from './step-state';
 import {
   LIVE_WINDOW_OPTIONS,
   LOOK_BACK_OPTIONS,
@@ -81,7 +90,7 @@ import {
   resolveDayRoute,
 } from './day-route';
 import { ConfirmDialog } from '@/core/ui/confirm-dialog';
-import PresenceSummary from './presence/PresenceSummary';
+import PresenceSummary, { AppearanceNote, FIGURES_ID, PresenceLine } from './presence/PresenceSummary';
 import { cameraCoverage, coverageNotice } from './camera-coverage.js';
 import CoverageNotice from './presence/CoverageNotice';
 import DayTimeline from './presence/DayTimeline';
@@ -250,55 +259,115 @@ function openDemoReport(sightings, searchResult, locationOf = () => '') {
 
 // ── Step indicator ─────────────────────────────────────────────────────
 // Shows the operator where they are in the upload → review → render → result
-// flow. Drives off the page's phase state machine.
-const STEPS = [
-  { key: 'upload', label: 'Upload', icon: Upload },
-  { key: 'review', label: 'Review', icon: ScanFace },
-  { key: 'render', label: 'Render', icon: Sparkles },
-  { key: 'result', label: 'Result', icon: VideoIcon },
-];
+// flow. What each step is doing lives in step-state.js, under `node --test`:
+// it used to be four `if`s in here returning an index, and two of its answers
+// were wrong in the same direction — the rail ticked a stage off while the
+// work was still running. See that file's header for both.
+const STEP_ICON = {
+  [UPLOAD_STEP]: Upload,
+  [REVIEW_STEP]: ScanFace,
+  [RENDER_STEP]: Sparkles,
+  [RESULT_STEP]: VideoIcon,
+};
 
-function phaseToStep(phase) {
-  if (phase === 'reviewed') return 1;
-  if (phase === 'stitching') return 2;
-  if (phase === 'ready') return 3;
-  return 0; // idle | searching
+/**
+ * The mark inside the circle.
+ *
+ * A spinner wins over the step's own icon whenever the machine is working, so
+ * "something is happening" is readable from the rail alone. A step that is
+ * current but NOT busy keeps its icon: it is waiting for the operator, and a
+ * spinner there would tell them to wait for something waiting for them.
+ */
+function StepMark({ state, size = 16 }) {
+  if (state.status === DONE) return <Check size={size} />;
+  if (state.busy) return <Loader2 size={size} className="animate-spin" />;
+  const Icon = STEP_ICON[state.key];
+  return <Icon size={size} />;
 }
 
-function Stepper({ current }) {
+/**
+ * The rail.
+ *
+ * ── Why there is a compact variant ──────────────────────────────────────
+ *
+ * The full rail is the form page's. The results page gets the compact one, and
+ * it has to be compact for the reason the rail was taken off that page in the
+ * first place (see the note above the form's header): what pushed the sightings
+ * below the fold was the form's furniture — a title, the demo and clear
+ * controls, and a rail with four labels under it. The objection was to the
+ * height, not to the rail, so the fix is to cost almost none: smaller circles,
+ * one label instead of four, and no notes.
+ *
+ * Without it, Render and Result could never go from grey to lit. Stitching and
+ * the finished video both happen on the results page, so a rail that is only
+ * ever on the form page shows two steps that advance and two that are painted
+ * on — and an operator who waits through a render watching a grey "Render"
+ * step learns that the rail does not mean anything.
+ *
+ * ── Why the compact one drops the notes ─────────────────────────────────
+ *
+ * Everything they would say is already on the results page, next to the thing
+ * it is about: "Rendering video" against the render panel's own bar, message
+ * and percentage, and the live status against the LIVE banner. Repeating
+ * either a few pixels away is the same fact twice on one screen, which is how
+ * the heading above it came to be two headings.
+ */
+function Stepper({ states, compact = false }) {
+  const dot = compact ? 'h-7 w-7' : 'h-9 w-9';
   return (
-    <ol className="mb-6 flex items-center">
-      {STEPS.map((s, i) => {
-        const done = i < current;
-        const active = i === current;
-        const Icon = s.icon;
+    <ol className={`flex items-center ${compact ? '' : 'mb-6'}`}>
+      {states.map((s, i) => {
+        const current = s.status === CURRENT;
+        // Compact shows the name of the step the operator is on and no other.
+        // Four labels is the width the compact rail exists to not spend, and
+        // the three it drops are the ones they are not waiting on.
+        const showsLabel = !compact || current;
         return (
           <Fragment key={s.key}>
-            <li className="flex items-center gap-2.5">
+            {/* aria-current is the only thing that tells a screen reader which
+                step is the operator's; the old rail carried status in colour
+                and nothing else, so the whole indicator was invisible without
+                sight. The label is hidden from sight in compact mode but never
+                from the accessibility tree — sr-only, not removed, or the rail
+                would announce four unnamed steps. */}
+            <li className="flex items-center gap-2.5" aria-current={current ? 'step' : undefined}>
               <span
-                className={`flex h-9 w-9 items-center justify-center rounded-full text-small font-bold ring-1 transition ${
-                  active
+                className={`flex ${dot} flex-none items-center justify-center rounded-full text-small font-bold ring-1 transition ${
+                  current
                     ? 'bg-linear-to-br from-brand to-brand-active text-white shadow-md shadow-brand/20 ring-transparent'
-                    : done
+                    : s.status === DONE
                     ? 'bg-linear-to-br from-brand to-brand-active text-white ring-transparent'
                     : 'bg-surface text-fg-subtle ring-line'
                 }`}
               >
-                {done ? <Check size={16} /> : <Icon size={16} />}
+                <StepMark state={s} size={compact ? 14 : 16} />
               </span>
-              <span
-                className={`hidden text-body font-medium sm:inline ${
-                  active ? 'text-fg' : done ? 'text-fg-secondary' : 'text-fg-subtle'
+              <span className={showsLabel ? 'hidden sm:block' : 'sr-only'}>
+                <span className={`block font-medium ${compact ? 'text-small' : 'text-body'} ${
+                  current ? 'text-fg' : s.status === DONE ? 'text-fg-secondary' : 'text-fg-subtle'
                 }`}
-              >
-                {s.label}
+                >
+                  {s.label}
+                </span>
+                {/* The note is drawn only where it is true, which is the
+                    current step. On every other step it would be a caption
+                    that never changes, and four of those is a second rail.
+                    No pulsing dot beside it even when `continuous`: the Live
+                    tracking toggle on this same page already pulses, and one
+                    fact drawn twice on one screen reads as two. The words
+                    carry it instead. */}
+                {!compact && s.note && (
+                  <span className="block text-micro text-fg-muted">{s.note}</span>
+                )}
               </span>
             </li>
-            {i < STEPS.length - 1 && (
+            {i < states.length - 1 && (
               <span
-                className={`mx-2 h-0.5 flex-1 rounded-full transition sm:mx-3 ${
-                  i < current ? 'bg-brand-line' : 'bg-line'
-                }`}
+                className={`h-0.5 flex-1 rounded-full transition ${
+                  compact ? 'mx-1.5 sm:mx-2' : 'mx-2 sm:mx-3'
+                } ${connectorFilled(states, i) ? 'bg-brand-line' : 'bg-line'}`}
+                // Decoration: the <li> beside it already says the same thing.
+                aria-hidden
               />
             )}
           </Fragment>
@@ -357,6 +426,18 @@ export default function PersonTracker() {
   const [dragging, setDragging] = useState(false);
   const [previewUrl, setPreviewUrl] = useState(null);
   const fileInputRef = useRef(null);
+
+  // Whether the four figures above the days are on screen. They are the first
+  // thing read and then the thing in the way: an operator who has taken the
+  // times in wants the days, and on a laptop the strip is the last block of
+  // height between the heading and the first day. Open by default, because the
+  // figures are the answer to "was this the right person at all"; the control
+  // that closes them lives in the heading row, which does not move when they
+  // go, so what was hidden can always be asked back.
+  //
+  // Not persisted. A search is a fresh question, and a page that opened with
+  // its numbers already hidden would read as a result that has none.
+  const [figuresOpen, setFiguresOpen] = useState(true);
 
   // ── search filters ─────────────────────────────────────────────────
   const [windowDays, setWindowDays] = useState(restored?.filters?.windowDays ?? DEFAULT_WINDOW_DAYS);
@@ -1183,7 +1264,7 @@ export default function PersonTracker() {
       seq: said.seq + 1,
       text: n === 0
         ? `Search finished. No matches above ${Math.round(minSimilarity * 100)} percent.`
-        : `Search finished. ${n} stay${n === 1 ? '' : 's'} on ${cameraCount} camera${cameraCount === 1 ? '' : 's'}.`,
+        : `Search finished. ${n} appearance${n === 1 ? '' : 's'} on ${cameraCount} camera${cameraCount === 1 ? '' : 's'}.`,
     }));
   }, [phase, sightings.length, cameraCount, minSimilarity]);
 
@@ -1363,7 +1444,7 @@ export default function PersonTracker() {
         )}
       </header>
 
-      <Stepper current={phaseToStep(phase)} />
+      <Stepper states={stepStates({ phase, liveMode })} />
       </>
       )}
 
@@ -1663,13 +1744,26 @@ export default function PersonTracker() {
           and a control that cleared the form would make them upload again. */}
       {onResultsPage && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={backToSearch}
-            className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-2 text-body font-semibold text-fg-secondary transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand/25"
-          >
-            <ArrowLeft size={14} /> Back to search
-          </button>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-5 gap-y-2">
+            <button
+              type="button"
+              onClick={backToSearch}
+              className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-2 text-body font-semibold text-fg-secondary transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand/25"
+            >
+              <ArrowLeft size={14} /> Back to search
+            </button>
+            {/* The rail, on the page where the last two steps actually happen.
+                It rides in this row rather than getting one of its own, so it
+                costs no height: the row is already here for Back to search and
+                was going to be drawn whatever this did. That matters because
+                height is the whole reason the full rail is not on this page —
+                see the note above the form's header. Bounded width, or the
+                connectors' flex-1 would stretch it across the screen and make
+                a thin progress rail the widest thing on the results page. */}
+            <div className="min-w-[11rem] max-w-[20rem] flex-1">
+              <Stepper states={stepStates({ phase, liveMode })} compact />
+            </div>
+          </div>
           {/* The Live toggle lives on the form, so without this a watch could
               only be stopped by leaving the page it is shown on. */}
           {liveActive && !demoMode && (
@@ -1691,35 +1785,75 @@ export default function PersonTracker() {
           The page itself is the frame now. */}
       {onResultsPage && (
         <section className="mb-6">
-          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
+          {/* The ONE heading for the result. There used to be a second one —
+              PresenceSummary's "Where this person was", a few pixels below
+              this — and two titles for one thing read as two sections, with
+              the operator looking for the boundary between them. That panel's
+              header is the card that went; see the note at the top of
+              PresenceSummary.jsx for why this h1 is the survivor and where the
+              counts it carried went. */}
+          <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+            <div className="min-w-0">
               {/* h1, not h2: Step 2 renders only on the results page, so this
                   is that page's title now that the form's header is gone. */}
               <h1 className="flex items-center gap-2 text-section font-semibold tracking-tight text-fg">
                 <ScanFace size={18} style={{ color: ORANGE }} /> Sightings
               </h1>
-              {/* Only the number that is nowhere else. The stay, camera and
-                  raw-match counts used to sit here too, and each was repeated
-                  within one screen: stays and cameras by the panel directly
-                  below ("3 stays across 2 cameras"), raw matches by the records
-                  button under it. Face quality is a property of the photo that
-                  was uploaded, not of the result, so nothing else carries it. */}
-              {searchResult?.query_face_quality != null && (
-                <div className="mt-1.5">
+              {/* The counts and the face quality on one line, because each is
+                  one short fact and a line each is a line of height for
+                  nothing. Raw matches are deliberately not here: the records
+                  button below carries that number, and the same figure twice
+                  within one screen reads as two figures that happen to agree.
+                  Face quality is a property of the photo that was uploaded,
+                  not of the result, so nothing else on the page carries it —
+                  which is why it survived that cut. */}
+              <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                {showsDayView(view) && (
+                  <PresenceLine summary={presence.summary} demoMode={demoMode} />
+                )}
+                {searchResult?.query_face_quality != null && (
                   <Chip>face quality {(searchResult.query_face_quality * 100).toFixed(0)}%</Chip>
-                </div>
-              )}
+                )}
+              </div>
+              {showsDayView(view) && <AppearanceNote />}
             </div>
-            <button
-              type="button"
-              disabled={!sightings.length || phase === 'stitching'}
-              onClick={runStitch}
-              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-body font-semibold text-white shadow-sm transition hover:brightness-95 disabled:cursor-not-allowed disabled:bg-line-strong disabled:shadow-none"
-              style={{ background: sightings.length && phase !== 'stitching' ? ORANGE : undefined }}
-            >
-              {phase === 'stitching' ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}
-              {phase === 'stitching' ? 'Rendering…' : 'Generate stitched video'}
-            </button>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {/* The way the figures go, and the only way they come back. It
+                  sits in this row rather than on the strip it hides, so it
+                  does not leave with it: a control inside a collapsed block
+                  either vanishes with the block or leaves an empty frame
+                  behind to hold it. The arrow points the way the strip will
+                  move — right and out on the way down, back to the left to
+                  fetch it — and the eye says which state the figures are in
+                  without the operator having to look at them to find out. */}
+              {showsDayView(view) && (
+                <button
+                  type="button"
+                  onClick={() => setFiguresOpen((on) => !on)}
+                  aria-expanded={figuresOpen}
+                  aria-controls={FIGURES_ID}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-2 text-small font-semibold text-fg-muted transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
+                >
+                  {figuresOpen ? <EyeOff size={14} /> : <Eye size={14} />}
+                  {figuresOpen ? 'Hide figures' : 'Show figures'}
+                  <ChevronRight
+                    size={14}
+                    aria-hidden
+                    className={`transition-transform duration-200 ${figuresOpen ? '' : 'rotate-180'}`}
+                  />
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={!sightings.length || phase === 'stitching'}
+                onClick={runStitch}
+                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-body font-semibold text-white shadow-sm transition hover:brightness-95 disabled:cursor-not-allowed disabled:bg-line-strong disabled:shadow-none"
+                style={{ background: sightings.length && phase !== 'stitching' ? ORANGE : undefined }}
+              >
+                {phase === 'stitching' ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}
+                {phase === 'stitching' ? 'Rendering…' : 'Generate stitched video'}
+              </button>
+            </div>
           </div>
 
           {liveActive && (
@@ -1763,8 +1897,8 @@ export default function PersonTracker() {
 
           {/* Live only. The circles show a route filling in as stops arrive,
               which is all a rolling window can usefully say — and they are not
-              shown beside the day view, whose "Total time seen" (the stays
-              added up) answers a different question from the circles' recap
+              shown beside the day view, whose "Total time seen" (the
+              appearances added up) answers a different question from the circles' recap
               ("N across the journey", first stop to last) and so reads as a
               contradiction next to it. */}
           {showsCircles(view) && (
@@ -1787,7 +1921,7 @@ export default function PersonTracker() {
             <div className="mb-3 flex items-start gap-2 rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-body text-warning-ink">
               <AlertTriangle size={16} className="mt-0.5 flex-none" />
               <span>
-                {/* "of N stays" would be the wrong unit now. total_blocks counts
+                {/* "of N appearances" would be the wrong unit now. total_blocks counts
                     what the SERVICE returned, one per camera, and the rows
                     below are merged — a visit two cameras saw is two there and
                     one here. Counting them in camera sightings is a thing the
@@ -1838,11 +1972,12 @@ export default function PersonTracker() {
           {/* Finished searches only — never beside the circles above. */}
           {showsDayView(view) && (
             <>
-              {/* 1 — the whole search in five numbers */}
+              {/* 1 — the whole search in four numbers, under the one heading
+                  above and hidden by the control beside it */}
               <PresenceSummary
                 summary={presence.summary}
-                demoMode={demoMode}
                 edge={windowEdgeNotice}
+                open={figuresOpen}
               />
               {/* 1b — and how much of the estate those numbers are out of.
                   Under the figures because it qualifies them, not beside the
@@ -1880,8 +2015,8 @@ export default function PersonTracker() {
         title={confirmLiveSwitch ? 'Start live tracking?' : 'Stop live tracking?'}
         description={
           confirmLiveSwitch
-            ? <>Live tracking starts a fresh watch, so these {sightings.length} stay{sightings.length === 1 ? '' : 's'} will be cleared from the screen. The recordings they came from are not affected.</>
-            : <>These {sightings.length} stay{sightings.length === 1 ? '' : 's'} were found by the live session and will be cleared. To keep them, cancel and use <b>Review as a day</b> instead — it lays out the same watch as stays, with the breaks and the frames behind each one.</>
+            ? <>Live tracking starts a fresh watch, so these {sightings.length} appearance{sightings.length === 1 ? '' : 's'} will be cleared from the screen. The recordings they came from are not affected.</>
+            : <>These {sightings.length} appearance{sightings.length === 1 ? '' : 's'} were found by the live session and will be cleared. To keep them, cancel and use <b>Review as a day</b> instead — it lays out the same watch as appearances, with the breaks and the frames behind each one.</>
         }
         confirmLabel={confirmLiveSwitch ? 'Start live tracking' : 'Stop live tracking'}
         tone="danger"

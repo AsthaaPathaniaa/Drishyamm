@@ -284,6 +284,41 @@ class Settings(BaseSettings):
     insightface_serialize_calls: bool = False
     insightface_det_threshold: float = 0.5
     insightface_rec_threshold: float = 0.62
+
+    # ── Enrolling a person from photos ────────────────────────────────────
+    #
+    # Both of these were read at call sites before they were ever declared
+    # here, which is an AttributeError on a pydantic settings object, not a
+    # fallback: every enrolment upload raised 500 and the rename path raised
+    # 500 instead of the 409 it had a sentence written for.
+    #
+    # The ceiling is what one request may carry. Five is the page's own limit
+    # and the number the operator is shown, so the server agrees with the UI
+    # rather than refusing a sixth photo with a different sentence.
+    enrollment_max_photos: int = 5
+    # The floor for "is this the same person as one already enrolled?". It is
+    # deliberately BELOW this deployment's live 1:N match floor
+    # (INSIGHTFACE_REC_THRESHOLD, 0.62 above): enrolment asks a laxer question
+    # than recognition on purpose, because the cost of the two mistakes is not
+    # the same. A missed duplicate splits one person into two records, which an
+    # admin can merge; a false duplicate blocks a real enrolment and is
+    # answered by confirming. If 0.62 changes, this reasoning changes with it.
+    #
+    # Not yet measured against real vectors from this deployment -- it is a
+    # defensible starting point, not a verified one.
+    enrollment_same_person_min_similarity: float = 0.45
+
+    # ── Renaming a person ─────────────────────────────────────────────────
+    #
+    # Off, and meant to stay off until attendance stops identifying people by
+    # name: a rename today would split one person's attendance history in two.
+    # The route turns this into a 409 carrying that sentence, and saves every
+    # other field in the same request, so fixing a category is not blocked by
+    # a rename nobody asked for.
+    person_rename_enabled: bool = False
+    # Once a day, as the dialog tells the operator. Read BEFORE the switch
+    # above, so it has to exist even while renaming is off.
+    person_rename_interval_hours: int = 24
     # Crowd false-positive guard: a live 1:N match is only asserted when the top
     # identity beats the nearest DIFFERENT identity by at least this cosine margin.
     # In dense scenes two enrolled people can both sit near a live face — asserting
@@ -430,6 +465,24 @@ class Settings(BaseSettings):
     # to the latch's own jump, which is the same question ("is this crop enough
     # better to be worth acting on?") asked of the same score.
     appearance_quality_jump: float = 0.10
+
+    # --- Audit de-duplication (human search reads) ---
+    #
+    # Find a person re-runs its search every 5 seconds so sightings stay fresh,
+    # and each re-run wrote an audit row: ~720 an hour for one page nobody is
+    # touching. That is an evidence problem rather than a storage one — a log in
+    # which a genuine lookup is one row among a hundred thousand identical ones
+    # cannot answer "who looked this person up, and when".
+    #
+    # A search by one user in one tenant now earns a row once per window. A
+    # DIFFERENT search always writes immediately, and paging through the same
+    # answer is the same search (services/audit_throttle.py says why). If Redis
+    # cannot answer, the row is written: a duplicate is noise, a missing row is
+    # a real search that left no trace.
+    #
+    # 0 or less switches the de-duplication off, so an environment that must log
+    # every read can have that without a code change.
+    audit_search_dedupe_sec: int = 60
 
     # --- Gallery cache (L2 hot set + L3 local gallery, in front of Qdrant) ---
     # The match worker holds the enrolled gallery in RAM and answers 1:N with a
@@ -714,6 +767,7 @@ class Settings(BaseSettings):
     # want gallery thumbnails cleaned up post-upload.
     enrollment_auto_enhance: bool = False
     enrollment_auto_enhance_fidelity: float = 0.7
+
     # Face-learning thumbnail enhance — disabled. The /face-learning/
     # samples/<id>/snapshot endpoint stays gated on this flag and serves
     # the raw MinIO bytes when False.

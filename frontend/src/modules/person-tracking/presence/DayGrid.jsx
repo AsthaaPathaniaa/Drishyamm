@@ -46,7 +46,7 @@ export function DayGridHeader({ sort }) {
         Seen<Marker sort={sort} col={BY_SEEN} />
       </span>
       <span className={`hidden text-right sm:block ${on(BY_STAYS) ?? ''}`}>
-        Stays<Marker sort={sort} col={BY_STAYS} />
+        Appearances<Marker sort={sort} col={BY_STAYS} />
       </span>
       <span className={`hidden text-right sm:block ${on(BY_CAMERAS) ?? ''}`}>
         Cameras<Marker sort={sort} col={BY_CAMERAS} />
@@ -65,7 +65,7 @@ export default function DayGridRow({ day, onOpenDay, sharedAxis, selected = fals
     day.continuesFromPreviousDay && 'from the day before',
     day.continuesIntoNextDay && 'past midnight',
   ].filter(Boolean).join(' · ');
-  const meta = `${stays} stay${stays === 1 ? '' : 's'} · ${day.cameras.length} camera${
+  const meta = `${stays} appearance${stays === 1 ? '' : 's'} · ${day.cameras.length} camera${
     day.cameras.length === 1 ? '' : 's'
   } · ${secondsToHuman(day.seenSec)} seen · ${shortTime(first)} to ${shortTime(last)}`;
 
@@ -88,7 +88,7 @@ export default function DayGridRow({ day, onOpenDay, sharedAxis, selected = fals
         {/* The columns the row drops on a narrow screen, said in words rather
             than hidden: a phone must not show fewer facts than a desktop. */}
         <span className="block truncate text-micro text-fg-muted sm:hidden">
-          {secondsToHuman(day.seenSec)} seen · {stays} stay{stays === 1 ? '' : 's'} · {day.cameras.length} camera
+          {secondsToHuman(day.seenSec)} seen · {stays} appearance{stays === 1 ? '' : 's'} · {day.cameras.length} camera
           {day.cameras.length === 1 ? '' : 's'}
         </span>
       </span>
