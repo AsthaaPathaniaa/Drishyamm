@@ -32,7 +32,8 @@ import Panel from '@/core/ui/panel';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/core/ui/tooltip';
 import { aiService } from '@/core/services/ai';
 import {
-  NODE, buildPlaylist, fmtClockSec, fmtDuration, locateInPlaylist, wallAt,
+  AREA_NOT_SET, NODE, buildPlaylist, fmtClockSec, fmtDuration, locateInPlaylist,
+  segmentTitle, wallAt,
 } from './journey-model';
 
 /** How long the unmonitored-gap card stays up before the next clip. */
@@ -604,7 +605,7 @@ export default function RoutePlayer({
             <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-3 pb-2 pt-6">
               <div className="flex items-end justify-between gap-2 text-[10.5px] font-semibold tabular-nums text-gray-200">
                 <span className="rounded bg-black/50 px-1.5 py-0.5">
-                  {still ? 'No recorded clip · snapshot' : `${seg.camera} · recorded`}
+                  {still ? 'No recorded clip · snapshot' : `${seg.camera || seg.location} · recorded`}
                 </span>
                 <span className="rounded bg-black/50 px-1.5 py-0.5">{fmtClockSec(wallAt(seg, fraction))}</span>
               </div>
@@ -803,7 +804,11 @@ function SegmentHeader({ segment, nodeCount }) {
       </div>
       <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
         <span className="text-sm font-bold text-white drop-shadow">{segment.location}</span>
-        <span className="rounded bg-black/40 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-gray-100">{segment.camera}</span>
+        {/* The code only when there IS one. It used to fall back to the
+            monitor id, which put a database key on the video. */}
+        {segment.camera ? (
+          <span className="rounded bg-black/40 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-gray-100">{segment.camera}</span>
+        ) : null}
         <span className="inline-flex items-center gap-1 text-[11px] font-semibold tabular-nums text-gray-200">
           <Clock3 className="h-3 w-3" strokeWidth={2.5} />
           {fmtClockSec(segment.firstSeenMs)}
@@ -855,7 +860,7 @@ function LightboxHeader({ segment, nodeCount, wallMs, playing, onClose }) {
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="truncate text-[17px] font-bold tracking-tight text-white">
-            {segment.stop?.label || `${segment.location} - ${segment.camera}`}
+            {segmentTitle(segment)}
           </h2>
           {segment.alert ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-red-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-red-300 ring-1 ring-red-500/40">
@@ -876,15 +881,17 @@ function LightboxHeader({ segment, nodeCount, wallMs, playing, onClose }) {
           </span>
           <span className="text-gray-600">•</span>
           <span>Node {segment.nodeIndex + 1} of {nodeCount}</span>
-          {segment.zone ? (
-            <>
-              <span className="text-gray-600">•</span>
-              <span className="inline-flex items-center gap-1">
-                <MapPin className="h-3 w-3" strokeWidth={2.25} />
-                {segment.zone}
-              </span>
-            </>
-          ) : null}
+          {/* The area, or a quiet admission that nobody has set one. Said
+              here, where ONE stop is on screen, rather than on every card in
+              the history list -- the same words repeated down a column stop
+              being read. No link: nothing in the product writes this field
+              yet (case book chapter 29), and a button that cannot clear the
+              thing it names is advice wearing a button's clothes. */}
+          <span className="text-gray-600">•</span>
+          <span className={`inline-flex items-center gap-1 ${segment.zone ? '' : 'text-gray-500 italic'}`}>
+            <MapPin className="h-3 w-3" strokeWidth={2.25} />
+            {segment.zone || AREA_NOT_SET}
+          </span>
         </p>
       </div>
 
@@ -952,7 +959,7 @@ function snapshotSrcOf(segment) {
 
 /** "Server_Room_-_CAM_12_2026-05-08T10-29-00" */
 function fileBaseOf(segment, msValue) {
-  const name = String(segment.stop?.label || `${segment.location} ${segment.camera}`).replace(/[^\w-]+/g, '_');
+  const name = segmentTitle(segment).replace(/[^\w-]+/g, '_');
   const at = msValue != null ? new Date(msValue).toISOString().slice(0, 19).replace(/:/g, '-') : 'unknown-time';
   return `${name}_${at}`;
 }
@@ -1022,7 +1029,7 @@ function GapOverlay({ from, to, duration, paused }) {
           {from.location} <span className="text-info">➔</span> {to.location}
         </p>
         <p className="mt-1 text-[11px] tabular-nums text-gray-500">
-          {from.camera} {fmtClockSec(from.lastSeenMs)} → {to.camera} {fmtClockSec(to.firstSeenMs)} · no camera had the subject
+          {from.camera || from.location} {fmtClockSec(from.lastSeenMs)} → {to.camera || to.location} {fmtClockSec(to.firstSeenMs)} · no camera had the subject
         </p>
         <div className="mx-auto mt-4 h-1 w-40 overflow-hidden rounded-full border-t border-dashed border-info/40 bg-white/10">
           {paused ? null : (

@@ -20,6 +20,10 @@ import {
   buildPlaylist,
   cameraOf,
   clipOf,
+  displayNameOf,
+  looksLikeId,
+  segmentTitle,
+  UNNAMED_CAMERA,
   filterHistory,
   locateInPlaylist,
   nodeAt,
@@ -325,7 +329,60 @@ test('buildPlaylist: the gap sits on the first clip after it, matching the node'
 test('cameraOf splits "Location - CAM nn" and falls back sensibly', () => {
   assert.deepEqual(cameraOf({ label: 'Main Gate - CAM 01' }), { location: 'Main Gate', camera: 'CAM 01' });
   assert.deepEqual(cameraOf({ label: 'Lobby', camera_code: 'cam7' }), { location: 'Lobby', camera: 'cam7' });
-  assert.deepEqual(cameraOf({ zone: 'Yard', monitor_id: 42 }), { location: 'Yard', camera: '42' });
+  // Was { camera: '42' }: the monitor id used to be the last fallback for the
+  // code chip. A monitor id is a key, not a name, so there is no chip now.
+  assert.deepEqual(cameraOf({ zone: 'Yard', monitor_id: 42 }), { location: 'Yard', camera: null });
+});
+
+test('looksLikeId catches the keys that reach this module wearing a name', () => {
+  assert.equal(looksLikeId('04b149863bc7441cafee03b7'), true, 'a monitor id');
+  assert.equal(looksLikeId('04b14986-3bc7-441c-afee-03b7'), true, 'dashes do not make it a name');
+  assert.equal(looksLikeId('Main Gate'), false);
+  assert.equal(looksLikeId('CAM 01'), false);
+  assert.equal(looksLikeId('decade'), false, 'hex, but far too short to be a key');
+  assert.equal(looksLikeId(null), false);
+});
+
+test('no screen can be handed an id to print', () => {
+  const idOnly = { label: '04b149863bc7441cafee03b7', camera_code: '04b149863bc7441cafee03b7', monitor_id: '04b149863bc7441cafee03b7' };
+  assert.equal(displayNameOf(idOnly), UNNAMED_CAMERA);
+  assert.deepEqual(cameraOf(idOnly), { location: UNNAMED_CAMERA, camera: null });
+  assert.equal(segmentTitle({ stop: idOnly, ...cameraOf(idOnly) }), UNNAMED_CAMERA);
+  // A camera with a real name keeps it, code and all.
+  const named = { label: 'Main Gate - CAM 01', camera_code: 'GATE-01' };
+  assert.equal(segmentTitle({ stop: named, ...cameraOf(named) }), 'Main Gate - CAM 01');
+});
+
+test('an unset area groups by camera, and the placeholder that broke it would not', () => {
+  const at = (iso, camera, zone) => ({
+    label: camera, camera_code: camera, zone, first_seen_at: iso, last_seen_at: iso,
+  });
+  // Two cameras on one doorway, alternating, with nobody having set an area.
+  const stops = [
+    at('2026-12-21T16:06:15Z', 'Camera 01', null),
+    at('2026-12-21T16:06:17Z', 'Camera 02', null),
+    at('2026-12-21T16:06:19Z', 'Camera 01', null),
+    at('2026-12-21T16:06:21Z', 'Camera 02', null),
+    at('2026-12-21T16:06:23Z', 'Camera 01', null),
+  ];
+  const nodes = buildNodes(stops);
+  assert.ok(nodes.length >= 2, 'two cameras must not become one stop');
+  assert.ok(
+    nodes.every((n) => n.label === 'Camera 01' || n.label === 'Camera 02'),
+    'every node is named after the camera that saw it, never after a missing setting',
+  );
+
+  // THE PREMISE. This is what the service used to send, and why the fix had to
+  // be made there: a placeholder is a value, so the per-camera fallback above
+  // can never run and five sightings at two cameras collapse into one stop in
+  // a place that does not exist. If this ever passes with more than one
+  // interior node, the service has started sending null and this test is done.
+  const withPlaceholder = stops.map((s) => ({ ...s, zone: 'Area not mapped' }));
+  const collapsed = buildNodes(withPlaceholder);
+  const interior = collapsed.filter((n) => n.kind === NODE.CLUSTER);
+  assert.equal(interior.length, 1);
+  assert.equal(interior[0].label, 'Area not mapped');
+  assert.equal(interior[0].count, 3, 'three different cameras, told as one place');
 });
 
 test('clipOf reads the expected fields and refuses what a <video> cannot play', () => {

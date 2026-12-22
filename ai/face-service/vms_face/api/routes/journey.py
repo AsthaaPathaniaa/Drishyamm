@@ -434,11 +434,25 @@ def _camera_label(event: dict[str, Any], camera_aliases: dict[str, str]) -> str:
     return camera_aliases[camera_id]
 
 
-def _area_label(event: dict[str, Any]) -> str:
+def _area_label(event: dict[str, Any]) -> str | None:
+    """The area a camera is in, or nothing at all when nobody has set one.
+
+    This used to return the words "Area not mapped" so the screen always had
+    something to print. That made a missing setting look like a value, and the
+    browser groups a journey BY this field: every camera with no area shared
+    one key, so two cameras watching two different doors collapsed into a
+    single stop named after a place that does not exist, and the time at both
+    was added up under it.
+
+    None is the honest answer, and the one the browser is already built for --
+    `clusterKeyOf` falls back to grouping by CAMERA when the area is missing,
+    which it could never reach while this returned a string. A camera with no
+    area now reads as that camera, which is a fact we have.
+    """
     for value in (event.get("zone"), event.get("location")):
         if value is not None and str(value).strip():
             return str(value).strip()
-    return "Area not mapped"
+    return None
 
 
 def _stop_note(stop: dict[str, Any]) -> str:

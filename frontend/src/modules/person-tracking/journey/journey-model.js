@@ -53,12 +53,51 @@ const ms = (value) => {
 };
 
 /**
+ * A value that is a key rather than a name.
+ *
+ * Camera rows in the face service are auto-created with the monitor id in the
+ * name field, so an id reaches this module wearing a name's clothes and gets
+ * printed on the video panel. Sixteen or more hex characters is the same test
+ * the service applies on its own side (`_is_human_camera_label`); the two must
+ * agree, or one of them labels a camera the other refuses to.
+ *
+ * Nothing that passes this may be rendered. It may still be used as a KEY,
+ * which is what it is.
+ */
+export const looksLikeId = (value) => {
+  const text = String(value ?? '').trim().replace(/[-_]/g, '');
+  return text.length >= 16 && /^[0-9a-f]+$/i.test(text);
+};
+
+/** Shown where a camera has no name of its own. Never an id, never a number
+ *  invented on the spot — both read as a fact and neither is one. */
+export const UNNAMED_CAMERA = 'Unnamed camera';
+
+/** Shown where nobody has said which area a camera is in. A note, not a place. */
+export const AREA_NOT_SET = 'Area not set';
+
+/** The name to PRINT for a stop: the first human label it carries, or an
+ *  admission that it has none. */
+export const displayNameOf = (stop) => {
+  for (const value of [stop?.label, stop?.camera_name, stop?.camera_code]) {
+    if (value && !looksLikeId(value)) return String(value);
+  }
+  return UNNAMED_CAMERA;
+};
+
+/**
  * What a stop is grouped by.
  *
  * `zone` is the payload's own field and the right key. When it is missing the
  * fallback is the CAMERA, not a shared "unknown" bucket — lumping unrelated
  * cameras into one card would claim a route through a place that does not
  * exist. Degrading to per-camera grouping just means fewer, smaller clusters.
+ *
+ * That fallback was unreachable until the service stopped sending the words
+ * "Area not mapped" in place of an empty area: a placeholder is a value, so
+ * every unmapped camera shared one key and the route ran through a room
+ * nobody had ever named. This is a KEY and may hold an id; print
+ * `displayNameOf` instead.
  */
 export const clusterKeyOf = (stop) => stop?.zone || stop?.label || stop?.camera_code || '∅';
 
@@ -109,7 +148,9 @@ function nodeFromRun(run, kind) {
     floor: first.floor || first.level || null,
     // A cluster is named by its zone because that is what it IS; a single
     // sighting is named by its camera because that is where it happened.
-    label: kind === NODE.CLUSTER ? clusterKeyOf(first) : (first.label || clusterKeyOf(first)),
+    // Neither may fall through to a raw key: a run with no zone is one
+    // camera's run, so the camera's name is the honest title for it.
+    label: kind === NODE.CLUSTER ? (first.zone || displayNameOf(first)) : displayNameOf(first),
     firstSeenMs,
     lastSeenMs,
     // Time spent inside this node. For a cluster that is first-entry to
@@ -308,17 +349,36 @@ export function clipOf(stop) {
   };
 }
 
-/** "Main Gate - CAM 01" -> { location: 'Main Gate', camera: 'CAM 01' }. */
+/**
+ * "Main Gate - CAM 01" -> { location: 'Main Gate', camera: 'CAM 01' }.
+ *
+ * `camera` is the short code shown beside the place, and it is now NULLABLE.
+ * It used to fall through to `camera_code` and then to the monitor id, which
+ * is how a 24-character database key came to be printed on the video panel
+ * under the camera's name. An id answers none of the operator's questions and
+ * travels into exported reports, so where there is no code there is no chip.
+ *
+ * `location` never falls through to an id either: a stop with nothing human on
+ * it says so in words.
+ */
 export function cameraOf(stop) {
-  const label = String(stop?.label || '');
+  const raw = String(stop?.label || '');
+  const label = looksLikeId(raw) ? '' : raw;
   const m = label.match(/^(.*?)\s*[-–—]\s*(CAM[\s_-]*[\w]+)\s*$/i);
+  const code = stop?.camera_code && !looksLikeId(stop.camera_code) ? String(stop.camera_code) : null;
   return {
-    location: (m ? m[1] : label) || stop?.zone || 'Unknown location',
-    camera: (m ? m[2].toUpperCase() : null)
-      || stop?.camera_code
-      || (stop?.monitor_id != null ? String(stop.monitor_id) : null)
-      || 'CAM',
+    location: (m ? m[1] : label) || stop?.zone || displayNameOf(stop),
+    camera: (m ? m[2].toUpperCase() : null) || code,
   };
+}
+
+/** One title for a segment, wherever it is shown: its own label, or the place
+ *  and code together, or the admission that the camera has no name. */
+export function segmentTitle(segment) {
+  const own = segment?.stop?.label;
+  if (own && !looksLikeId(own)) return String(own);
+  const place = segment?.location || UNNAMED_CAMERA;
+  return segment?.camera ? `${place} - ${segment.camera}` : place;
 }
 
 /**

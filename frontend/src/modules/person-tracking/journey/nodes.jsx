@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/core/ui/tooltip';
 import { aiService } from '@/core/services/ai';
-import { NODE, fmtClockSec, fmtDateTime, fmtDuration } from './journey-model';
+import { NODE, displayNameOf, fmtClockSec, fmtDateTime, fmtDuration } from './journey-model';
 
 /** Card pitch, in px, at zoom 1. NodeChain windows against this. */
 export const CARD_W = 172;
@@ -252,7 +252,10 @@ export function ClusterNode({ node, state, selected, expanded, onSelect, onToggl
         selected={selected}
         state={state}
       >
-        <Eyebrow className="text-brand-ink" Icon={MapPin}>Zone run</Eyebrow>
+        {/* A run is through a zone only when there IS one. With no area set
+            this is a run at one camera, and saying "zone" about it invents a
+            place the same way the old "Area not mapped" label did. */}
+        <Eyebrow className="text-brand-ink" Icon={MapPin}>{node.zone ? 'Zone run' : 'Camera run'}</Eyebrow>
         <span className="mt-1.5 truncate text-[11.5px] font-bold text-fg">{node.label}</span>
         <span className="mt-1 block text-[10px] font-semibold text-fg-secondary">
           {node.count} sightings
@@ -260,7 +263,7 @@ export function ClusterNode({ node, state, selected, expanded, onSelect, onToggl
         <Meta>
           {fmtClockSec(node.firstSeenMs)} – {fmtClockSec(node.lastSeenMs)}
         </Meta>
-        <Meta>{fmtDuration(node.dwellMs)} in zone</Meta>
+        <Meta>{fmtDuration(node.dwellMs)} {node.zone ? 'in zone' : 'at this camera'}</Meta>
       </Card>
 
       <button
@@ -291,7 +294,7 @@ export function MicroStepList({ node }) {
         >
           <span className="w-4 shrink-0 text-right font-bold tabular-nums text-fg-subtle">{i + 1}</span>
           <span className="min-w-0 flex-1">
-            <span className="block truncate font-semibold text-fg-secondary">{stop.label}</span>
+            <span className="block truncate font-semibold text-fg-secondary">{displayNameOf(stop)}</span>
             <span className="flex items-center gap-1 tabular-nums text-fg-subtle">
               <Clock3 className="h-2 w-2 shrink-0" strokeWidth={2.5} />
               {fmtClockSec(new Date(stop.first_seen_at).getTime())}
