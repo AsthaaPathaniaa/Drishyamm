@@ -15,7 +15,7 @@ const FormData = require('form-data');
 
 const asyncHandler = require('../middleware/asyncHandler');
 const AppError = require('../utils/AppError');
-const { isIndexOff, indexOffError } = require('../utils/aiIndexOff');
+const { isIndexOff, indexOffError, isModelMissing, modelMissingError } = require('../utils/aiIndexOff');
 const logger = require('../config/logger');
 const { audit } = require('../utils/audit');
 const { aiAuthHeader } = require('../utils/aiTenant');
@@ -66,6 +66,7 @@ function mapUpstreamError(err, where) {
   logger.warn('investigate proxy failed', { where, status, detail: typeof detail === 'string' ? detail : JSON.stringify(detail) });
   // Index switched off: say so plainly, whichever page asked (utils/aiIndexOff).
   if (isIndexOff(err) || (status === 404 && where.startsWith('search'))) return indexOffError();
+  if (isModelMissing(err)) return modelMissingError();
   if (err.code === 'ECONNABORTED' || /timeout/i.test(err.message || '')) {
     return AppError.public('Smart Search is still starting up. Try again in a minute.', 503);
   }

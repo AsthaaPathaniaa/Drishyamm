@@ -59,6 +59,22 @@ MAX_TOP_K = 200
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
 
 
+MODEL_MISSING = "investigation search model is not installed"
+
+
+async def _search_model(loop):
+    """The SigLIP model, or 503 when its files aren't on this server. They are
+    made once per server (PHASE1_RUNBOOK step 1); without them every search
+    used to fail as a bare 500."""
+    from vms_face.investigate.embedder import SiglipEmbedder
+
+    try:
+        return await loop.run_in_executor(None, SiglipEmbedder.shared)
+    except FileNotFoundError as e:
+        log.warning("investigate: search model missing", err=str(e))
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, MODEL_MISSING) from e
+
+
 def _enabled() -> None:
     if not settings.investigate_index_enabled:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "investigation index is not enabled")
@@ -258,7 +274,7 @@ async def search(
     parsed.camera_ids = [c for c in parsed.camera_ids if c not in unwatched]
     filters = _filters(parsed, body.overrides, code_to_id, body.scope_codes)
     loop = asyncio.get_running_loop()
-    embedder = await loop.run_in_executor(None, SiglipEmbedder.shared)
+    embedder = await _search_model(loop)
     picked_cameras = body.overrides.camera_codes is not None or "camera" in body.overrides.clear
     off_notice = [{"kind": "camera_not_indexed", "cameras": off_named,
                    "message": f"{', '.join(off_named)}: {'isn’t' if len(off_named) == 1 else 'aren’t'} being searched. "
@@ -365,7 +381,7 @@ async def search_photo(
     cam_codes = await _tenant_cameras(session, tenant_id)
     filters = _filters(None, ov, {code: cid for cid, code in cam_codes.items()}, scope)
     loop = asyncio.get_running_loop()
-    embedder = await loop.run_in_executor(None, SiglipEmbedder.shared)
+    embedder = await _search_model(loop)
     vector = (await loop.run_in_executor(get_gpu_pool(), embedder.embed_images, [img]))[0]
     results, notices = await _run(tenant_id, vector, filters, top_k, lambda c: max(0.0, c), cam_codes)
 
