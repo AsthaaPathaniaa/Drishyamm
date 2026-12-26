@@ -139,7 +139,7 @@ export const ANSWERS = [
     q: 'Can I ask questions in plain words?',
     a: 'Yes. Ask Drishyam answers in English or Hindi, with the clips the answer is based on.',
     keywords: 'question chat hindi summary' },
-  { id: 'import-video', topic: 'investigate', guide: 'imports', feature: 'investigate_search',
+  { id: 'import-video', topic: 'investigate', guide: 'imports', feature: 'investigate_import',
     q: 'Can I search a video from a phone or USB drive?',
     a: 'Yes. Bring it in with Import video, then search it like a camera.',
     keywords: 'upload import usb phone file' },

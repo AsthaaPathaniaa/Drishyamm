@@ -129,3 +129,28 @@ export function highlight(text = '', query = '') {
   const re = new RegExp(`(${esc.join('|')})`, 'gi');
   return text.split(re).filter(Boolean).map((part) => (words.includes(part.toLowerCase()) ? { hit: part } : { text: part }));
 }
+
+/** Why a search came back empty, in plain words. A search can only find what
+ *  the index holds, so when the asked-for time window lies outside what has
+ *  been indexed, say that instead of blaming the filters. `status` is
+ *  /investigate/status ({ tracks, oldest, newest }); `clear` the chips the
+ *  user removed (a removed time chip means no window). */
+export function emptyHint(parsed, status, clear = [], locale = undefined) {
+  const fmt = (iso) => new Date(iso).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' });
+  const tracks = status?.tracks || 0;
+  const held = tracks && status.oldest && status.newest
+    ? `The index holds ${tracks} ${tracks === 1 ? 'person' : 'people'}, seen between ${fmt(status.oldest)} and ${fmt(status.newest)}.`
+    : null;
+  const hasWindow = parsed?.since && parsed?.until && !clear.includes('time');
+  if (hasWindow && held) {
+    const from = Date.parse(parsed.since), to = Date.parse(parsed.until);
+    const lo = Date.parse(status.oldest), hi = Date.parse(status.newest);
+    if (to < lo || from > hi) {
+      return {
+        title: `Nothing has been indexed between ${fmt(parsed.since)} and ${fmt(parsed.until)}.`,
+        detail: `${held} Switch AI on for a camera to index it from now on, or use “Analyse recordings” in Recordings to index past footage.`,
+      };
+    }
+  }
+  return { title: 'No one matched. Remove a filter or describe them differently.', detail: held };
+}

@@ -8,12 +8,16 @@ import { AudioLines, Loader2, PlayCircle, Search } from 'lucide-react';
 import { OperationsPage, PageCard, PageContent, PageHeader } from '@/core/layout/OperationsPage';
 import { speechService } from '@/core/services/investigate';
 import importsService from '@/core/services/imports';
+import { useAuthStore } from '@/core/store/authStore';
+import { makeEntitlement } from '@/core/nav/entitlements';
 import { highlight, playbackLink } from './search-model';
 
 const errText = (e) => e?.response?.data?.message || e?.message || 'Something went wrong';
 const fmt = (d) => new Date(d).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
 export default function AudioSearch() {
+  // Imported videos only while Import video is switched on for the account.
+  const canImport = makeEntitlement(useAuthStore((st) => st.user)).has('investigate_import');
   const [q, setQ] = useState('');
   const [res, setRes] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -64,7 +68,7 @@ export default function AudioSearch() {
             </ul>
           ) : null}
         </PageCard>
-        <TranscribeCard />
+        {canImport ? <TranscribeCard /> : null}
       </PageContent>
     </OperationsPage>
   );

@@ -405,3 +405,12 @@ test('parity: storedFeatures output reads back as the same set of keys on the fr
     assert.equal(featureOn(stored, key), chosen.includes(key), key);
   }
 });
+
+test('Import video has its own opt-in key; off, its page is closed', async () => {
+  const { OPT_IN_KEYS: keys, routeAllowed } = await import('./entitlements.js');
+  assert.ok(keys.includes('investigate_import'));
+  const user = { aiEnabled: true, features: ['investigate_search'] };
+  assert.equal(routeAllowed('/investigate/imports', user), false);
+  assert.equal(routeAllowed('/investigate', user), true);
+  assert.equal(routeAllowed('/investigate/imports', { aiEnabled: true, features: ['investigate_search', 'investigate_import'] }), true);
+});

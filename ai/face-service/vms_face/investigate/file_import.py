@@ -25,7 +25,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from vms_face.core.logging import get_logger
 
@@ -87,30 +87,42 @@ def get_job(import_id: str) -> ImportJob | None:
 
 
 def submit(job: ImportJob) -> ImportJob:
-    global _queue, _worker
     old = _jobs.get(job.import_id)
     if old and old.status in ("queued", "indexing"):
         return old
     _jobs[job.import_id] = job
+    enqueue(job, run)
+    return job
+
+
+def enqueue(job: Any, runner: Callable[[Any], Awaitable[None]]) -> None:
+    """Put a job on the one offline GPU queue (file imports and recording
+    backfill share it, so two never decode at once). The job needs `cancel`,
+    `status`, `error` and `finished_at`."""
+    global _queue, _worker
     if _queue is None:
         _queue = asyncio.Queue()
     if _worker is None or _worker.done():
         _worker = asyncio.get_running_loop().create_task(_run_queue(), name="investigate-file-import")
-    _queue.put_nowait(job)
-    return job
+    _queue.put_nowait((job, runner))
+
+
+def queued() -> int:
+    return _queue.qsize() if _queue is not None else 0
 
 
 async def _run_queue() -> None:
     assert _queue is not None
     while True:
-        job = await _queue.get()
+        job, runner = await _queue.get()
         if job.cancel.is_set():
+            job.status, job.finished_at = "cancelled", time.time()
             continue
         try:
-            await run(job)
-        except Exception as e:     # never let one file stop the queue
+            await runner(job)
+        except Exception as e:     # never let one job stop the queue
             job.status, job.error, job.finished_at = "failed", str(e)[:400], time.time()
-            log.warning("import failed", import_id=job.import_id, err=str(e))
+            log.warning("offline index job failed", job=getattr(job, "import_id", None) or getattr(job, "job_id", None), err=str(e))
 
 
 async def ensure_camera(job: ImportJob) -> uuid.UUID:
@@ -184,51 +196,30 @@ async def run(job: ImportJob) -> None:
             job.tracks += len(batch)
 
     def decode_all() -> None:
-        import av
-        from vms_face.config import settings
-        from vms_face.infra.cuda_gate import cuda_init_gate
         from vms_face.infra.person_detector import detect_people_and_vehicles
+        from vms_face.investigate.video_index import Piece, decode_piece
 
         det = _detector()
-        hw = None
-        if (settings.rtsp_hwaccel or "").strip().lower() == "cuda":
-            from av.codec.hwaccel import HWAccel
-            hw = HWAccel(device_type="cuda", allow_software_fallback=True)
-        with (cuda_init_gate("import nvdec open") if hw is not None else contextlib.nullcontext()):
-            container = av.open(job.path, hwaccel=hw)
-        try:
-            stream = next(s for s in container.streams if s.type == "video")
-            stream.thread_type = "AUTO"
-            dur = float(stream.duration * stream.time_base) if stream.duration else (
-                container.duration / 1e6 if container.duration else None)
+
+        def opened(dur: float | None, hw: bool) -> None:
             job.duration_s = round(dur, 2) if dur else None
-            job.hw_decode = hw is not None          # NVDEC requested (falls back to CPU if the codec isn't supported)
-            step = 1.0 / max(0.5, job.sample_fps)
-            next_t = 0.0
-            for frame in container.decode(stream):
-                if job.cancel.is_set():
-                    raise RuntimeError("cancelled")
-                if frame.pts is None:
-                    continue
-                t = float(frame.pts * stream.time_base)
-                if t + 1e-6 < next_t:
-                    continue
-                next_t = t + step
-                img = frame.to_ndarray(format="bgr24")
-                clock["t"] = start_ts + t
-                people, vehicles = detect_people_and_vehicles(det, img)
-                indexer.step(img, people)
-                vehicle_indexer.step(img, vehicles)
-                job.frames += 1
-                if dur:
-                    job.progress = min(0.99, t / dur)
-                flush()
-            indexer.flush()
-            vehicle_indexer.flush()
-            flush(force=True)
-        finally:
-            with (cuda_init_gate("import nvdec close") if hw is not None else contextlib.nullcontext()):
-                container.close()
+            job.hw_decode = hw
+
+        def on_frame(img, ts: float, t: float) -> None:
+            clock["t"] = ts
+            people, vehicles = detect_people_and_vehicles(det, img)
+            indexer.step(img, people)
+            vehicle_indexer.step(img, vehicles)
+            job.frames += 1
+            if job.duration_s:
+                job.progress = min(0.99, t / job.duration_s)
+            flush()
+
+        decode_piece(Piece(job.path, 0.0, None, start_ts), sample_fps=job.sample_fps,
+                     on_frame=on_frame, cancel=job.cancel, on_open=opened)
+        indexer.flush()
+        vehicle_indexer.flush()
+        flush(force=True)
 
     await loop.run_in_executor(None, decode_all)
     job.status, job.progress, job.finished_at = "ready", 1.0, time.time()

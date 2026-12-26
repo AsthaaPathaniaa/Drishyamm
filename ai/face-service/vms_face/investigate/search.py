@@ -131,14 +131,78 @@ MATCH_GOOD = 0.005
 BASELINE_TEXT = {"vehicle": "a photo of a vehicle"}
 
 
-def baseline_text(object_class: str | None) -> str:
-    return BASELINE_TEXT.get(object_class or "", "a photo of a person")
+def baseline_text(object_class: str | None, *, gender: str | None = None, top: str | None = None,
+                  bottom: str | None = None, vehicle_colour: str | None = None, vehicle_type: str | None = None) -> str:
+    """What the filters alone already say about a picture. The margin then
+    measures only the rest of the description: for "man, headphones" the
+    baseline is "a man", so a man without headphones gains nothing for being
+    a man and drops out (against "a person", every man scored above zero)."""
+    if object_class == "vehicle":
+        noun = " ".join(w for w in (vehicle_colour, vehicle_type or "vehicle") if w)
+        return f"a photo of a {noun}"
+    if object_class not in (None, "", "person"):
+        return BASELINE_TEXT.get(object_class, "a photo of a person")
+    subject = {"male": "man", "female": "woman"}.get(gender or "", "person")
+    worn = [w for w in (f"a {top} top" if top else "", f"{bottom} trousers" if bottom else "") if w]
+    return f"a photo of a {subject}" + (f" wearing {' and '.join(worn)}" if worn else "")
 
 
 def match_label(margin: float | None) -> str | None:
     if margin is None:
         return None
     return "strong" if margin >= MATCH_STRONG else "good" if margin >= MATCH_GOOD else "possible"
+
+
+# Words beyond the filters ("man, headphones"): a picture is kept only when it
+# fits them clearly better than it fits everyday objects in general. Measured
+# on the office cameras (2026-12-22, 195 tracks): top-down desk shots fit
+# "headphones", "a cup", "a pen"… all about equally (cables, clutter), so the
+# raw margin let them through; against the average of these objects they drop,
+# while the man actually wearing headphones keeps 7 of his 8 tracks in the top
+# 10. Above CONTRAST_MIN nobody passed for "helmet" or "mask" (none present).
+CONTRAST_OBJECTS = (
+    "a cup", "a bag", "a pen", "a watch", "a book", "a bottle", "a lanyard", "a cap", "glasses", "a mask",
+    "an umbrella", "a helmet", "a laptop", "a phone", "headphones", "a backpack",
+)
+CONTRAST_MIN = 0.025
+CONTRAST_STRONG = 0.035
+# How far below the best fit a result may sit. Every picture of one scene
+# shifts together (same desks, same light), so a cut relative to the best
+# match holds across cameras where a fixed one doesn't: on the office cameras
+# the headphone wearer sat at 0.039–0.046, the desk shots at ≤ 0.035.
+CONTRAST_SPREAD = 0.01
+
+
+def contrast_texts(baseline: str, words: Sequence[str]) -> tuple[str, list[str]]:
+    """(the description, the same sentence with each everyday object) — the
+    objects the description itself names are left out of the comparison."""
+    asked = " and ".join(words)
+    named = {w.lower().rstrip("s") for w in words}
+    others = [o for o in CONTRAST_OBJECTS if o.split()[-1].rstrip("s") not in named]
+    return f"{baseline} with {asked}", [f"{baseline} with {o}" for o in others]
+
+
+def apply_contrast(hits: list[dict], probe: Sequence[float], others: np.ndarray) -> list[dict]:
+    """Keep the hits that fit the description better than the average everyday
+    object by CONTRAST_MIN; best first. Their margin is that difference."""
+    if not hits:
+        return []
+    probe_v = np.asarray(probe, dtype=np.float32)
+    others = np.asarray(others, dtype=np.float32)
+    out = []
+    for h in hits:
+        if h.get("vector") is None:
+            continue
+        v = np.asarray(h["vector"], dtype=np.float32)
+        margin = float(v @ probe_v) - float((others @ v).mean())
+        if margin < CONTRAST_MIN:
+            continue
+        out.append({**h, "margin": round(margin, 4), "match": "strong" if margin >= CONTRAST_STRONG else "good"})
+    out.sort(key=lambda h: h["margin"], reverse=True)
+    if out:
+        floor = out[0]["margin"] - CONTRAST_SPREAD
+        out = [h for h in out if h["margin"] >= floor]
+    return out
 
 
 def apply_margins(hits: list[dict], base_vector: Sequence[float], *, keep_below_zero: bool) -> list[dict]:
@@ -227,7 +291,8 @@ def result_row(hit: dict, *, camera_codes: dict[str, str]) -> dict:
         "first_seen": first.isoformat(),
         "last_seen": last.isoformat(),
         "score": hit["score"],
-        "match": match_label(hit.get("margin")),          # strong | good | possible | None (no description)
+        "match": hit.get("match") or match_label(hit.get("margin")),          # strong | good | possible | None (no description)
+        "margin": hit.get("margin"),                      # fit beyond the filters; None without a description
         "cosine": round(hit["cosine"], 4) if hit.get("cosine") is not None else None,
         "matched": hit.get("boosts", []),
         "attributes": attrs,

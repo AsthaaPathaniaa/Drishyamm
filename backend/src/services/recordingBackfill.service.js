@@ -302,7 +302,9 @@ async function pullChunk(job) {
 function pullFrom(job, sourceUrl) {
   const { camera, start, end } = job;
   const day = dayKey(start);
-  const dir = path.join(RECORDINGS_DIR, streamingService.pathName(camera.monitorId), day);
+  // job.outFile (investigation indexing): one file at that path, kept out of
+  // the camera's recordings dir so recordingSync never uploads or deletes it.
+  const dir = job.outFile ? path.dirname(job.outFile) : path.join(RECORDINGS_DIR, streamingService.pathName(camera.monitorId), day);
   const tmp = path.join(dir, `.backfill-${start}.part`);
   const durSec = Math.round((end - start) / 1000);
 
@@ -329,7 +331,14 @@ function pullFrom(job, sourceUrl) {
     proc.on('close', async () => {
       clearTimeout(killer);
       const got = fs.existsSync(tmp) ? await probeDurationSec(tmp) : 0;
-      if (got >= MIN_USEFUL_SEC) {
+      if (got >= MIN_USEFUL_SEC && job.outFile) {
+        try {
+          fs.renameSync(tmp, job.outFile);
+          return resolve({ ok: true, gotSec: got, file: job.outFile });
+        } catch (err) {
+          tail += ` rename: ${err.message}`;
+        }
+      } else if (got >= MIN_USEFUL_SEC) {
         // Ordinary segment names, so recordingSync uploads them as usual.
         try {
           const files = got > CLIP_SEC * 1.2 ? await splitClips(tmp, dir, start) : null;
@@ -633,5 +642,5 @@ function stop() {
   if (_timer)     { clearInterval(_timer);    _timer = null; }
 }
 
-module.exports = { start, stop, runBackfill };
+module.exports = { start, stop, runBackfill, pullChunk, failureKind };
 module.exports._internals = { cloudSpan, closedGaps, chunksOf, failureKind, planJobs, coverage, localEnd, splitClips };

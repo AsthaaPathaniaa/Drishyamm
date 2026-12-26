@@ -95,6 +95,26 @@ export const synopsisService = {
   },
 };
 
+// ── Recording backfill (I-1): index past footage of a camera ─────────
+export const backfillService = {
+  async start({ monitorId, from, to }) {
+    const { data } = await api.post('/investigate/backfill', { monitorId, from, to });
+    return data;
+  },
+  async list(monitorId) {
+    const { data } = await api.get('/investigate/backfill', { params: monitorId ? { monitorId } : {} });
+    return data.jobs || [];
+  },
+  async status(jobId) {
+    const { data } = await api.get(`/investigate/backfill/${encodeURIComponent(jobId)}`);
+    return data;
+  },
+  async cancel(jobId) {
+    const { data } = await api.delete(`/investigate/backfill/${encodeURIComponent(jobId)}`);
+    return data;
+  },
+};
+
 // ── Ask Drishyam (I-8) and Summaries (I-9) ───────────────────────────
 export const askService = {
   async ask(question) {

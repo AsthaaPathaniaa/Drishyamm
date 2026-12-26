@@ -4,7 +4,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-quer
 import Hls from 'hls.js';
 import {
   AlertTriangle, ArrowRight, Bookmark, Camera as CameraIcon, CalendarDays, Check, ChevronDown, CirclePlay,
-  Clock, Loader2, Maximize, Pause, Play, RotateCcw, RotateCw, Video, Volume2, VolumeX, ShieldCheck, Footprints, FolderPlus, FastForward, Clapperboard, AudioLines,
+  Clock, Loader2, Maximize, Pause, Play, RotateCcw, RotateCw, Video, Volume2, VolumeX, ShieldCheck, Footprints, FolderPlus, FastForward, Clapperboard, AudioLines, ScanSearch,
 } from 'lucide-react';
 import { cn } from '@/core/lib/utils';
 import TimeField from '@/core/ui/TimeField';
@@ -23,6 +23,7 @@ import ClipExport from '@/core/pages/playback/ClipExport';
 import EvidenceExportDialog from '@/modules/investigation/EvidenceExportDialog';
 import AddToCaseDialog from '@/modules/investigation/AddToCaseDialog';
 import SynopsisDialog from '@/modules/investigation/SynopsisDialog';
+import BackfillDialog from '@/modules/investigation/BackfillDialog';
 import { speechService } from '@/core/services/investigate';
 import { itemFrom } from '@/modules/investigation/case-model';
 import { journeyService } from '@/core/services/investigate';
@@ -314,6 +315,11 @@ export default function NvrPlayback() {
   }, [activityQuery.data]);
   const [skim, setSkim] = useState(false);
   const [synopsisOpen, setSynopsisOpen] = useState(false);
+  const [backfillOpen, setBackfillOpen] = useState(false);
+  // A finished "Analyse recordings" run adds tracks to this range: reload the activity shading.
+  const onBackfillIndexed = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ['playback', 'activity', monitorId] });
+  }, [queryClient, monitorId]);
   const skimInfo = activity ? skimTotals(activity.ranges, span.start, Math.min(span.end, now)) : null;
   // Read by the video's timeupdate handler; kept current by the effect below.
   const skimRef = useRef(null);
@@ -1474,6 +1480,12 @@ export default function NvrPlayback() {
                           <AudioLines className="h-4 w-4" />
                         </PlayerButton>
                       ) : null}
+                      {canTrack ? (
+                        <PlayerButton label="Analyse recordings: find the people and vehicles in this range so they can be searched"
+                          onClick={() => setBackfillOpen(true)} disabled={!camera}>
+                          <ScanSearch className="h-4 w-4" />
+                        </PlayerButton>
+                      ) : null}
                       {activity ? (
                         <PlayerButton label="Synopsis: only the busy moments of this range, sped up, as one video"
                           onClick={() => setSynopsisOpen(true)} disabled={!camera}>
@@ -1585,6 +1597,10 @@ export default function NvrPlayback() {
             ) : null}
           </>) : null}
         />
+        {backfillOpen && camera ? (
+          <BackfillDialog open onOpenChange={setBackfillOpen} camera={camera} from={span.start} to={span.end}
+            onIndexed={onBackfillIndexed} />
+        ) : null}
         {synopsisOpen && camera ? (
           <SynopsisDialog open onOpenChange={setSynopsisOpen} camera={camera} from={span.start} to={Math.min(span.end, now)} />
         ) : null}

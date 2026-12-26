@@ -142,6 +142,10 @@ class ParsedQuery:
     gender: str | None = None                  # "male" | "female": a wish, see MALE_WORDS
     browse: bool = False                       # nothing to describe: everyone, newest first
     describes: bool = False                    # words beyond "person"/"man"/"woman": clothes, bag, phone…
+    # Words beyond the chips too ("headphones", "phone", "backpack"): the chips
+    # alone can't vouch for a result, the picture has to fit these as well.
+    extra: bool = False
+    extra_words: list[str] = field(default_factory=list)
     unknown_places: list[str] = field(default_factory=list)       # "gate 2" matching no camera
     suggestions: dict[str, list[str]] = field(default_factory=dict)  # unknown place → close camera names
 
@@ -160,6 +164,8 @@ class ParsedQuery:
             "gender": self.gender,
             "browse": self.browse,
             "describes": self.describes,
+            "extra": self.extra,
+            "extra_words": self.extra_words,
             "unknown_places": self.unknown_places,
             "suggestions": self.suggestions,
         }
@@ -317,6 +323,11 @@ def parse(
     out.browse = not describing and not (out.top_colour or out.bottom_colour or out.vehicle_colour)
     out.describes = any(w not in PERSON_WORDS | MALE_WORDS | FEMALE_WORDS and w not in VEHICLE_WORDS
                         and w not in VEHICLE_TYPES for w in describing)
+    out.extra_words = [w for w in (x.strip(",;।") for x in describing)
+                       if w and w not in PERSON_WORDS | MALE_WORDS | FEMALE_WORDS and w not in VEHICLE_WORDS
+                       and w not in VEHICLE_TYPES and w not in COLOURS and w not in TOP_WORDS | BOTTOM_WORDS
+                       and w not in STOP_WORDS]
+    out.extra = bool(out.extra_words)
     if not text:
         text = {"vehicle": "a vehicle"}.get(out.object_class or "", "a person")
     elif re.match(r"(?i)^(he|she|him|her|they|them)\b", text):
