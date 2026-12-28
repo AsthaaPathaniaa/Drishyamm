@@ -609,3 +609,53 @@ test('a draft is never diagnosed: nothing is wrong with a zone still being drawn
   assert.equal(rows[0].blocked, null);
   assert.equal(rows[0].restricted, false);
 });
+
+// ── paused ──────────────────────────────────────────────────────────────────
+// A zone can now be stood down without being deleted, and the row has to say
+// so: a zone that is not guarding must not look like one that is. The rail
+// reads `paused` for the badge, for the icon (which it takes off the green
+// tick) and for the wording of the menu item.
+
+test('a stored zone that is switched off reads as paused', () => {
+  const rows = rowsAt(DAY, {
+    saved: { ...SAVED, server: { ...SAVED.server, enabled: false } },
+  });
+  const server = rows.find((z) => z.id === 'server');
+  assert.equal(server.paused, true);
+  // Still a configured, no-entry zone -- the pause says whether it is doing
+  // its job, not what its job is. A row that dropped either fact would make a
+  // paused lockout indistinguishable from a counting area.
+  assert.equal(server.configured, true);
+  assert.equal(server.restricted, true);
+});
+
+test('a zone nobody has paused is not marked paused, including every zone saved before the flag', () => {
+  const rows = rowsAt(DAY);
+  // SAVED carries no `enabled` at all: the column defaults to true and the
+  // engine arms these zones, so inferring "paused" from silence would put the
+  // badge on every zone in an existing deployment.
+  assert.deepEqual(rows.map((z) => z.paused), [false, false]);
+  assert.equal(rowsAt(DAY, { saved: { ...SAVED, lobby: { ...SAVED.lobby, enabled: true } } })
+    .find((z) => z.id === 'lobby').paused, false);
+});
+
+test('a draft cannot be paused: there is no armed row to switch off', () => {
+  const rows = zoneRows({
+    saved: {}, regionZones: [], at: DAY,
+    draft: { id: 'draft-1', name: 'New zone', cameras: ['m9'] },
+  });
+  assert.equal(rows[0].paused, false);
+});
+
+test('pausing a zone does not hide the obstacle waiting for it on resume', () => {
+  // The route re-checks the camera's detector when a zone is re-enabled, so
+  // the diagnosis on a paused row is what the operator will be refused with.
+  // Silencing it while paused would move that news to the moment it blocks
+  // them.
+  const rows = zoneRows({
+    saved: { server: { ...SAVED.server, enabled: false } },
+    regionZones: [], at: DAY, camByMonitor: REGISTRY, plan: FULL,
+  });
+  assert.equal(rows[0].paused, true);
+  assert.ok(rows[0].blocked, 'a paused zone still reports what is in its way');
+});

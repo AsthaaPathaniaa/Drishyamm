@@ -95,7 +95,11 @@ import { aiService } from '@/core/services/ai';
 import { buildEnablePayload } from '@/core/services/aiCamera';
 import { useOccupancy } from '../useOccupancy';
 import { consentCopy } from '@/modules/headcount/counting-status';
-import { defaultRoom, removeRoom, saveRoom } from '../room-settings';
+import { defaultRoom, pauseRoom, removeRoom, saveRoom } from '../room-settings';
+// Live or paused. `storedPause` is the rule that the EDITOR does not own this
+// field -- the rail toggles it on a zone that may be open here, and a draft
+// seeded before that must not answer for it.
+import { storedPause } from './zone-pause';
 import {
   boundaryOn, colorsOnCamera, hasShape, newZoneId, zonesOnCamera,
 } from '../zone-model';
@@ -343,6 +347,38 @@ export default function ZoneSetup() {
     onZoneDeleted(res.rooms, res.error || `${t.name} deleted.`, t.id);
   };
 
+  // ── Pausing a zone ────────────────────────────────────────────────────────
+  // A zone could be live or deleted and nothing in between, so an operator who
+  // wanted a zone to stop alarming for an afternoon deleted it and drew it
+  // again the next morning. This stands it down and puts it back: the row, the
+  // boundary, the capacity, the allow-list, the schedule and the breaches it
+  // already raised all stay exactly where they are.
+  //
+  // NO CONFIRM, and no optimistic flip. The server is asked first and the
+  // screen follows it (room-settings' `pauseRoom` says why that order and not
+  // delete's), so the state on the row is a state the engine agrees with. One
+  // at a time: `pausingId` is held for the length of the request, because two
+  // menus firing at once on the same zone would land in whichever order the
+  // network chose.
+  const [pausingId, setPausingId] = useState(null);
+
+  const togglePause = async ({ id, name, paused }) => {
+    if (pausingId) return;
+    setPausingId(id);
+    const res = await pauseRoom(id, !paused);
+    setPausingId(null);
+    setRooms(res.rooms);
+    const notices = res.notices || [];
+    // A RESUME can come back "saved, but not guarding yet" -- the pipeline
+    // cannot see the zone for a few seconds -- so the sentence does not claim
+    // it is guarding when the server has just said it is not. It is the only
+    // place the operator could learn that.
+    const done = paused
+      ? (notices.length ? `${name} is switched back on. ${notices.join(' ')}` : `${name} is guarding again.`)
+      : `${name} is paused. It is not guarding until you resume it.`;
+    setFlash(res.error || done);
+  };
+
   // ── Stopping a gate ───────────────────────────────────────────────────────
   // The footfall service has no delete: a gate IS a camera with counting
   // switched on, so switching it off is the whole operation. Everything that
@@ -442,6 +478,7 @@ export default function ZoneSetup() {
               onPick={pickZone}
               onPickGate={pickGate}
               onStopGate={askStopGate}
+              onTogglePause={togglePause}
               pendingId={pending?.id || null}
               ready={ready}
               regionZones={regionZones}
@@ -514,6 +551,7 @@ export default function ZoneSetup() {
         onAskDelete={askDelete}
         onCam={(cam) => go({ cam })}
         onStopGate={askStopGate}
+        onTogglePause={togglePause}
         pendingId={pending?.id || null}
         onCancel={cancel}
         gates={gates}
@@ -724,7 +762,7 @@ function seedFrom(zone, saved, camByMonitor, kind) {
 
 function ZoneEditorPage({
   zone, saved, regionZones, cameras, camByMonitor, camParam, group, onGroup, gates, onRefreshGates, isNew,
-  pendingId, onPickZone, onPickGate, onStopGate, onAddZone, onAskDelete, onCam, onSaved, onCancel,
+  pendingId, onPickZone, onPickGate, onStopGate, onTogglePause, onAddZone, onAskDelete, onCam, onSaved, onCancel,
   ready, dirtyRef, flash, footfallDown, gatesReady, onRefreshRegistry, kind,
   guardIntent = null, openSection = null,
 }) {
@@ -783,7 +821,15 @@ function ZoneEditorPage({
   // The zones as they would be if this draft were saved: every other saved
   // zone, plus this one as it stands. The rail, the bar and the canvas all read
   // this one set, so an unsaved zone already shows up everywhere it will be.
-  const working = useMemo(() => ({ ...saved, [draft.id]: draft }), [saved, draft]);
+  // The pause is the one field taken back off the draft: the rail can pause
+  // THIS zone while it is open here, which writes the store and not the draft,
+  // so a camera-tree row reading the draft would go on saying Live over a zone
+  // that had just been stood down. The save path applies the same rule from
+  // the other end (room-settings' saveRoom).
+  const working = useMemo(
+    () => ({ ...saved, [draft.id]: { ...draft, ...storedPause(saved[draft.id]) } }),
+    [saved, draft],
+  );
   const colors = colorsOnCamera(working, activeCam);
   const zonesHere = zonesOnCamera(working, activeCam).map((z) => ({ id: z.id, name: z.name, color: colors[z.id] }));
   const others = zonesHere
@@ -1169,6 +1215,7 @@ function ZoneEditorPage({
               onPick={onPickZone}
               onPickGate={onPickGate}
               onStopGate={onStopGate}
+              onTogglePause={onTogglePause}
               pendingId={pendingId}
               ready={ready}
               regionZones={regionZones}

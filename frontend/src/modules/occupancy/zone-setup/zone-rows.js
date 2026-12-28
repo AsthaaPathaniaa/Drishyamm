@@ -39,6 +39,10 @@
 import { PROFILE_BY_ID, withinHours } from '../occupancy-data.js';
 import { BROKEN_LABEL } from '../zone-model.js';
 import { ACCESS_MODE_BY_ID, alarmsOnEntry } from './access-data.js';
+// Live or paused, asked through the module that answers it everywhere else --
+// the rail words its menu item from the same function, so the badge on a row
+// and the item in that row's menu cannot describe different zones.
+import { isPaused } from './zone-pause.js';
 // Relative, not '@/', for the same reason the rest of this file is pure: it
 // has to run under `node --test`. zoneDetector has no imports of its own.
 import { faceProducing, bodyProducing } from '../../../core/services/zoneDetector.js';
@@ -327,6 +331,18 @@ function row(id, live, room, at, byMon, plan, guardIntent) {
     id,
     label: live?.label || room?.name || 'Unnamed zone',
     restricted,
+    // SWITCHED OFF BY THE OPERATOR, and nothing else. Not a fault, so it does
+    // not go through `blocked`: a paused zone is doing exactly what it was
+    // told to do, and a wrench on it would send an operator looking for the
+    // break. It is reported because the alternative is a row that looks
+    // armed -- a green tick over a room nothing is watching, which is the
+    // same silence this list was built to end.
+    //
+    // The DIAGNOSIS on a paused zone is deliberately left in place. A camera
+    // with no detector still cannot carry this zone, and that is exactly what
+    // the server refuses the resume with, so the operator reads the obstacle
+    // before they meet it rather than after.
+    paused: isPaused(room),
     // THE ORDER IS THE DESIGN, one level up from blockedBy's own ordering.
     // A real fault always wins: `countingOnly` is advice about a zone that
     // WORKS, and a zone whose camera has AI off has a worse problem than the
@@ -444,6 +460,10 @@ export function zoneRows({
       // drawn, and saying so would be the page complaining about itself.
       restricted: false,
       blocked: null,
+      // A zone still being drawn has never been armed, so it cannot be
+      // paused: there is no row on the server to switch off. The rail offers
+      // no pause on it either, for the same reason it offers no delete.
+      paused: false,
       cameras: draft.cameras || [],
       count: null,
       capacity: Number(draft.maxCapacity) || 0,

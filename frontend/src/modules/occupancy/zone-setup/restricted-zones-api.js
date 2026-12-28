@@ -17,6 +17,7 @@
  *   severity critical|warn|info  priority critical|high|medium|low
  *   alertAfterSec                dwellSec
  *   maxCapacity                  maxOccupancy
+ *   enabled (live / paused)      enabled
  *
  * What does NOT fit, and is kept on the browser alongside: the individual
  * whitelist, the loitering ceiling and the privacy mode. The server model has
@@ -39,6 +40,10 @@
  * over its cap alarmed on every person instead. The capacity now round-trips.
  */
 import api from '@/core/services/api';
+// Live or paused, asked through the one module that answers it -- the rail
+// words its menu item from the same functions, and a zone that reads live in
+// the list while the save path sends "paused" is the drift this prevents.
+import { pauseFromApi, pauseToApi } from './zone-pause.js';
 
 // ── Coordinates ─────────────────────────────────────────────────────────────
 // The app stores normalised pairs because a zone has to survive the camera
@@ -131,6 +136,11 @@ export function toApi(room, { cameraName } = {}) {
     // back to entry alerts, which is what an operator who removed the limit
     // asked for.
     maxOccupancy: Number(room.maxCapacity) > 0 ? Math.round(Number(room.maxCapacity)) : null,
+    // LIVE OR PAUSED. Stated on a create, and on an update only when this
+    // record knows the answer -- zone-pause.js holds the whole of that rule
+    // and the reason it is not one rule. Spread last because it is the one
+    // field here that may contribute no key at all.
+    ...pauseToApi(room),
   };
 }
 
@@ -183,6 +193,11 @@ export function fromApi(zone) {
     // record, so returning `undefined` here would blank a capacity the operator
     // set before this field round-tripped; omitting the key preserves it.
     ...(Number(zone.maxOccupancy) > 0 ? { maxCapacity: Number(zone.maxOccupancy) } : null),
+    // Whether the zone is guarding at all. Read back for the same reason the
+    // capacity is: without it a zone paused on one screen came back live on
+    // the next sync, and the pause looked like a control that did nothing.
+    // A row that says nothing is left unanswered -- see zone-pause.js.
+    ...pauseFromApi(zone),
     access: {
       mode,
       roles: allowed,
@@ -225,6 +240,38 @@ export async function putZone(room, opts) {
   const back = data?.zone
     ? fromApi(data.zone)
     : { ...fromApi({ ...payload, id: room.zoneId }), zoneId: room.zoneId };
+  return notices.length ? { ...back, notices } : back;
+}
+
+/**
+ * Pause or resume one stored zone, and change nothing else about it.
+ *
+ * `{ enabled }` ALONE. The route patches only the keys it is sent
+ * (restrictedZone.controller.js update), so a body carrying the whole zone
+ * would make a pause into a full save -- rewriting the boundary, the
+ * allow-list and the schedule from whatever this browser happens to hold,
+ * which on a stale tab is how an operator "pauses" a zone and silently
+ * restores last week's shape. The same restraint, for the same reason, as
+ * `{ enabled: false }` on the head-count route in ZoneSetup's stopCounting.
+ *
+ * `notices` is carried through exactly as `putZone` carries it: the server
+ * says here when a zone is stored but not yet guarding, and a zone being
+ * RESUMED needs that sentence as much as a new one does -- it is the only
+ * place the operator can learn that the thing they just switched back on is
+ * not watching yet.
+ *
+ * It does NOT catch. Pausing a zone that is still armed, or resuming one that
+ * is not, are the two states this control exists to make visible, so a failure
+ * belongs to the caller that can tell the operator about it (room-settings'
+ * `pauseRoom`), not to a `return` that reports success it did not have.
+ */
+export async function setZonePaused(zoneId, paused) {
+  const { data } = await api.put(`/restricted-zones/${zoneId}`, { enabled: !paused });
+  const notices = Array.isArray(data?.notices) ? data.notices.filter(Boolean) : [];
+  // The server's own row when it sent one, so the record is refreshed by the
+  // same reader every other write uses. With no row to read, the one fact
+  // this call establishes is the flag it just set.
+  const back = data?.zone ? fromApi(data.zone) : { zoneId, enabled: !paused };
   return notices.length ? { ...back, notices } : back;
 }
 

@@ -43,7 +43,10 @@ import { alarmOnlyZone, defaultAccess } from './zone-setup/access-data';
 // The operator's answer to "what is this zone for", read here so a guard does
 // not start life wearing a counting area's numbers.
 import { roomSeedForKind } from './zone-setup/zone-kind';
-import { deleteZone, listZones, putZone } from './zone-setup/restricted-zones-api';
+import { deleteZone, listZones, putZone, setZonePaused } from './zone-setup/restricted-zones-api';
+// Which record answers for "is this zone paused", and what a save may say
+// about it. The editor's draft deliberately does not -- see storedPause.
+import { storedPause } from './zone-setup/zone-pause.js';
 // Which of the three things that can name a camera is allowed to -- see
 // camera-name.js. Asked here so the name STORED beside a zone and the name
 // SHOWN on that zone's screen can never come from two different rules.
@@ -319,8 +322,20 @@ function fallbackRegistry(monitorId, cameraId, enabled) {
  */
 export async function saveRoom(room, opts = {}) {
   const rooms = loadRooms();
-  const zone = normalizeZone(room.id || room.monitorId, { boundaries: {}, ...room });
-  const prev = rooms[zone.id];
+  const prev = rooms[room.id || room.monitorId];
+  // THE PAUSE COMES FROM THE STORE, NOT FROM WHAT WAS HANDED IN.
+  //
+  // It is the one field on a zone that nothing in the editor edits: it is
+  // toggled from the rail, on a zone that may be the one open in the editor,
+  // and that editor seeded its draft before the operator touched it. So the
+  // draft's copy is stale from that moment on, and saving the zone afterwards
+  // -- to rename it, to move a corner -- would resume a zone somebody paused,
+  // with nothing on screen to say it had happened.
+  //
+  // Applied here rather than in the editor because this is the one place that
+  // holds both the incoming record and the stored one, so every caller of
+  // saveRoom gets the rule rather than the caller that remembered it.
+  const zone = normalizeZone(room.id || room.monitorId, { boundaries: {}, ...room, ...storedPause(prev) });
   const next = { ...rooms, [zone.id]: { ...zone, updatedAt: Date.now() } };
   const stored = writeRooms(next);
 
@@ -410,6 +425,69 @@ export async function saveRoom(room, opts = {}) {
     notices,
     error: partialNote('Saved on this browser, but', failures),
   };
+}
+
+/**
+ * Pause or resume one zone: on the SERVER first, and here only if that landed.
+ *
+ * A paused zone keeps everything -- its boundary, its capacity, its
+ * allow-list, its schedule and its breach history. It simply stops being
+ * armed: `isArmed()` is "enabled AND inside its window" (zoneArming.js), the
+ * intrusion engine takes an early exit on anything that is not, and the camera
+ * selector leaves a paused zone's camera out of its query, so that view is not
+ * even decoded for it. Before this, the only way to stop a zone was to delete
+ * it and draw it again afterwards.
+ *
+ * THE ORDER IS THE WHOLE OF IT, and it is deliberately the opposite of
+ * `removeRoom` below -- which writes the cache whatever the server says,
+ * because an operator who asked for a zone to be gone from this browser has
+ * had their answer either way. A pause is a claim about what is GUARDING a
+ * room right now, and this browser is not where that is decided. Writing it
+ * here first would put "Paused" on a zone that is still armed, or -- the one
+ * that matters -- leave "Live" showing while the room is watched by nothing.
+ * So the flag moves only after the row has.
+ *
+ * ONE FIELD is written back, not the zone the response carries. This call
+ * sent one key, so the answer settles one key; folding the whole served row
+ * over the local record would let a pause overwrite a boundary or a whitelist
+ * that this request never mentioned.
+ *
+ * `notices` is passed up unchanged: resuming a zone can come back "saved, but
+ * not guarding yet", and that sentence is the only way the operator learns
+ * that the zone they just switched back on is not watching yet.
+ *
+ * Returns `{ rooms, notices, error }` -- `error` is a sentence about what is
+ * true NOW, not a stack trace, and the zone is left exactly as it was.
+ */
+export async function pauseRoom(id, paused) {
+  const rooms = loadRooms();
+  const zone = rooms[id];
+  // Never saved to the server, so there is no row to arm or disarm. Nothing
+  // is guarding it either way, and silently flipping a local flag would be a
+  // control that reports success over a server that was never asked.
+  if (!zone?.zoneId) {
+    return { rooms, notices: [], error: 'This zone has not been saved yet, so there is nothing arming it to pause.' };
+  }
+  try {
+    const back = await setZonePaused(zone.zoneId, paused);
+    const enabled = typeof back?.enabled === 'boolean' ? back.enabled : !paused;
+    const next = { ...rooms, [id]: { ...zone, enabled, updatedAt: Date.now() } };
+    writeRooms(next);
+    return { rooms: next, notices: Array.isArray(back?.notices) ? back.notices : [], error: null };
+  } catch (err) {
+    // The SERVER's own words when it gave any. Resuming is refused with a
+    // reason an operator can act on -- the camera has no detector on it
+    // (409), or the account has no restricted-zone licence free -- and
+    // "something went wrong" would throw away the only sentence that says
+    // what to do next.
+    const why = err?.response?.data?.message;
+    const still = paused ? 'it is still guarding' : 'it is still paused';
+    return {
+      rooms,
+      notices: [],
+      error: `${why || 'The server refused that change.'} Nothing changed, so ${still}.`,
+    };
+  }
 }
 
 /**
