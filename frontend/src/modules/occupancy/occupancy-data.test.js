@@ -107,3 +107,131 @@ test('a gate that is switched off is still not listed at all', () => {
   const zones = buildLineZones({ cameras: [cam({ footfall_enabled: false })] });
   assert.equal(zones.length, 0);
 });
+
+// ── Rooms: is the camera counting, and does the card say so? ────────────────
+//
+// THE DROP THESE PIN. A room card printed "No data" beside its own live
+// number. `offline` was `streams.every((s) => s.status !== 'online')`, and the
+// head-count worker publishes five statuses -- starting, online, reconnecting,
+// stopped, error -- of which only one is that word. So a stream re-establishing
+// its RTSP session, which still publishes counts, forced the room to `idle`,
+// and `idle` was labelled "No data" while the card rendered `6 / 11` from the
+// same payload. Four separate situations shared that one sentence; they are
+// now four.
+
+import {
+  COUNT_FRESH_SEC, STATUS_LABEL, buildRegionZones, feedState, regionStatus,
+} from './occupancy-data.js';
+
+/** One head-count stream, the way GET /streams serialises one. */
+const stream = (over = {}) => ({
+  id: 'm1',
+  name: 'Lobby cam',
+  status: 'online',
+  counts: { heads: 6 },
+  zone_counts: {},
+  count_age_s: 2,
+  count_reliable: true,
+  connected: true,
+  seconds_since_last_frame: 0.4,
+  ...over,
+});
+
+const roomOf = (s, rooms = {}) => buildRegionZones([s], {}, rooms)[0];
+
+test('feedState: the five statuses the detector actually publishes', () => {
+  assert.equal(feedState(stream({ status: 'online' })), 'counting');
+  assert.equal(feedState(stream({ status: 'stopped' })), 'dark');
+  assert.equal(feedState(stream({ status: 'error' })), 'dark');
+  // The two that used to read as a dead camera. Both are still being fed.
+  assert.equal(feedState(stream({ status: 'reconnecting' })), 'counting');
+  assert.equal(feedState(stream({ status: 'starting' })), 'counting');
+  assert.equal(feedState(null), 'dark');
+});
+
+test('feedState: a fresh count beats any status string, including an unknown one', () => {
+  // The safety net. A status nobody anticipated must not silently join the
+  // dead while the detector is still handing us numbers.
+  assert.equal(feedState(stream({ status: 'degraded', count_age_s: 1 })), 'counting');
+  assert.equal(feedState(stream({ status: undefined, count_age_s: 1 })), 'counting');
+});
+
+test('feedState: without a fresh count, a non-online stream is reconnecting, not dark', () => {
+  const old = { status: 'reconnecting', count_age_s: COUNT_FRESH_SEC + 1, seconds_since_last_frame: 120 };
+  assert.equal(feedState(stream(old)), 'reconnecting');
+  // No age at all is the same answer: unknown is not the same as stopped.
+  assert.equal(
+    feedState(stream({ status: 'reconnecting', count_age_s: null, seconds_since_last_frame: null })),
+    'reconnecting',
+  );
+});
+
+test('feedState: a stopped stream is dark however fresh its last number was', () => {
+  // Fresh-count-wins must not resurrect a stream the detector has let go.
+  assert.equal(feedState(stream({ status: 'stopped', count_age_s: 0 })), 'dark');
+});
+
+test('a reconnecting camera with six people does not say "No data"', () => {
+  // The reported symptom, end to end: 6 / 11 on the card, "No data" beside it.
+  const room = roomOf(stream({ status: 'reconnecting', counts: { heads: 6 } }),
+    { m1: { id: 'm1', name: 'Lobby', cameras: ['m1'], maxCapacity: 11 } });
+  assert.equal(room.count, 6);
+  assert.equal(room.capacity, 11);
+  assert.equal(room.offline, false);
+  assert.equal(room.counting, true);
+  assert.notEqual(room.status, 'idle');
+  assert.equal(STATUS_LABEL[room.status], 'Normal');
+});
+
+test('an empty room that is being counted reads Empty, not No data', () => {
+  const room = roomOf(stream({ counts: { heads: 0 } }));
+  assert.equal(room.count, 0);
+  assert.equal(room.counting, true);
+  assert.equal(room.status, 'empty');
+  assert.equal(STATUS_LABEL.empty, 'Empty');
+});
+
+test('a dropped feed keeps its last number and says it is reconnecting', () => {
+  const room = roomOf(stream({
+    status: 'reconnecting', counts: { heads: 6 }, count_age_s: 600, seconds_since_last_frame: 600,
+  }));
+  // The number stays on the card: a last-known six is more use than a blank.
+  assert.equal(room.count, 6);
+  assert.equal(room.counting, false);
+  assert.equal(room.offline, false);
+  assert.equal(room.status, 'stale');
+  assert.equal(STATUS_LABEL.stale, 'Reconnecting');
+});
+
+test('a stopped camera is the only one that reads as an absence of data', () => {
+  const room = roomOf(stream({ status: 'stopped' }));
+  assert.equal(room.offline, true);
+  assert.equal(room.status, 'idle');
+  assert.equal(STATUS_LABEL.idle, 'Not counting');
+});
+
+test('one live camera keeps a multi-camera room live', () => {
+  // Unchanged rule, re-pinned through the new test: one live view of a hall
+  // is still a live count of part of it.
+  const room = buildRegionZones(
+    [stream({ id: 'm1', status: 'stopped', counts: { heads: 0 } }),
+      stream({ id: 'm2', status: 'online', counts: { heads: 4 } })],
+    {},
+    { hall: { id: 'hall', name: 'Hall', cameras: ['m1', 'm2'], maxCapacity: 20 } },
+  )[0];
+  assert.equal(room.count, 4);
+  assert.equal(room.offline, false);
+  assert.equal(room.counting, true);
+});
+
+test('regionStatus: zero is a measurement, and the bands are untouched', () => {
+  assert.equal(regionStatus({ count: 0, capacity: 10, minCapacity: 0 }), 'empty');
+  assert.equal(regionStatus({ count: 0, capacity: 0, minCapacity: 0 }), 'empty');
+  // Under-staffed still wins over empty: a room with a minimum that is empty
+  // is a staffing problem, not a quiet one.
+  assert.equal(regionStatus({ count: 0, capacity: 10, minCapacity: 2 }), 'under');
+  assert.equal(regionStatus({ count: 1, capacity: 10, minCapacity: 0 }), 'ok');
+  assert.equal(regionStatus({ count: 8, capacity: 10, minCapacity: 0 }), 'busy');
+  assert.equal(regionStatus({ count: 9, capacity: 10, minCapacity: 0 }), 'full');
+  assert.equal(regionStatus({ count: 10, capacity: 10, minCapacity: 0 }), 'breach');
+});

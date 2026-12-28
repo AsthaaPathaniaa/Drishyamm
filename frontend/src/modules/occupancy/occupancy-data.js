@@ -24,10 +24,25 @@ import { directionFromCamera, lineFromCamera } from './gate-model.js';
 //          each zone can move it, or switch it off, with its warn threshold
 //   breach at or over capacity
 //   under  below the minimum required headcount (an under-staffed room)
-//   idle   nothing counted / camera offline
+//   empty  counted, and nobody is in the room
+//   stale  the feed was interrupted; the number shown is the last one counted
+//   idle   nothing is counting this room at all
+//
+// THOSE LAST THREE WERE ONE STATE, `idle`, LABELLED "No data". Four different
+// situations printed that same sentence: a room being counted with six people
+// in it, a room being counted with nobody in it, a feed that had dropped and
+// come back, and a camera nothing was watching. The first of those is the one
+// that got reported -- the card showed `6 / 11` beside the words "No data",
+// because the number came from the detector's count and the words came from a
+// status string the card never cross-checked against it.
+//
+// An operator cannot act on "No data". They can act on "Empty", on
+// "Reconnecting", and on "Not counting", and those are three different jobs:
+// nothing, wait, and go and switch something on.
 export const STATUS_LABEL = {
   ok: 'Normal', busy: 'Filling', full: 'Near capacity',
-  breach: 'Over capacity', under: 'Under-staffed', idle: 'No data',
+  breach: 'Over capacity', under: 'Under-staffed',
+  empty: 'Empty', stale: 'Reconnecting', idle: 'Not counting',
 };
 
 export const STATUS_CHIP = {
@@ -36,6 +51,12 @@ export const STATUS_CHIP = {
   full:   'bg-warning-soft text-warning-ink ring-warning-line',
   breach: 'bg-danger-soft  text-danger-ink  ring-danger-line',
   under:  'bg-info-soft    text-info-ink    ring-info-line',
+  // Quiet, but not grey: a counted room that happens to be empty is working,
+  // and reading it in the same ink as a camera nobody is watching is the
+  // confusion this split exists to end.
+  empty:  'bg-surface-muted text-fg-secondary ring-line',
+  // Amber, because the number on the card is real but no longer current.
+  stale:  'bg-warning-soft text-warning-ink ring-warning-line',
   idle:   'bg-surface-muted text-fg-muted   ring-line',
 };
 
@@ -44,7 +65,8 @@ export const STATUS_CHIP = {
 // instead of staying one hue in both modes.
 export const STATUS_BAR = {
   ok: 'var(--success)', busy: 'var(--warning)', full: 'var(--warning)',
-  breach: 'var(--danger)', under: 'var(--info)', idle: 'var(--line-strong)',
+  breach: 'var(--danger)', under: 'var(--info)',
+  empty: 'var(--line-strong)', stale: 'var(--warning)', idle: 'var(--line-strong)',
 };
 
 /**
@@ -58,6 +80,70 @@ export function capacityBarClass(pct) {
   return 'bg-emerald-500';
 }
 
+// ── Is this camera actually counting? ───────────────────────────────────────
+
+/**
+ * How old the detector's published count may be and still be the room's live
+ * answer. Only consulted for a stream whose status is NOT `online` — an online
+ * stream is believed on its own word, and a static scene can legitimately go
+ * this long without the model re-verifying a count nobody is changing.
+ */
+export const COUNT_FRESH_SEC = 60;
+
+/**
+ * The detector's statuses that mean it has given up on this stream.
+ *
+ * The head-count worker publishes one of five: `starting`, `online`,
+ * `reconnecting`, `stopped`, `error` (ai/head-count stream_worker.py). THREE
+ * of those are not failures, and the page used to treat every one of them as
+ * a dead camera, because it asked `status !== 'online'` rather than naming the
+ * states that are actually dark. A stream dropping and re-establishing its
+ * RTSP session -- which it does routinely, while still publishing counts --
+ * was indistinguishable from a camera that had been switched off.
+ *
+ * Named rather than inverted on purpose: a status string nobody anticipated
+ * now reads as "something in between", which the page can say honestly,
+ * instead of silently joining the dead.
+ */
+const DARK_STREAM_STATUS = new Set(['stopped', 'error', 'offline']);
+
+/**
+ * How old this stream's number is, in seconds, or null when it will not say.
+ *
+ * `count_age_s` is the detector's own answer to "when did the model last
+ * VERIFY this count"; `seconds_since_last_frame` is the weaker fallback for a
+ * payload that carries one and not the other. Both are published on every
+ * stream and neither was read anywhere in the app before this.
+ */
+function countAgeSec(stream) {
+  for (const raw of [stream?.count_age_s, stream?.seconds_since_last_frame]) {
+    if (raw === null || raw === undefined) continue;
+    const n = Number(raw);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+/**
+ * What one head-count stream is doing: `counting`, `reconnecting` or `dark`.
+ *
+ * The rule that matters is the second one: A COUNT THAT JUST ARRIVED BEATS ANY
+ * STATUS STRING. If the detector handed us a number moments ago then the
+ * camera is being counted, whatever word accompanies it — which is the safety
+ * net for the next status nobody thought of, and the reason this is a function
+ * and not another `!== 'online'` written in a second place.
+ *
+ * `dark` is "nothing is watching this camera", and it is the only one of the
+ * three that should ever read as an absence of data.
+ */
+export function feedState(stream) {
+  if (!stream) return 'dark';
+  if (DARK_STREAM_STATUS.has(stream.status)) return 'dark';
+  if (stream.status === 'online') return 'counting';
+  const age = countAgeSec(stream);
+  return age !== null && age <= COUNT_FRESH_SEC ? 'counting' : 'reconnecting';
+}
+
 export const BUSY_PCT = 75;     // emerald -> amber
 export const FULL_PCT = 90;     // amber   -> rose
 export const SURGE_HEADS = 6;   // heads added inside the window below = a surge
@@ -69,15 +155,21 @@ export const SURGE_WINDOW_MS = 90_000;
  * `warnPct` is the zone's own early-warning line; 0 switches the warning off,
  * so the room goes straight from Filling to Over capacity. The breach itself
  * is not optional — that is what the limit is for.
+ *
+ * A count of zero is `empty`, NOT `idle`. This function is only ever asked
+ * about a room something is counting, so zero here is a measurement — the room
+ * is empty — and saying "No data" about a measurement taught operators that a
+ * quiet room and a broken camera look the same. Whether anything is counting
+ * at all is decided before this is called, by `feedState`.
  */
 export function regionStatus({ count, capacity, minCapacity, warnPct = FULL_PCT }) {
   if (capacity > 0 && count >= capacity) return 'breach';
   if (minCapacity > 0 && count < minCapacity) return 'under';
-  if (!capacity) return count > 0 ? 'ok' : 'idle';
+  if (!capacity) return count > 0 ? 'ok' : 'empty';
   const pct = (count / capacity) * 100;
   if (warnPct > 0 && pct >= warnPct) return 'full';
   if (pct >= BUSY_PCT) return 'busy';
-  return count > 0 ? 'ok' : 'idle';
+  return count > 0 ? 'ok' : 'empty';
 }
 
 export const utilization = (count, capacity) =>
@@ -338,7 +430,19 @@ function regionZone({ id, room, count, cameraIds, streams, camByMonitor, at }) {
   const warnPct = room?.warnEnabled === false ? 0 : Number(room?.warnPct) || FULL_PCT;
   // Offline only when every camera feeding it is: one live view of a hall is
   // still a live count of part of it.
-  const offline = streams.every((s) => s.status !== 'online');
+  //
+  // This read `s.status !== 'online'`, which made `starting` and
+  // `reconnecting` -- two states in which the detector is still publishing
+  // counts -- indistinguishable from `stopped`. The room then took `idle`
+  // regardless of its number, so a card showed `6 / 11` under the words "No
+  // data": the count came from the detector and the verdict came from a string
+  // that was never checked against it. See `feedState`.
+  const feeds = streams.map(feedState);
+  // No streams at all is dark too -- nothing is watching the room -- which is
+  // what `every` on an empty list already says, and is kept deliberately.
+  const offline = feeds.every((f) => f === 'dark');
+  // One camera still counting is enough for the room's number to be live.
+  const counting = feeds.some((f) => f === 'counting');
   const locked = Boolean(room?.offHoursLock) && !withinHours(room, at);
   const camName = (m) => camByMonitor[m]?.name || streams.find((s) => s.id === m)?.name || m;
   return {
@@ -359,8 +463,19 @@ function regionZone({ id, room, count, cameraIds, streams, camByMonitor, at }) {
     minCapacity,
     utilization: utilization(count, capacity),
     warnPct,
-    status: offline ? 'idle' : regionStatus({ count, capacity, minCapacity, warnPct }),
+    // Three questions in order, and only the first is an absence of data.
+    //   dark             nothing is counting this room -> "Not counting"
+    //   neither          the feed is between sessions; `count` is the last
+    //                    number the detector published -> "Reconnecting"
+    //   counting         judge the number on its merits, zero included
+    status: offline
+      ? 'idle'
+      : (counting ? regionStatus({ count, capacity, minCapacity, warnPct }) : 'stale'),
     offline,
+    // Whether the number on this card is current. The card shows `count`
+    // either way -- a last-known six is more use than a blank -- so this is
+    // what stops it being read as live.
+    counting,
     locked,
     // 0 is "no limit" everywhere downstream, so a switched-off rule reads the same.
     maxDwellMin: room?.dwellEnabled === false ? 0 : Number(room?.maxDwellMin) || 0,

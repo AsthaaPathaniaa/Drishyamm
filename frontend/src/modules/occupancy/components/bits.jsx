@@ -402,7 +402,19 @@ export function ZoneHeadcountTable({ zones, selectedId, onSelect, onConfigure })
                       <span className="min-w-0 break-words">{z.label}</span>
                     </p>
                     <p className="mt-0.5 flex flex-wrap items-center gap-x-1 break-words pl-5 text-[10px] leading-snug text-fg-subtle">
-                      <span className={`inline-block h-1.5 w-1.5 rounded-full ${z.offline ? 'bg-danger' : 'bg-success'}`} title={z.offline ? 'Camera offline' : 'Camera live'} />
+                      {/* Three states, not two. A room whose feed is between
+                          sessions used to light this dot green beside a chip
+                          reading "Reconnecting", because the dot asked whether
+                          the camera was DARK and the chip asked whether the
+                          number was CURRENT. Amber is that gap, named. */}
+                      <span
+                        className={`inline-block h-1.5 w-1.5 rounded-full ${
+                          z.offline ? 'bg-danger' : z.counting === false ? 'bg-warning' : 'bg-success'}`}
+                        title={
+                          z.offline ? 'Camera offline'
+                            : z.counting === false ? 'Reconnecting — the number is the last one counted'
+                              : 'Camera live'}
+                      />
                       {z.floor || 'Unassigned'}
                       {z.cameras.length && z.cameras.join(', ') !== z.label ? ` · ${z.cameras.join(', ')}` : ''}
                       {z.profile ? ` · ${z.profile}` : ''}

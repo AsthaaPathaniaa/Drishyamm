@@ -23,7 +23,7 @@ import { aiService } from '@/core/services/ai';
 import { useGroups } from '@/core/hooks/useQueries';
 import {
   buildCongestion, buildHeatmap, buildLineZones, buildMacro,
-  buildRegionZones, buildTimeline,
+  buildRegionZones, buildTimeline, feedState,
 } from './occupancy-data';
 import { gatesByMonitor } from './gate-model';
 import { loadRooms, syncRooms } from './room-settings';
@@ -213,7 +213,12 @@ export function useOccupancy({ live = true } = {}) {
           || s?.name || id,
         floor: cam?.groupName || named?.groupName || '',
         counting: Boolean(s),
-        offline: s ? s.status !== 'online' : false,
+        // The SAME question the room cards ask, asked through the same
+        // function. This was its own `s.status !== 'online'`, so Zone Setup's
+        // rail put an orange "offline" dot against a camera that was merely
+        // reconnecting and still publishing counts -- the second copy of the
+        // defect that made a room read "No data" beside its own number.
+        offline: s ? feedState(s) === 'dark' : false,
         count: Number(s?.counts?.heads) || 0,
       };
     }).sort((a, b) => a.label.localeCompare(b.label));
