@@ -99,7 +99,7 @@ export default function RawRecords({ records, capped, trimmed = false, totalMatc
               {slice.map((r, i) => (
                 <tr key={r.appearance_id ?? `${safePage}-${i}`} className="border-t border-line-subtle">
                   <td className="whitespace-nowrap px-5 py-1.5 tabular-nums text-fg-secondary">{formatTime(r.occurred_at)}</td>
-                  <td className="px-5 py-1.5 text-fg-secondary">{r.camera_name || r.camera_code || 'Unnamed camera'}</td>
+                  <td className="px-5 py-1.5 text-fg-secondary">{r.camera_name || 'Unnamed camera'}</td>
                   <td className="px-5 py-1.5 text-right tabular-nums text-fg-secondary">
                     {Math.round((r.similarity || 0) * 100)}%
                   </td>

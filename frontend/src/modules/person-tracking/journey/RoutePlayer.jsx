@@ -1,7 +1,7 @@
 /**
  * RoutePlayer — the Route Flow card, as footage instead of a diagram.
  *
- * Plays one clip per sighting, in time order, and rolls straight into the
+ * Plays one clip per STOP, in time order, and rolls straight into the
  * next. Where the cameras lost the subject for longer than the gap threshold
  * it stops for a beat and says so ("3m unmonitored transition — Main Gate ➔
  * Reception") before the next clip, because the hole is a finding and cutting
@@ -13,7 +13,7 @@
  * to jump there. It never keeps a second idea of "now" that could drift.
  *
  * Seamless hand-off is two <video> elements: the one on screen, and one
- * loading the NEXT sighting underneath it. At the end of a clip the two swap
+ * loading the NEXT clip underneath it. At the end of a clip the two swap
  * roles, so the next clip starts from a buffer rather than from a network
  * request.
  */
@@ -31,14 +31,14 @@ import {
 import Panel from '@/core/ui/panel';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/core/ui/tooltip';
 import { aiService } from '@/core/services/ai';
+import { NO_SITE_SET, cameraNameFor, playbackHref } from '../camera-ref';
 import {
-  AREA_NOT_SET, NODE, buildPlaylist, fmtClockSec, fmtDuration, locateInPlaylist,
-  segmentTitle, wallAt,
+  NODE, buildPlaylist, fmtClockSec, fmtDuration, locateInPlaylist, segmentTitle, wallAt,
 } from './journey-model';
 
 /** How long the unmonitored-gap card stays up before the next clip. */
 const GAP_OVERLAY_MS = 2400;
-/** How long a sighting with no playable clip holds on its snapshot. */
+/** How long a stop with no playable clip holds on its snapshot. */
 const HOLD_MS = 3000;
 /** The timeline cursor moves in whole seconds; writing faster is noise. */
 const CURSOR_WRITE_MS = 1000;
@@ -116,12 +116,12 @@ const clamp01 = (n) => Math.min(1, Math.max(0, Number.isFinite(n) ? n : 0));
 /**
  * `playing` and `speed` are the page's, because their buttons live in the
  * Timeline dock rather than on this card. Previous / next / play are exposed
- * through `ref`, and `onStep` reports which sighting is on screen so the dock
+ * through `ref`, and `onStep` reports which clip is on screen so the dock
  * and Route History can reflect it without owning a copy of the playlist.
  */
 export default function RoutePlayer({
   ref, nodes, cursorMs, selectedNodeId, onSync, floors, floor, onFloor,
-  playing, onPlayingChange, speed, onSpeedChange, onStep,
+  playing, onPlayingChange, speed, onSpeedChange, onStep, emptyNote = null,
 }) {
   const playlist = useMemo(() => buildPlaylist(nodes), [nodes]);
   const len = playlist.length;
@@ -205,7 +205,7 @@ export default function RoutePlayer({
   });
   useEffect(() => { syncNode(seg?.nodeId); }, [seg?.nodeId]);
 
-  // Tell the page which sighting is on screen: the dock enables previous /
+  // Tell the page which clip is on screen: the dock enables previous /
   // next from it, and Route History highlights (and scrolls to) its node.
   useEffect(() => {
     onStep?.({ index: state.index, len, nodeId: seg?.nodeId ?? null, ended: state.ended });
@@ -252,7 +252,7 @@ export default function RoutePlayer({
       seekVideo(v, s.clip, p.fraction);
       pendingSeek.current = null;
     } else {
-      // The preloading slot parks on the sighting's first frame, so the
+      // The preloading slot parks on the stop's first frame, so the
       // bytes it buffers are the ones that will actually play.
       seekVideo(v, s.clip, 0);
     }
@@ -266,7 +266,7 @@ export default function RoutePlayer({
     const f = end ? clamp01((v.currentTime - start) / Math.max(0.001, end - start)) : 0;
     setFraction(f);
     writeCursor(wallAt(s, f, v.currentTime));
-    // A sighting bounded inside a longer recording ends before the file does.
+    // A stop bounded inside a longer recording ends before the file does.
     // Live-recorded files can report `duration = Infinity`; the bound still
     // applies then, it just cannot coincide with the file's own end.
     const boundedBeforeFileEnd = !Number.isFinite(v.duration) || end < v.duration - 0.05;
@@ -281,7 +281,7 @@ export default function RoutePlayer({
     setFailed((prev) => (prev.has(segIndex) ? prev : new Set(prev).add(segIndex)));
   };
 
-  // ── Sightings with no footage: hold on the snapshot, then move on ────────
+  // ── Stops with no footage: hold on the snapshot, then move on ───────────
   useEffect(() => {
     if (!seg || !still || !playing || state.transition || state.ended) return undefined;
     if (holdElapsed.current.nonce !== state.nonce) {
@@ -426,7 +426,7 @@ export default function RoutePlayer({
   const wallMs = seg ? wallAt(seg, fraction) : null;
 
   /**
-   * The frame on screen, as a PNG. Falls back to the sighting's stored
+   * The frame on screen, as a PNG. Falls back to the stop's stored
    * snapshot when there is no frame to grab, or when the clip is served
    * cross-origin without CORS (the canvas is then tainted and unreadable).
    */
@@ -461,18 +461,23 @@ export default function RoutePlayer({
 
   const canSnapshot = seg ? isPlayable(seg) || Boolean(snapshotSrcOf(seg)) : false;
   const canExport = seg ? isPlayable(seg) : false;
-  // There is no server-side trimming, so a sighting that is a window inside a
+  // There is no server-side trimming, so a stop that is a window inside a
   // longer recording exports the whole file -- say so rather than imply a cut.
   const exportNote = !canExport
-    ? 'No recorded clip for this sighting'
+    ? 'No recorded clip for this stop'
     : seg.clip.startSec > 0 || seg.clip.endSec != null
-      ? `Downloads the source recording — this sighting is at ${fmtOffset(seg.clip.startSec)}${seg.clip.endSec != null ? `–${fmtOffset(seg.clip.endSec)}` : ''}`
-      : 'Download this sighting\'s clip';
+      ? `Downloads the source recording — this stop is at ${fmtOffset(seg.clip.startSec)}${seg.clip.endSec != null ? `–${fmtOffset(seg.clip.endSec)}` : ''}`
+      : 'Download this stop\'s clip';
 
   const transitionFrom = state.transition ? playlist[state.transition.from] : null;
   const transitionTo = state.transition ? playlist[state.transition.to] : null;
-  const monitorId = seg?.stop?.monitor_id || seg?.stop?.camera_code || null;
+  // The link and the camera name on the stage come off the SAME resolved
+  // reference (`seg.ref`, resolved once when the playlist was built), so the
+  // panel can never offer a recording for a camera other than the one it is
+  // naming. No reference, no link -- not a link built from whatever key the
+  // payload happened to carry. See `camera-ref.js`.
   const seenAt = seg?.stop?.first_seen_at || '';
+  const href = playbackHref(seg?.ref, seenAt);
 
   return (
     <Panel
@@ -498,14 +503,16 @@ export default function RoutePlayer({
           ) : null}
           {len ? (
             <span className="whitespace-nowrap text-micro font-semibold tabular-nums text-fg-subtle">
-              clip {state.index + 1} / {len}
+              {/* CLIPS — one per stop, the player's own unit. Nothing else
+                  on the page counts in clips, and this counts nothing else. */}
+              clip {state.index + 1} of {len}
             </span>
           ) : null}
-          {monitorId ? (
+          {href ? (
             <Link
               className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2 py-1 text-[11px] font-semibold text-fg-secondary transition hover:bg-surface-sunken"
-              title="Open this camera's full recording at this moment"
-              to={`/playback?monitor=${encodeURIComponent(monitorId)}${seenAt ? `&t=${encodeURIComponent(seenAt)}` : ''}`}
+              title={`Open the full recording from ${cameraNameFor(seg.ref)} at this moment`}
+              to={href}
             >
               <Play className="h-3 w-3" strokeWidth={2.5} />
               Full recording
@@ -516,7 +523,9 @@ export default function RoutePlayer({
       title="Route flow"
     >
       {!len ? (
-        <p className="px-6 py-14 text-center text-small text-fg-muted">No sightings in this journey yet.</p>
+        <p className="px-6 py-14 text-center text-small text-fg-muted">
+          No stops in this journey yet.{emptyNote ? ` ${emptyNote}` : ''}
+        </p>
       ) : (
         // Takes all the height the card has left; the stage fills it.
         <div className="relative min-h-[180px] flex-1 bg-gray-950 text-gray-100">
@@ -605,7 +614,7 @@ export default function RoutePlayer({
             <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-3 pb-2 pt-6">
               <div className="flex items-end justify-between gap-2 text-[10.5px] font-semibold tabular-nums text-gray-200">
                 <span className="rounded bg-black/50 px-1.5 py-0.5">
-                  {still ? 'No recorded clip · snapshot' : `${seg.camera || seg.location} · recorded`}
+                  {still ? 'No recorded clip · snapshot' : `${seg.camera || cameraNameFor(seg.ref)} · recorded`}
                 </span>
                 <span className="rounded bg-black/50 px-1.5 py-0.5">{fmtClockSec(wallAt(seg, fraction))}</span>
               </div>
@@ -634,7 +643,7 @@ export default function RoutePlayer({
             <div className="absolute inset-0 grid place-items-center bg-gray-950/80 backdrop-blur-sm">
               <div className="text-center">
                 <p className="text-sm font-bold text-gray-100">End of route</p>
-                <p className="mt-0.5 text-[11px] text-gray-400">Last seen {fmtClockSec(seg?.lastSeenMs)} · {seg?.location}</p>
+                <p className="mt-0.5 text-[11px] text-gray-400">Last seen {fmtClockSec(seg?.lastSeenMs)} · {seg ? cameraNameFor(seg.ref) : '--'}</p>
                 <button
                   className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-[11.5px] font-semibold text-white transition hover:bg-brand-hover"
                   onClick={togglePlay}
@@ -666,7 +675,7 @@ export default function RoutePlayer({
         >
           <Motion.div
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            aria-label={`Expanded view: ${seg?.stop?.label || seg?.location || 'sighting'}`}
+            aria-label={seg ? `Expanded view: ${segmentTitle(seg)}` : 'Expanded view'}
             aria-modal="true"
             className="flex max-h-full flex-col overflow-hidden rounded-2xl border border-gray-800 bg-[#12161f] text-gray-100 shadow-[0_32px_96px_-16px_rgba(0,0,0,0.85)] outline-none ring-1 ring-white/5"
             initial={{ opacity: 0, scale: 0.96, y: 12 }}
@@ -692,7 +701,7 @@ export default function RoutePlayer({
             <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-3 border-t border-gray-800 px-5 py-3.5">
               {/* Transport: the play button is the one primary control. */}
               <div className="flex items-center gap-1.5">
-                <RoundButton disabled={state.index === 0} label="Previous step" onClick={prev}>
+                <RoundButton disabled={state.index === 0} label="Previous clip" onClick={prev}>
                   <SkipBack className="h-4 w-4" strokeWidth={2.25} />
                 </RoundButton>
                 <button
@@ -706,7 +715,7 @@ export default function RoutePlayer({
                     ? <Pause className="h-5 w-5" fill="currentColor" strokeWidth={1.5} />
                     : <Play className="ml-0.5 h-5 w-5" fill="currentColor" strokeWidth={1.5} />}
                 </button>
-                <RoundButton disabled={state.index + 1 >= len} label="Next step" onClick={next}>
+                <RoundButton disabled={state.index + 1 >= len} label="Next clip" onClick={next}>
                   <SkipForward className="h-4 w-4" strokeWidth={2.25} />
                 </RoundButton>
               </div>
@@ -730,12 +739,12 @@ export default function RoutePlayer({
               {/* Where in the route, and what comes next. */}
               <div className="min-w-0 text-[11.5px] leading-tight">
                 <p className="font-semibold tabular-nums text-gray-200">
-                  Step {state.index + 1} <span className="text-gray-500">of {len}</span>
+                  Clip {state.index + 1} <span className="text-gray-500">of {len}</span>
                 </p>
                 <p className="truncate text-gray-500">
                   {playlist[state.index + 1]
                     ? <>Next: <span className="text-gray-300">{playlist[state.index + 1].location}</span></>
-                    : 'Last sighting of the route'}
+                    : 'Last stop of the route'}
                 </p>
               </div>
 
@@ -746,7 +755,7 @@ export default function RoutePlayer({
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-[12px] font-semibold text-gray-200 ring-1 ring-white/10 transition-all duration-200 hover:bg-white/5 hover:ring-white/20 disabled:cursor-not-allowed disabled:opacity-40"
                   disabled={!canSnapshot}
                   onClick={downloadSnapshot}
-                  title={canSnapshot ? 'Save the frame on screen as an image' : 'No frame or snapshot for this sighting'}
+                  title={canSnapshot ? 'Save the frame on screen as an image' : 'No frame or snapshot for this stop'}
                   type="button"
                 >
                   <Camera className="h-4 w-4" strokeWidth={2} />
@@ -776,9 +785,12 @@ export default function RoutePlayer({
 
 function SegmentHeader({ segment, nodeCount }) {
   const badge = KIND_BADGE[segment.kind];
+  // CARD n of m, then which STOP inside it. The card number counts cards and
+  // the stop number counts stops, so neither can be read as the other -- and
+  // neither is the player's "clip n of m", which counts the whole route.
   const nodeLabel = segment.stopCount > 1
-    ? `Node ${segment.nodeIndex + 1}/${nodeCount} · sighting ${segment.stopIndex + 1}/${segment.stopCount}`
-    : `Node ${segment.nodeIndex + 1}/${nodeCount}`;
+    ? `Card ${segment.nodeIndex + 1}/${nodeCount} · stop ${segment.stopIndex + 1}/${segment.stopCount}`
+    : `Card ${segment.nodeIndex + 1}/${nodeCount}`;
   return (
     <div className="pointer-events-none absolute inset-x-0 top-0 bg-gradient-to-b from-black/80 via-black/40 to-transparent pb-8 pl-3 pr-12 pt-2.5">
       <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.08em]">
@@ -829,7 +841,7 @@ function ExpandedPlaceholder({ segment, onReturn }) {
       <div className="text-center">
         <Maximize2 className="mx-auto h-7 w-7 text-amber-400" strokeWidth={2} />
         <p className="mt-2 text-[12.5px] font-semibold text-gray-200">Playing in expanded view</p>
-        {segment ? <p className="mt-0.5 text-[11px] text-gray-400">{segment.stop?.label || segment.location}</p> : null}
+        {segment ? <p className="mt-0.5 text-[11px] text-gray-400">{segmentTitle(segment)}</p> : null}
         <button
           className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-gray-700 px-3 py-1.5 text-[11.5px] font-semibold text-gray-200 transition-all duration-200 hover:bg-[#161b26]"
           onClick={onReturn}
@@ -880,18 +892,43 @@ function LightboxHeader({ segment, nodeCount, wallMs, playing, onClose }) {
             {date} · {fmtClockSec(wallMs)}
           </span>
           <span className="text-gray-600">•</span>
-          <span>Node {segment.nodeIndex + 1} of {nodeCount}</span>
-          {/* The area, or a quiet admission that nobody has set one. Said
-              here, where ONE stop is on screen, rather than on every card in
-              the history list -- the same words repeated down a column stop
-              being read. No link: nothing in the product writes this field
-              yet (case book chapter 29), and a button that cannot clear the
-              thing it names is advice wearing a button's clothes. */}
-          <span className="text-gray-600">•</span>
-          <span className={`inline-flex items-center gap-1 ${segment.zone ? '' : 'text-gray-500 italic'}`}>
-            <MapPin className="h-3 w-3" strokeWidth={2.25} />
-            {segment.zone || AREA_NOT_SET}
-          </span>
+          <span>Card {segment.nodeIndex + 1} of {nodeCount}</span>
+          {/* Where the camera is now rides in the heading above -- "Office 13
+              > Main Gate - CAM 01", the same words the person tracker heads
+              this stop with. So this line is only the ADMISSION, and only
+              when there is one to make: a camera on no recorder has no place,
+              and saying so on every card in the history list would turn the
+              same five words into wallpaper. Said once, on the stop being
+              played.
+
+              It links, where the old area note could not: the place is the
+              recorder a camera is a channel of, and recorders are added, named
+              and put under a site on Camera setup. That is a control which
+              clears this line, so the link is an offer of a fix rather than
+              advice wearing a button's clothes.
+
+              And NOT said for a camera this account no longer has (no name
+              came back for it either). There the missing place is not a
+              setting anybody forgot: the camera is gone, Camera setup cannot
+              put it back, and the link would be a dead end. That stop reads
+              "Unnamed camera" in the heading, and the popover on its card
+              says plainly that the camera has left the account. */}
+          {segment.ref?.place || !segment.ref?.name ? null : (
+            <>
+              <span className="text-gray-600">•</span>
+              <span className="inline-flex items-center gap-1 text-gray-500 italic">
+                <MapPin className="h-3 w-3" strokeWidth={2.25} />
+                {NO_SITE_SET}
+                <Link
+                  className="not-italic font-semibold text-amber-400 underline underline-offset-2 hover:text-amber-300"
+                  title="This camera is not on a recorder, so there is no site to show. Add or name one under Camera setup."
+                  to="/camera-setup?tab=devices"
+                >
+                  Set it up
+                </Link>
+              </span>
+            </>
+          )}
         </p>
       </div>
 
@@ -950,7 +987,7 @@ function RoundButton({ label, onClick, disabled, children }) {
 
 // ── Saving files ────────────────────────────────────────────────────────────
 
-/** A displayable URL for the sighting's snapshot, or null. */
+/** A displayable URL for the stop's snapshot, or null. */
 function snapshotSrcOf(segment) {
   const raw = segment?.snapshot;
   if (!raw) return null;
@@ -1001,7 +1038,7 @@ function StillFrame({ segment }) {
     <div className="grid h-full w-full place-items-center">
       <div className="text-center text-gray-500">
         <ImageOff className="mx-auto h-8 w-8" strokeWidth={1.5} />
-        <p className="mt-2 text-[11.5px] font-semibold text-gray-400">No recorded clip for this sighting</p>
+        <p className="mt-2 text-[11.5px] font-semibold text-gray-400">No recorded clip for this stop</p>
         <p className="mt-0.5 text-[10.5px]">Holding {HOLD_MS / 1000}s, then continuing the route</p>
       </div>
     </div>

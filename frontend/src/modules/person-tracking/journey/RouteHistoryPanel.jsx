@@ -30,7 +30,7 @@ const KIND_META = {
   [NODE.END]: { Icon: Flag, badge: 'Last seen / Exit', tone: 'text-success-ink', chip: 'bg-success-soft text-success-ink ring-success-line' },
   [NODE.ALERT]: { Icon: ShieldAlert, badge: 'Violation', tone: 'text-danger-ink', chip: 'bg-danger-soft text-danger-ink ring-danger-line' },
   [NODE.CLUSTER]: { Icon: MapPin, badge: null, tone: 'text-brand-ink', chip: 'bg-brand-soft text-brand-ink ring-brand-line' },
-  [NODE.SIGHTING]: { Icon: MapPin, badge: null, tone: 'text-fg-secondary', chip: '' },
+  [NODE.STOP]: { Icon: MapPin, badge: null, tone: 'text-fg-secondary', chip: '' },
 };
 
 export default function RouteHistoryPanel({
@@ -82,7 +82,7 @@ export default function RouteHistoryPanel({
       title="Route history"
     >
       {/* Filters carry their own counts, so an operator can see there are
-          three restricted stops without switching to find out. */}
+          three restricted cards without switching to find out. */}
       <div className="flex shrink-0 flex-wrap gap-1.5 border-b border-line-subtle px-3 py-2.5">
         {HISTORY_FILTERS.map((f) => {
           const on = f.id === filter;
@@ -130,13 +130,13 @@ export default function RouteHistoryPanel({
         // rows are reordered in the array, never with `column-reverse`, which
         // would leave DOM order (and tab order) disagreeing with the screen.
         <ol
-          aria-label={isDesc ? 'Route history, newest sighting first' : 'Route history, oldest sighting first'}
+          aria-label={isDesc ? 'Route history, newest stop first' : 'Route history, oldest stop first'}
           className="relative min-h-0 flex-1 space-y-2 overflow-y-auto p-3 pr-2"
           ref={listRef}
           reversed={isDesc}
         >
           {rows.map((node) => {
-            const meta = KIND_META[node.kind] || KIND_META[NODE.SIGHTING];
+            const meta = KIND_META[node.kind] || KIND_META[NODE.STOP];
             const state = nodeStateAt(node, cursorMs);
             const current = node.id === currentId;
             // Current wins the left edge (amber); a violation keeps its red
@@ -172,7 +172,7 @@ export default function RouteHistoryPanel({
                     <span className={`relative mt-1 h-2 w-2 rounded-full ring-2 ring-surface ${
                       node.kind === NODE.ALERT ? 'bg-danger'
                         : node.kind === NODE.CLUSTER ? 'bg-brand'
-                          : node.kind === NODE.SIGHTING ? 'bg-line-strong' : 'bg-success'
+                          : node.kind === NODE.STOP ? 'bg-line-strong' : 'bg-success'
                     }`}
                     />
                   </span>
@@ -231,7 +231,7 @@ export default function RouteHistoryPanel({
                         ) : null}
                         {node.kind === NODE.CLUSTER ? (
                           <span className="rounded-full bg-brand-soft px-1.5 py-0.5 text-[8.5px] font-bold uppercase tracking-[0.08em] text-brand-ink ring-1 ring-brand-line">
-                            {node.count} sightings
+                            {node.count} stops
                           </span>
                         ) : null}
                         {node.dwellMs > LONG_DWELL_MS ? (

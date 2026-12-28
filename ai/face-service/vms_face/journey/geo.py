@@ -10,6 +10,13 @@ Returns:
     "path":  [[lat, lng], ...]   # ordered by sighting time, nulls dropped
   }
 Cameras without coordinates appear in `stops` with lat/lng=null.
+
+`name` is null unless THIS service happens to hold a human name for the camera,
+which it usually does not: the row is auto-created with the monitor id in the
+name column. The camera's real name belongs to the VMS and the gateway attaches
+it on the way out (personTracker.controller.attachCameraNames). This file must
+never put the monitor id or the row's uuid in `name` to fill the hole -- the map
+pin then prints a database key, and an exported report carries it.
 """
 from __future__ import annotations
 
@@ -20,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vms_face.domain.models import Camera
+from vms_face.journey.naming import human_camera_name
 
 
 async def build_path(job: dict, *, session: AsyncSession) -> dict:
@@ -53,7 +61,7 @@ async def build_path(job: dict, *, session: AsyncSession) -> dict:
             "sighting_id": s.get("sighting_id"),
             "camera_id": cid,
             "camera_code": s.get("camera_code") or c.get("camera_code"),
-            "name": c.get("name") or s.get("camera_code") or cid,
+            "name": human_camera_name(c.get("name"), c.get("camera_code") or s.get("camera_code")),
             "lat": c.get("lat"),
             "lng": c.get("lng"),
             "time": s.get("started_at"),

@@ -2310,6 +2310,21 @@ const journeyMap = asyncHandler(async (req, res) => {
       params: pickParams(req.query, JOURNEY_MAP_PARAMS),
       timeout: 20_000,
     });
+    // Name the stops here, from THIS database, scoped to this account. The AI
+    // service answers with the monitor id and no name, because the name was
+    // never its to keep: its camera rows are auto-created with the monitor id
+    // in the name column. Stops and timeline go in together so the whole
+    // journey costs ONE camera query however many stops it has.
+    //
+    // Required inside the handler, not at the top of the file: the journey
+    // proxy builds a shared axios instance as it loads, and loading it from
+    // here would pull that into every module that merely imports this
+    // controller. Node caches the module, so this costs one lookup.
+    const { attachCameraNames } = require('./personTracker.controller');
+    await attachCameraNames(
+      [...(data?.stops || []), ...(data?.timeline || [])],
+      req.user?.id,
+    );
     res.json(data);
   } catch (err) {
     throw aiProxyError(err, 'Journey');

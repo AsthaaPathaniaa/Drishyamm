@@ -38,7 +38,7 @@ export default function FlowCanvas({
   floors,
   floor,
   onFloor,
-  sightings,
+  stops,
 }) {
   const [zoom, setZoom] = useState(1);
   const [expandedIds, setExpandedIds] = useState(() => new Set());
@@ -82,7 +82,7 @@ export default function FlowCanvas({
   const to = Math.min(total, Math.ceil((scrollLeft + viewportW) / pitch) + OVERSCAN);
   const visible = useMemo(() => nodes.slice(from, to), [nodes, from, to]);
 
-  const clustering = useMemo(() => describeClustering(sightings, nodes), [sightings, nodes]);
+  const clustering = useMemo(() => describeClustering(stops, nodes), [stops, nodes]);
 
   // Keep the selected card on screen when selection arrives from the history
   // panel or the URL rather than from a click on the canvas.
@@ -111,7 +111,7 @@ export default function FlowCanvas({
         <span className="flex items-center gap-1.5">
           {clustering ? (
             <span className="hidden whitespace-nowrap text-micro font-semibold text-fg-subtle sm:inline">
-              {clustering.sightings} sightings → {clustering.cards} cards
+              {clustering.stops} stops → {clustering.cards} cards
             </span>
           ) : null}
         </span>
@@ -234,7 +234,7 @@ export default function FlowCanvas({
           </ol>
         ) : (
           <p className="px-6 py-14 text-center text-small text-fg-muted">
-            No sightings in this journey yet.
+            No stops in this journey yet.
           </p>
         )}
       </div>

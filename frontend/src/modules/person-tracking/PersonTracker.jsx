@@ -172,6 +172,11 @@ function buildDemoSightings(now) {
       sighting_id: `demo-${i}`,
       camera_id: `demo-cam-${s.code}`,
       camera_code: s.name,
+      // The demo's own name for the camera, in the field every real row is
+      // named in. Without it the demo would read "Unnamed camera" on stage:
+      // nothing else prints `camera_code` any more, because on a real row it
+      // is a monitor id.
+      camera_name: s.name,
       // Demo stops carry their own site: their codes are display names, not
       // monitor IDs, so the camera-group lookup can never resolve them and the
       // presence view would head every demo stop "Site not set" in front of
@@ -190,6 +195,11 @@ function buildDemoMap(now) {
     sighting_id: `demo-${i}`,
     name: s.name,
     camera_code: s.code,
+    // The field the gateway fills on a real stop. The demo's codes are
+    // display names, so the camera lookup can never place them -- without
+    // this the journey would head every demo stop "No site set" while the
+    // presence view beside it said "Demo campus", in front of an audience.
+    camera_place: 'Demo campus',
     time: new Date(now - s.offsetMin * 60_000).toISOString(),
     lat: s.lat,
     lng: s.lng,
@@ -214,7 +224,7 @@ function openDemoReport(sightings, searchResult, locationOf = () => '') {
   const rows = sightings
     .map(
       (s) => `<tr>
-        <td>${escHtml(locationOf(s) || s.camera_name || s.camera_code)}</td>
+        <td>${escHtml(locationOf(s) || s.camera_name || 'Unnamed camera')}</td>
         <td>${new Date(s.started_at).toLocaleString()}</td>
         <td>${Math.max(1, Math.round((new Date(s.ended_at) - new Date(s.started_at)) / 1000))}s</td>
         <td style="text-align:right">${Math.round(s.best_similarity * 100)}%</td>
@@ -1039,7 +1049,7 @@ export default function PersonTracker() {
     const place = placeByCode.get(String(s.camera_code));
     return placeLabel(
       s.site || place?.site || null,
-      place?.camera || s.camera_name || s.camera_code || 'Unnamed camera',
+      place?.camera || s.camera_name || 'Unnamed camera',
     );
   }, [placeByCode]);
 
@@ -1370,7 +1380,7 @@ export default function PersonTracker() {
     liveStatus = {
       onNow: agoSec <= 15,
       label: agoSec <= 15 ? 'on camera now' : `last seen ${secondsToHuman(agoSec)} ago`,
-      cam: newest.camera_name || newest.camera_code || 'a camera',
+      cam: newest.camera_name || 'a camera',
     };
   }
 
@@ -2155,7 +2165,11 @@ function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null
     // chronological "where they went" sequence the timeline renders.
     const stops = [];
     for (const s of ordered) {
-      const label = s.camera_name || s.camera_code || s.camera_id?.slice(0, 8) || '?';
+      // The name the gateway resolved, or the admission that there is none.
+      // NOT the camera code and NOT a slice of the uuid: both are database
+      // keys, and this label is read out in the recap below and printed in the
+      // report, where a key answers nothing and cannot be looked up.
+      const label = s.camera_name || 'an unnamed camera';
       const sim = s.best_similarity || 0;
       // Several crops, best first, not one. If the best one will not load the
       // next-best frame of the same visit is still a photograph of the person,
@@ -2195,7 +2209,7 @@ function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null
   if (!summary) return null;
   const { first, last, cams, spanSec, stops } = summary;
   const subject = demoMode ? DEMO_SUBJECT_NAME : 'This person';
-  const firstCam = first.camera_name || first.camera_code || first.camera_id?.slice(0, 8) || 'a camera';
+  const firstCam = first.camera_name || 'an unnamed camera';
   const single = sightings.length === 1;
 
   // Plain-language "what happened" recap — explains the route in words, capped
@@ -2420,7 +2434,7 @@ function PathMap({ data }) {
                     fallbackClassName="mb-1.5 flex h-16 w-24 items-center justify-center rounded bg-surface-sunken text-fg-muted"
                     iconSize={16}
                   />
-                  <div className="font-medium">{s.name || s.camera_name || s.camera_code}</div>
+                  <div className="font-medium">{s.name || s.camera_name || 'Unnamed camera'}</div>
                   <div className="text-fg-muted">{formatTime(s.time)}</div>
                 </div>
               </Popup>
@@ -2438,7 +2452,7 @@ function UncoordinatedList({ stops }) {
   return (
     <div className="mt-3 text-small text-fg-muted">
       <span className="font-medium text-fg-secondary">No map pin for:</span>{' '}
-      {missing.map((s) => s.name || s.camera_name || s.camera_code || s.camera_id).join(', ')}
+      {missing.map((s) => s.name || s.camera_name || 'Unnamed camera').join(', ')}
     </div>
   );
 }

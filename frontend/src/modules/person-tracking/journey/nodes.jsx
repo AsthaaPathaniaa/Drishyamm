@@ -12,11 +12,12 @@
  */
 import { Link } from 'react-router-dom';
 import {
-  AlertTriangle, ChevronDown, ChevronRight, Clock3, Flag, ImageOff,
+  AlertTriangle, Camera, ChevronDown, ChevronRight, Clock3, Flag, ImageOff,
   LogIn, MapPin, Play, ShieldAlert,
 } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/core/ui/tooltip';
 import { aiService } from '@/core/services/ai';
+import { cameraNameFor, playbackHref, resolveCamera } from '../camera-ref';
 import { NODE, displayNameOf, fmtClockSec, fmtDateTime, fmtDuration } from './journey-model';
 
 /** Card pitch, in px, at zoom 1. NodeChain windows against this. */
@@ -82,10 +83,21 @@ export function Connector({ gapBeforeMs, dimmed }) {
  */
 export function MediaPopover({ node, children }) {
   const stop = node.stops[0] || {};
-  const monitorId = stop.monitor_id || stop.camera_code || null;
+  // ONE resolved reference for the camera this popover talks about, so the
+  // name it prints and the link it offers cannot come from different fields.
+  // `node.ref` is that same resolution done when the node was built; the
+  // fallback covers a node assembled by hand in a test or a story.
+  const ref = node.ref ?? resolveCamera(stop);
+  const cameraName = cameraNameFor(ref);
   const snapshot = stop.snapshot_uri || stop.snapshot || null;
   const src = snapshot ? aiService.snapshotSrc(snapshot) || snapshot : null;
   const at = stop.first_seen_at || '';
+  const href = playbackHref(ref, at);
+  // A cluster is titled by its ZONE -- a place that can cover several cameras.
+  // The button opens exactly one of them, so where the title is not already the
+  // camera's name, the camera is named on its own line. Without it the operator
+  // reads "Lobby" and clicks through to whichever camera happened to be first.
+  const titleNamesCamera = node.label === cameraName;
 
   return (
     <Tooltip>
@@ -97,31 +109,52 @@ export function MediaPopover({ node, children }) {
           ) : (
             <span className="flex h-full w-full flex-col items-center justify-center gap-1 text-white/45">
               <ImageOff className="h-3.5 w-3.5" strokeWidth={2} />
-              <span className="text-[9.5px]">No snapshot on this sighting</span>
+              <span className="text-[9.5px]">No snapshot on this stop</span>
             </span>
           )}
         </div>
 
         <p className="font-bold text-fg">{node.label}</p>
+        {titleNamesCamera ? null : (
+          <p className="mt-0.5 flex items-center gap-1 text-fg-muted">
+            <Camera className="h-2.5 w-2.5 shrink-0" strokeWidth={2.5} />
+            <span className="truncate">{cameraName}</span>
+          </p>
+        )}
         <p className="mt-0.5 text-fg-muted">
           {fmtDateTime(node.firstSeenMs)}
           {node.count > 1 ? ` — ${fmtClockSec(node.lastSeenMs)}` : ''}
         </p>
         <p className="text-fg-muted">
-          {node.count > 1 ? `${node.count} sightings · ` : ''}dwell {fmtDuration(node.dwellMs)}
+          {node.count > 1 ? `${node.count} stops · ` : ''}dwell {fmtDuration(node.dwellMs)}
         </p>
+        {/* The dwell on its own cannot tell "stood there for 26 minutes" from
+            "came and went for 26 minutes", and those are different evidence.
+            The count comes from the service, which is the only layer that ever
+            saw the frames behind this stop -- the browser receives one stop
+            standing for up to several hundred of them. Said in words rather
+            than as a bare number, because "4 breaks" means nothing to someone
+            meeting the word for the first time. */}
+        {node.breaks > 0 ? (
+          <p className="text-fg-muted">
+            {node.breaks} break{node.breaks === 1 ? '' : 's'} inside it — over a minute
+            {' '}each with nobody in view
+          </p>
+        ) : null}
 
-        {monitorId ? (
+        {href ? (
           <Link
             className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1 text-[10px] font-bold text-fg-secondary transition hover:border-brand/40 hover:bg-brand-soft hover:text-brand-ink"
-            to={`/playback?monitor=${encodeURIComponent(monitorId)}${at ? `&t=${encodeURIComponent(at)}` : ''}`}
+            to={href}
           >
             <Play className="h-2.5 w-2.5" strokeWidth={2.5} />
             Open in Playback
           </Link>
         ) : (
           <p className="mt-2 rounded-md border border-line bg-surface-sunken px-2 py-1 text-[9.5px] text-fg-subtle">
-            This sighting carries no camera id, so there is nothing to open.
+            {ref.name
+              ? 'This stop does not say which camera to open, so there is nothing to play back.'
+              : 'This camera is no longer on this account, so there is no video to open.'}
           </p>
         )}
       </TooltipContent>
@@ -213,9 +246,9 @@ export function AlertNode({ node, state, selected, onSelect }) {
   );
 }
 
-// ── Single sighting ─────────────────────────────────────────────────────────
+// ── Single stop ─────────────────────────────────────────────────────────────
 
-export function SightingNode({ node, state, selected, onSelect }) {
+export function StopNode({ node, state, selected, onSelect }) {
   return (
     <Card
       accent="border-line hover:border-brand/40"
@@ -224,7 +257,7 @@ export function SightingNode({ node, state, selected, onSelect }) {
       selected={selected}
       state={state}
     >
-      <Eyebrow className="text-fg-subtle" Icon={MapPin}>{node.zone || 'Sighting'}</Eyebrow>
+      <Eyebrow className="text-fg-subtle" Icon={MapPin}>{node.zone || 'Stop'}</Eyebrow>
       <span className="mt-1.5 truncate text-[11.5px] font-bold text-fg">{node.label}</span>
       <Meta>{fmtClockSec(node.firstSeenMs)}</Meta>
       <Meta>dwell {fmtDuration(node.dwellMs)}</Meta>
@@ -238,7 +271,7 @@ export function SightingNode({ node, state, selected, onSelect }) {
  * A contiguous run through one zone, collapsed.
  *
  * The count and the time range are the whole value of the card — twelve
- * sightings along one corridder between 10:15 and 10:28 is one fact, not
+ * stops along one corridor between 10:15 and 10:28 is one fact, not
  * twelve. Expanding is local and per-card: there is no expand-all, because
  * expanding everything recreates the problem clustering solves.
  */
@@ -258,7 +291,7 @@ export function ClusterNode({ node, state, selected, expanded, onSelect, onToggl
         <Eyebrow className="text-brand-ink" Icon={MapPin}>{node.zone ? 'Zone run' : 'Camera run'}</Eyebrow>
         <span className="mt-1.5 truncate text-[11.5px] font-bold text-fg">{node.label}</span>
         <span className="mt-1 block text-[10px] font-semibold text-fg-secondary">
-          {node.count} sightings
+          {node.count} stops
         </span>
         <Meta>
           {fmtClockSec(node.firstSeenMs)} – {fmtClockSec(node.lastSeenMs)}
@@ -275,7 +308,7 @@ export function ClusterNode({ node, state, selected, expanded, onSelect, onToggl
         {expanded
           ? <ChevronDown className="h-2.5 w-2.5" strokeWidth={3} />
           : <ChevronRight className="h-2.5 w-2.5" strokeWidth={3} />}
-        {expanded ? 'Collapse' : `Expand ${node.count} steps`}
+        {expanded ? 'Collapse' : `Expand ${node.count} stops`}
       </button>
 
       {expanded ? <MicroStepList node={node} /> : null}
@@ -283,7 +316,7 @@ export function ClusterNode({ node, state, selected, expanded, onSelect, onToggl
   );
 }
 
-/** The individual sightings inside a cluster, once someone asks. */
+/** The individual stops inside a cluster, once someone asks. */
 export function MicroStepList({ node }) {
   return (
     <ol className="mt-1 max-h-[188px] overflow-y-auto rounded-lg border border-line bg-surface-sunken p-1">
@@ -313,5 +346,5 @@ export function JourneyNode({ node, state, selected, expanded, onSelect, onToggl
   if (node.kind === NODE.START || node.kind === NODE.END) return <AnchorNode {...common} />;
   if (node.kind === NODE.ALERT) return <AlertNode {...common} />;
   if (node.kind === NODE.CLUSTER) return <ClusterNode {...common} expanded={expanded} onToggle={onToggle} />;
-  return <SightingNode {...common} />;
+  return <StopNode {...common} />;
 }

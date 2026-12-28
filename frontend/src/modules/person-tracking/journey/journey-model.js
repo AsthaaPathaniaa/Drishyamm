@@ -1,30 +1,53 @@
 /**
  * Journey model — every derivation the flow canvas needs, and no React.
  *
- * A journey is a CHAIN: every sighting has exactly one successor, ordered by
+ * A journey is a CHAIN: every stop has exactly one successor, ordered by
  * time. There is no branching, no layout to solve, no graph. So the whole
  * problem is a fold over an array, which is why it lives here as pure
  * functions instead of inside a component — the cluster rules below are the
  * part that has to be right, and they are testable as a table of inputs and
  * expected node counts rather than asserted against rendered DOM.
  *
- * The one thing worth reading before the rest: a 400-sighting journey is
+ * The one thing worth reading before the rest: a 400-stop journey is
  * unreadable as 400 cards, and the fix is to collapse contiguous runs through
  * the same zone. But three kinds of stop must NEVER be swallowed by a cluster,
  * because hiding them is the only failure this design cannot survive:
  *
  *   the first stop   — where the subject entered. The anchor the page is opened for.
  *   the last stop    — where they were last seen. The other anchor.
- *   any alert stop   — a restricted-zone entry behind a "12 sightings" label is
+ *   any alert stop   — a restricted-zone entry behind a "12 stops" label is
  *                      worse than no clustering at all.
+ *
+ * ── The four units this page counts, and the one word each gets ───────────
+ *
+ * The page shows several numbers at once, and they count different things.
+ * Giving two of them the same name is how a header that said "141 sightings"
+ * came to sit above a banner that said "the earliest 400 sightings": both
+ * sentences were true, and together they read as a contradiction. So:
+ *
+ *   camera record — one raw detection the AI wrote down. The unit the service
+ *                   caps, and the ONLY place that word is used.
+ *   stop          — consecutive records on one camera, merged by the service
+ *                   into one visit. What the page's headline counts.
+ *   card          — what the chain and the history list DRAW: one stop, or a
+ *                   run of stops through one zone collapsed into a cluster.
+ *                   Fewer cards than stops, which is the point of clustering.
+ *   clip          — one playable piece of footage, one per stop. The player
+ *                   counts clips and nothing else does.
+ *
+ * "Sighting" is deliberately absent: it was being used for two of these.
  */
+
+import {
+  NO_SITE_SET, UNNAMED_CAMERA, cameraNameFor, looksLikeId, placeLabel, resolveCamera,
+} from '../camera-ref.js';
 
 // ── Node kinds ──────────────────────────────────────────────────────────────
 export const NODE = {
   START: 'anchor-start',
   END: 'anchor-end',
   CLUSTER: 'cluster',
-  SIGHTING: 'sighting',
+  STOP: 'stop',
   ALERT: 'alert',
 };
 
@@ -53,37 +76,21 @@ const ms = (value) => {
 };
 
 /**
- * A value that is a key rather than a name.
+ * Naming and linking a camera is NOT done here.
  *
- * Camera rows in the face service are auto-created with the monitor id in the
- * name field, so an id reaches this module wearing a name's clothes and gets
- * printed on the video panel. Sixteen or more hex characters is the same test
- * the service applies on its own side (`_is_human_camera_label`); the two must
- * agree, or one of them labels a camera the other refuses to.
- *
- * Nothing that passes this may be rendered. It may still be used as a KEY,
- * which is what it is.
+ * It is one decision -- which camera a screen is talking about -- and it now
+ * lives in one place, `camera-ref.js`, because this module used to answer half
+ * of it (the name) while each component answered the other half (the link) off
+ * a different field. The three below are thin wrappers kept so the journey
+ * code reads in journey terms; they add no rule of their own.
  */
-export const looksLikeId = (value) => {
-  const text = String(value ?? '').trim().replace(/[-_]/g, '');
-  return text.length >= 16 && /^[0-9a-f]+$/i.test(text);
-};
+export { NO_SITE_SET, UNNAMED_CAMERA, looksLikeId, placeLabel };
 
-/** Shown where a camera has no name of its own. Never an id, never a number
- *  invented on the spot — both read as a fact and neither is one. */
-export const UNNAMED_CAMERA = 'Unnamed camera';
+/** The name to PRINT for a stop: its own, or an admission that it has none. */
+export const displayNameOf = (stop) => cameraNameFor(resolveCamera(stop));
 
-/** Shown where nobody has said which area a camera is in. A note, not a place. */
-export const AREA_NOT_SET = 'Area not set';
-
-/** The name to PRINT for a stop: the first human label it carries, or an
- *  admission that it has none. */
-export const displayNameOf = (stop) => {
-  for (const value of [stop?.label, stop?.camera_name, stop?.camera_code]) {
-    if (value && !looksLikeId(value)) return String(value);
-  }
-  return UNNAMED_CAMERA;
-};
+/** The monitor to open Playback on for a stop, or null for no link at all. */
+export const playbackMonitorOf = (stop) => resolveCamera(stop).monitorId;
 
 /**
  * What a stop is grouped by.
@@ -101,7 +108,7 @@ export const displayNameOf = (stop) => {
  */
 export const clusterKeyOf = (stop) => stop?.zone || stop?.label || stop?.camera_code || '∅';
 
-/** Stable across refetches: the same sighting keys the same node. */
+/** Stable across refetches: the same stop keys the same node. */
 export const stopKeyOf = (stop) => `${stop?.monitor_id || stop?.camera_code || stop?.label || 'cam'}-${stop?.first_seen_at || ''}`;
 
 const isAlertStop = (stop) => stop?.type === 'alert' || Boolean(stop?.alert);
@@ -144,10 +151,16 @@ function nodeFromRun(run, kind) {
   return {
     id: stopKeyOf(first),
     kind,
+    // The camera of the stop this card is COVERED by -- the one any link on
+    // the card opens. A cluster spans several stops and may span several
+    // cameras, so a card titled with a zone must still say, and link, the one
+    // camera it can actually open. Resolved once, here, so the title and the
+    // link on that card cannot come from different fields.
+    ref: resolveCamera(first),
     zone: first.zone || null,
     floor: first.floor || first.level || null,
     // A cluster is named by its zone because that is what it IS; a single
-    // sighting is named by its camera because that is where it happened.
+    // stop is named by its camera because that is where it happened.
     // Neither may fall through to a raw key: a run with no zone is one
     // camera's run, so the camera's name is the honest title for it.
     label: kind === NODE.CLUSTER ? (first.zone || displayNameOf(first)) : displayNameOf(first),
@@ -157,6 +170,16 @@ function nodeFromRun(run, kind) {
     // last-exit across the whole run, which is the number an investigator
     // reads off the card.
     dwellMs: Math.max(0, (lastSeenMs ?? 0) - (firstSeenMs ?? 0)),
+    // Quiet stretches INSIDE this card's stops -- the person out of the
+    // camera's reach, or turned away, for longer than a minute.
+    //
+    // Summed from what the service counted, never recounted here. The journey
+    // never receives the frames behind a stop (one stop can stand for 139 of
+    // them), and on a capped journey it could not count them if it did, so a
+    // number worked out in the browser would be a smaller number wearing the
+    // same label. Gaps BETWEEN the stops of a cluster are not added in: those
+    // are already drawn as the gaps they are.
+    breaks: run.reduce((sum, stop) => sum + (Number(stop.break_count) || 0), 0),
     count: run.length,
     stops: run,
     hasAlert: Boolean(alert),
@@ -189,7 +212,7 @@ export function clusterStops(stops, { gapThresholdMs = GAP_THRESHOLD_MS, minRun 
 
   const flush = () => {
     if (!run.length) return;
-    nodes.push(nodeFromRun(run, run.length >= minRun ? NODE.CLUSTER : NODE.SIGHTING));
+    nodes.push(nodeFromRun(run, run.length >= minRun ? NODE.CLUSTER : NODE.STOP));
     run = [];
   };
 
@@ -210,7 +233,7 @@ export function clusterStops(stops, { gapThresholdMs = GAP_THRESHOLD_MS, minRun 
       const prev = run[run.length - 1];
       const sameZone = clusterKeyOf(prev) === clusterKeyOf(stop);
       const gap = (ms(stop.first_seen_at) ?? 0) - (ms(prev.last_seen_at || prev.first_seen_at) ?? 0);
-      // Twelve sightings either side of a fifteen-minute hole is two visits to
+      // Twelve stops either side of a fifteen-minute hole is two visits to
       // the same corridor, not one — so a gap splits the run even when the
       // zone has not changed.
       if (!sameZone || gap > gapThresholdMs) flush();
@@ -324,13 +347,13 @@ export function nodeAt(nodes, cursorMs) {
 // ── Playlist (the Route Flow player) ────────────────────────────────────────
 
 /**
- * Where a sighting's footage lives, or null.
+ * Where a stop's footage lives, or null.
  *
  * The journey service does not send clips yet, so this reads the field names
  * it is expected to grow (`clip_url`, `video_url`, or a `clip` object) and
  * returns null otherwise -- the player then holds on the snapshot instead of
- * inventing a URL. `startSec`/`endSec` bound the sighting inside a longer
- * recording; without them the whole file is the sighting.
+ * inventing a URL. `startSec`/`endSec` bound the stop inside a longer
+ * recording; without them the whole file is the stop.
  */
 export function clipOf(stop) {
   const src = stop?.clip_url || stop?.video_url || stop?.clip?.url || null;
@@ -344,7 +367,7 @@ export function clipOf(stop) {
     endSec: num(stop.clip_end_sec ?? stop.clip?.end_sec),
     // Wall-clock time of the clip's second zero, when the feed knows it. With
     // it the timeline follows the footage exactly; without it, progress
-    // through the clip is spread proportionally across the sighting.
+    // through the clip is spread proportionally across the stop.
     startedMs: ms(stop.clip_started_at ?? stop.clip?.started_at),
   };
 }
@@ -352,41 +375,55 @@ export function clipOf(stop) {
 /**
  * "Main Gate - CAM 01" -> { location: 'Main Gate', camera: 'CAM 01' }.
  *
- * `camera` is the short code shown beside the place, and it is now NULLABLE.
- * It used to fall through to `camera_code` and then to the monitor id, which
- * is how a 24-character database key came to be printed on the video panel
- * under the camera's name. An id answers none of the operator's questions and
- * travels into exported reports, so where there is no code there is no chip.
+ * Both halves are read off ONE resolved reference, so the place beside the
+ * code and the code itself always describe the camera the segment links to.
+ *
+ * `camera` is the short code shown beside the place, and it is NULLABLE. It
+ * comes only from the camera's own name -- the "CAM 03" in "Office 13 - CAM
+ * 03", which someone typed. It used to fall through to `camera_code` and then
+ * to the monitor id, which is how a 24-character database key came to be
+ * printed on the video panel under the camera's name. An id answers none of
+ * the operator's questions and travels into exported reports, so where the
+ * name carries no code there is no chip.
  *
  * `location` never falls through to an id either: a stop with nothing human on
- * it says so in words.
+ * it says so in words. It carries the SITE in front of the camera's own words
+ * -- "Office 13 > Main Gate" -- which is how the person tracker heads the same
+ * stop, so an operator moving between the two screens reads one place for
+ * one person. Where nobody has placed the camera there is no prefix at all,
+ * because a stand-in there would read as a place somebody chose.
+ *
+ * Because `location` may carry a place, anything that draws a LINK beside it
+ * reads `ref.name`, never `location`.
  */
 export function cameraOf(stop) {
-  const raw = String(stop?.label || '');
-  const label = looksLikeId(raw) ? '' : raw;
+  const ref = resolveCamera(stop);
+  const label = ref.name || '';
   const m = label.match(/^(.*?)\s*[-–—]\s*(CAM[\s_-]*[\w]+)\s*$/i);
-  const code = stop?.camera_code && !looksLikeId(stop.camera_code) ? String(stop.camera_code) : null;
   return {
-    location: (m ? m[1] : label) || stop?.zone || displayNameOf(stop),
-    camera: (m ? m[2].toUpperCase() : null) || code,
+    ref,
+    location: placeLabel(ref.place, (m ? m[1] : label) || UNNAMED_CAMERA),
+    camera: m ? m[2].toUpperCase() : null,
   };
 }
 
-/** One title for a segment, wherever it is shown: its own label, or the place
- *  and code together, or the admission that the camera has no name. */
+/** One title for a segment, wherever it is shown: where it happened and what
+ *  saw it -- "Office 13 > Main Gate - CAM 01" -- or, with no place, the
+ *  camera's own name, or the admission that it has none. */
 export function segmentTitle(segment) {
-  const own = segment?.stop?.label;
-  if (own && !looksLikeId(own)) return String(own);
+  const ref = segment?.ref ?? resolveCamera(segment?.stop);
+  const own = ref?.name;
+  if (own) return placeLabel(ref.place, own);
   const place = segment?.location || UNNAMED_CAMERA;
   return segment?.camera ? `${place} - ${segment.camera}` : place;
 }
 
 /**
- * nodes[] -> one playable segment per SIGHTING, in time order.
+ * nodes[] -> one playable CLIP per stop, in time order.
  *
- * Per sighting rather than per node, because a cluster of twelve is twelve
+ * Per stop rather than per node, because a cluster of twelve is twelve
  * clips. Each segment keeps its `nodeId` so the history panel can highlight
- * the card it belongs to. The gap is carried only on the first sighting of a
+ * the card it belongs to. The gap is carried only on the first stop of a
  * node: clusters are split on gaps, so a hole can never sit inside one, and
  * reusing the node's own `gapBeforeMs` means the player, the history panel and
  * the timeline agree about which transitions were unmonitored.
@@ -435,7 +472,7 @@ export function wallAt(segment, fraction, clipTimeSec = null) {
 /**
  * A wall-clock moment -> which segment shows it, and how far in.
  *
- * A moment inside an unmonitored gap resolves to the START of the sighting
+ * A moment inside an unmonitored gap resolves to the START of the stop
  * after it: there is no footage of the gap, and the next thing anyone saw is
  * the honest answer to "show me 10:16".
  */
@@ -454,8 +491,12 @@ export function locateInPlaylist(playlist, msValue) {
 
 // ── Route history filters ───────────────────────────────────────────────────
 
+// The counts beside these chips count CARDS, because cards are what the list
+// draws -- so the chip that means "no filter" says cards too. It used to say
+// "All stops", which put a card count under the word the page's headline uses
+// for a bigger number of a different thing.
 export const HISTORY_FILTERS = [
-  { id: 'all', label: 'All stops' },
+  { id: 'all', label: 'All cards' },
   { id: 'restricted', label: 'Restricted only' },
   { id: 'longDwell', label: 'Long dwell > 5m' },
 ];
@@ -514,19 +555,61 @@ export function terminalNodes(nodes) {
 }
 
 /**
- * Did the service cut this journey short at the WRONG end?
+ * Did the service cut this journey short?
  *
- * `/journey/map` caps at `limit` **events** and keeps the OLDEST ones, so a
- * truncated journey is missing its most recent sightings — and the newest
- * card is then not the latest sighting. The response carries no total, so
- * `raw_event_count === limit` is the only signal available: it means "probably
- * truncated", and the page has to say so rather than present a partial route
- * as a whole one. Drop this once the service orders DESC before limiting.
+ * `/journey/map` caps at `limit` CAMERA RECORDS. The response carries no
+ * total, so `raw_event_count === limit` is the only signal available: it
+ * means "probably truncated", and the page has to say so rather than present
+ * a partial route as a whole one.
  */
 export function isTruncated(payload, limit) {
   const seen = Number(payload?.raw_event_count ?? payload?.summary?.events);
   const cap = Number(limit);
   return Number.isFinite(seen) && cap > 0 && seen >= cap;
+}
+
+/**
+ * Which end of an over-long journey the service keeps.
+ *
+ * `/journey/map` orders its records newest-first and only then applies the
+ * cap, so the records it drops are the OLDEST ones. This constant exists so
+ * the banner's wording below cannot drift away from that ordering: change the
+ * route's ORDER BY and this is the one line the page needs changed with it.
+ */
+export const CAP_KEEPS = 'newest';
+
+/**
+ * What the truncation banner says, derived from the ordering above.
+ *
+ * Lives here rather than in the component so it can be tested without a
+ * renderer, and so the sentence and the ordering it describes sit in one
+ * file. `missingEnd` is which anchor of the route is now unreliable; the page
+ * uses it to decide nothing else, but a reader of this function should be
+ * able to see that the warning points at the end that is actually gone.
+ */
+export function describeTruncation(limit, keeps = CAP_KEEPS) {
+  const n = Number(limit) || 0;
+  // `advice` is separate from `detail` on purpose: it names an action, and the
+  // page may have no control left to offer it with (at the shortest window
+  // there is nothing to narrow to). A sentence telling someone to do a thing
+  // the screen does not let them do is worse than no sentence.
+  const advice = 'A shorter window loads fewer records, so a shorter stretch arrives whole.';
+  if (keeps === 'newest') {
+    return {
+      missingEnd: 'first',
+      headline: `Showing the most recent ${n} camera records.`,
+      detail: 'This journey reached the service limit, which keeps the newest records — the '
+        + 'earliest ones were not loaded, so the route may start later than the person did.',
+      advice,
+    };
+  }
+  return {
+    missingEnd: 'last',
+    headline: `Showing the earliest ${n} camera records.`,
+    detail: 'This journey reached the service limit, which keeps the oldest records — later '
+      + 'ones were not loaded, so the most recent stop below may not be the latest one.',
+    advice,
+  };
 }
 
 // ── Formatting ──────────────────────────────────────────────────────────────
@@ -556,8 +639,8 @@ export function fmtDuration(msValue) {
 
 /** One line summarising what clustering achieved, for the toolbar. */
 export function describeClustering(stops, nodes) {
-  const sightings = Array.isArray(stops) ? stops.length : 0;
+  const visited = Array.isArray(stops) ? stops.length : 0;
   const cards = Array.isArray(nodes) ? nodes.length : 0;
-  if (!sightings) return null;
-  return { sightings, cards, collapsed: Math.max(0, sightings - cards) };
+  if (!visited) return null;
+  return { stops: visited, cards, collapsed: Math.max(0, visited - cards) };
 }
