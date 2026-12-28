@@ -93,6 +93,13 @@ import {
 import ZoneCanvas from '@/modules/headcount/ZoneCanvas';
 import { aiService } from '@/core/services/ai';
 import { buildEnablePayload } from '@/core/services/aiCamera';
+// The one reading of a refused write on the front end. Used here so a face
+// licence that has run out reaches the operator in the server's own words,
+// rather than as "something went wrong" on a dialog they cannot act on.
+import { errorText } from '@/core/services/aiConsent';
+// "A, B and C" inside a sentence. The save's own failures are worded through
+// the same helper, so a half-applied batch reads like the rest of the page.
+import { andList } from '../room-messages';
 import { useOccupancy } from '../useOccupancy';
 import { consentCopy } from '@/modules/headcount/counting-status';
 import { defaultRoom, pauseRoom, removeRoom, saveRoom } from '../room-settings';
@@ -136,6 +143,10 @@ import { useZoneDetections } from './useZoneDetections';
 // the one rule that decides whether the zone alarms at all.
 import { savedSummary } from './rule-enforcement';
 import { COUNTING_ONLY_AI, countingAiGate, zoneSaveProblems } from './save-problems';
+// The privacy mode, which until now reached nothing. These decide what it
+// would do to each camera and what the operator is asked; the write itself is
+// below, beside the other two gates, because it is the same kind of question.
+import { privacyConsentCopy, privacyEffectNote, privacyFaceGate } from '../zone-privacy';
 import { alarmsOnEntry, defaultAccess } from './access-data';
 // The whitelist's suggestion list, and what to say when the enrolled half of
 // it could not be read. Pure, and covered by `npm test`.
@@ -818,6 +829,11 @@ function ZoneEditorPage({
   // can count. A different question from `zoneGate` with a different answer:
   // that one picks a detector, this one only needs a yes.
   const [countingGate, setCountingGate] = useState(null);
+  // The cameras whose FACE RECOGNITION this save would switch on or off,
+  // because of the zone's privacy mode. A third question with a third answer:
+  // the two above are about whether a camera runs AI at all, this one is about
+  // what it does with the people it sees.
+  const [privacyGate, setPrivacyGate] = useState(null);
 
   const dirty = JSON.stringify(draft) !== baseline;
   // An entry line moved but not saved is unsaved work too.
@@ -994,7 +1010,7 @@ function ZoneEditorPage({
     if (res.status === 'turned-on') await onRefreshRegistry?.();
   };
 
-  const save = async ({ detectorChosen = false, carried = [] } = {}) => {
+  const save = async ({ detectorChosen = false, privacyChosen = false, carried = [] } = {}) => {
     // Names, boundaries, and -- for a zone that ALARMS only -- whether a
     // detector could raise a breach on each of its cameras. Both halves live
     // in save-problems.js so they can be tested: a counting zone used to be
@@ -1063,6 +1079,34 @@ function ZoneEditorPage({
       const needAi = countingAiGate(draft, camByMonitor);
       if (needAi) {
         setCountingGate(needAi);
+        return;
+      }
+    }
+
+    // THE THIRD QUESTION, and the only one about what a camera does with the
+    // people it already sees. The two above ask whether a camera runs AI at
+    // all; this one asks whether it matches faces.
+    //
+    // It is asked LAST because the other two can switch a camera's master on,
+    // and a camera whose master is off is deliberately not in this gate --
+    // nothing is matching faces there, so there is nothing to stop and
+    // starting it would be a decision this control does not get to take. A
+    // camera switched on by the dialog above arrives face-off (COUNTING_ONLY_AI)
+    // and is asked about on the next save, once the registry has caught up.
+    //
+    // It is asked AT ALL because the privacy mode on a zone stored before this
+    // was wired came from a PROFILE DEFAULT -- three of the five seed
+    // 'anonymous' -- so the value on disk is not evidence anybody chose it.
+    // Applying it silently would switch face recognition off on live cameras
+    // during a save made to rename a zone. Once answered the flags match the
+    // mode and the question does not come back.
+    //
+    // `privacyChosen` and not `detectorChosen`: the dialogs above answer a
+    // different question, so answering one must not be read as answering this.
+    if (!privacyChosen) {
+      const facing = privacyFaceGate({ draft, saved, camByMonitor });
+      if (facing) {
+        setPrivacyGate(facing);
         return;
       }
     }
@@ -1171,6 +1215,7 @@ function ZoneEditorPage({
               lockedOut={lockedOut}
               onPickZone={(id) => onPickZone(id, activeCam)}
               openSection={openSection}
+              privacyNote={privacyEffectNote({ draft, saved, camByMonitor, nameOf })}
               set={set}
               suggestions={suggestions}
               suggestionsNote={suggestionsNote}
@@ -1472,6 +1517,79 @@ function ZoneEditorPage({
       onOpenChange={(open) => { if (!open) setCountingGate(null); }}
       open={Boolean(countingGate?.length)}
       title={countingGate ? consentCopy(countingGate).title : ''}
+      tone="warning"
+    />
+
+    {/* Apply the zone's privacy mode to the cameras it is drawn on. The one
+        thing on this page that starts or stops faces being MATCHED, which is
+        why it is asked rather than done: it is a privacy decision in one
+        direction and a licence decision in the other. zone-privacy.js decides
+        what would change and what is said about it. */}
+    <ConfirmDialog
+      cancelLabel="Leave the cameras as they are"
+      confirmLabel={privacyGate ? privacyConsentCopy(privacyGate, nameOf).confirmLabel : 'Apply'}
+      description={privacyGate ? privacyConsentCopy(privacyGate, nameOf).body : null}
+      onConfirm={async () => {
+        // Sequential, like the dialog above and for the same reason: each one
+        // is a licence check and a settings write, and a burst is how a batch
+        // half-lands.
+        const changes = privacyGate || [];
+        const failed = [];
+        const done = [];
+        const notices = [];
+        for (const change of changes) {
+          try {
+            // Through buildEnablePayload, so every other stored choice on the
+            // camera survives: this write is about ONE flag. `enabled: true`
+            // is already true of every camera in this gate -- a master-off
+            // camera is never in it -- so the payload does not switch
+            // anything on that was off.
+            //
+            // `mode` is preserved rather than taking buildEnablePayload's
+            // 'continuous'. This is not a save that is turning AI on, so it
+            // has no business deciding how the camera runs it.
+            const res = await aiService.updateCameraAiLifecycle(change.cameraId, buildEnablePayload(change.row, {
+              faceRecognition: change.to,
+              mode: change.row?.ai?.mode || 'continuous',
+              // Only when the gate said so: an armed zone losing face
+              // recognition has to keep a producer. Never sent as `false` --
+              // buildEnablePayload already carries the camera's own value, so
+              // omitting it leaves body detection exactly as it was.
+              ...(change.body ? { zoneBodyDetection: true } : null),
+            }));
+            // The server says here when it had to force body detection on
+            // itself, for an armed zone this browser did not know about.
+            // Carried into the save's own result rather than dropped.
+            if (Array.isArray(res?.notices)) notices.push(...res.notices.filter(Boolean));
+            done.push(nameOf(change.monitorId));
+          } catch (err) {
+            failed.push(`${nameOf(change.monitorId)}: ${errorText(err)}`);
+          }
+        }
+        // THROWN, which is how ConfirmDialog stays open and shows why -- it
+        // closes itself the moment onConfirm resolves. A camera still matching
+        // faces is a room whose privacy mode is not what the zone claims, so
+        // saving the zone now would store that claim as if it were true. The
+        // likeliest failure here is an exhausted face licence, and that is a
+        // sentence the operator can act on.
+        // NAMES WHAT DID CHANGE, not just what did not. The loop is
+        // sequential, so a licence refused on the third camera leaves the
+        // first two already switched -- and "the cameras were not changed"
+        // would send the operator to look for two cameras that have changed.
+        // There is no undo offered: silently reverting a camera is one more
+        // unasked-for write, and the two that landed are the ones the
+        // operator just said yes to.
+        if (failed.length) {
+          const also = done.length ? ` ${andList(done)} ${done.length === 1 ? 'was' : 'were'} changed.` : '';
+          throw new Error(`${andList(failed.map((f) => f))} — the change was refused.${also} The zone was not saved.`);
+        }
+        await onRefreshRegistry?.();
+        setPrivacyGate(null);
+        await save({ privacyChosen: true, carried: notices });
+      }}
+      onOpenChange={(open) => { if (!open) setPrivacyGate(null); }}
+      open={Boolean(privacyGate?.length)}
+      title={privacyGate ? privacyConsentCopy(privacyGate, nameOf).title : ''}
       tone="warning"
     />
     </>

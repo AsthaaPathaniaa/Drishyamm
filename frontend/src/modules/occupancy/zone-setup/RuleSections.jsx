@@ -64,6 +64,11 @@ export default function RuleSections({
   // also NOT written back to storage: a section opened by following a link once
   // should not still be open on every zone next week.
   openSection = null,
+  // What saving would do to the cameras' face recognition, in one sentence.
+  // Computed by ZoneSetup, which holds the saved zones and the camera
+  // registry; a second reader of either could disagree with the save about
+  // which cameras it is going to change.
+  privacyNote = '',
 }) {
   const [open, setOpen] = useState(() => {
     const stored = readOpen();
@@ -110,12 +115,18 @@ export default function RuleSections({
       ),
     },
     {
-      // Lifted OUT of Access & identity. Every other setting in that section
-      // reaches the engine; privacy reaches nothing. Sitting inside an
-      // enforced section, it borrowed that section's credibility -- which is
-      // the whole fault this split exists to fix.
+      // Lifted OUT of Access & identity, when privacy reached nothing and
+      // every other setting in that section reached the engine: sitting inside
+      // an enforced section, it borrowed that section's credibility.
+      //
+      // It is kept its own section now that it DOES something, because what it
+      // does is different in kind. Everything in Access & identity is a rule
+      // about this zone, enforced on the zone row. This is a setting applied
+      // to the CAMERAS the zone is drawn on, and those cameras may carry other
+      // zones -- so changing it reaches further than the zone being edited,
+      // which is worth a heading of its own rather than a line inside one.
       id: 'identity', icon: ShieldCheck, title: 'Identity & privacy',
-      body: <IdentityTracking draft={draft} set={set} />,
+      body: <IdentityTracking draft={draft} note={privacyNote} set={set} />,
     },
   ];
   const byId = Object.fromEntries(sections.map((x) => [x.id, x]));

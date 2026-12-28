@@ -63,6 +63,10 @@ export default function RulesDrawer({
   // dead fix link c6e41d4 removed, dressed as a working one -- the page loads,
   // and the control is behind a button the operator has to know to press.
   openSection = null,
+  // One sentence for the privacy picker: which cameras saving would switch
+  // face recognition on or off for. Straight through from ZoneSetup, which is
+  // the one place that holds both the saved zones and the camera registry.
+  privacyNote = '',
 }) {
   const [open, setOpen] = useState(Boolean(openSection));
   const badge = <CapacityBadge count={count} draft={draft} live={live} lockedOut={lockedOut} />;
@@ -150,6 +154,7 @@ export default function RulesDrawer({
             lockedOut={lockedOut}
             onEnableBodyDetection={onEnableBodyDetection}
             openSection={openSection}
+            privacyNote={privacyNote}
             set={set}
             suggestions={suggestions}
             suggestionsNote={suggestionsNote}

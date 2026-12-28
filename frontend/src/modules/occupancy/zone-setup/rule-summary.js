@@ -16,6 +16,18 @@
  */
 import { FULL_PCT } from '../occupancy-data';
 
+/**
+ * What each privacy mode does to the cameras, in the words a closed section
+ * header has room for. Keyed by the ids in PRIVACY_MODES (occupancy-data.js);
+ * the rule itself is zone-privacy.js, which is what the save acts on.
+ */
+const PRIVACY_EFFECT = {
+  anonymous: 'anonymous — faces not matched',
+  identified: 'identified — faces matched',
+  ratio: 'identified / unidentified split — faces matched',
+};
+
+
 /** A duration in minutes as an operator would say it: 90 -> `1h 30m`, 45 -> `45 min`. */
 export const fmtDwell = (m) => (m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}` : `${m} min`);
 
@@ -49,7 +61,17 @@ function parts(draft, lockedOut) {
     ],
     // Identity moved out of the access section, so it needs its own line. A
     // closed section with no summary reads as empty rather than as unenforced.
-    identity: [draft.privacy ? `${draft.privacy} (not enforced)` : 'not set'],
+    //
+    // "(not enforced)" has come OFF this line. It was true when the privacy
+    // mode reached nothing; the mode is now applied to the cameras the zone is
+    // drawn on, so the tag would tell an operator their anonymous room is
+    // still matching faces when it is not -- the same class of lie as the tag
+    // was put there to prevent, pointing the other way. What it says instead
+    // is what the mode DOES, because the three mode ids on their own
+    // ('anonymous', 'ratio') do not say it.
+    identity: [draft.privacy
+      ? `${PRIVACY_EFFECT[draft.privacy] || draft.privacy}`
+      : 'not set'],
   };
 }
 

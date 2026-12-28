@@ -20,9 +20,16 @@
  *   enabled (live / paused)      enabled
  *
  * What does NOT fit, and is kept on the browser alongside: the individual
- * whitelist, the loitering ceiling and the privacy mode. The server model has
- * no field for those, and inventing keys it will drop would be worse than a
- * split an operator can see — the panel says which half is enforced where.
+ * whitelist and the loitering ceiling. The server model has no field for
+ * those, and inventing keys it will drop would be worse than a split an
+ * operator can see — the panel says which half is enforced where.
+ *
+ * THE PRIVACY MODE WAS ON THAT LIST AND IS NOT ANY MORE, and it did not get
+ * here by growing a column. It is applied to the CAMERA the zone is drawn on,
+ * as `settings.ai.faceRecognition` — see zone-privacy.js. Deliberately not
+ * added to this payload: a zone row with its own copy would be a second owner
+ * of one setting, and the camera's copy is the one the AI reconcile loop
+ * reads. A zone is not where "does this camera match faces" is stored.
  *
  * ONE FIELD TRAVELS THE OTHER WAY. `cameraName` is not a zone's property at
  * all: the server reads it off the camera's own row and sends it down, falling

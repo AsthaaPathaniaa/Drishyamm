@@ -16,9 +16,17 @@
  *       delay. A whitelist that never reached this endpoint would be
  *       decoration.
  *
+ *   privacy mode            -> the CAMERAS, as `settings.ai.faceRecognition`.
+ *       "Anonymous counting only" means no face is matched in that room, and
+ *       the only thing that can make that true is the camera's own face
+ *       switch -- the zone row has no field for it and is not getting one.
+ *       Applied by Zone Setup rather than here, because starting or stopping
+ *       face matching is asked for before it is done (zone-privacy.js) and
+ *       this module has no one to ask.
+ *
  *   everything else         -> this BROWSER. Profile, minimum staffing, the
- *       loitering ceiling, privacy mode and the individual whitelist have no
- *       field on either service yet.
+ *       loitering ceiling and the individual whitelist have no field on any
+ *       service yet.
  *
  * localStorage is therefore a CACHE and an offline fallback, not the truth:
  * `loadRooms()` reads it synchronously so the UI can render immediately, and

@@ -221,7 +221,16 @@ export default function RoomBehaviorPanel({ zone, room, onSaved, onClose, embedd
 
       {/* ── 4. Privacy ───────────────────────────────────────────────────── */}
       <Group icon={ShieldCheck} title="Identity & privacy mode">
-        <NotEnforced reason="This choice never leaves the browser. Face recognition is governed by the camera's own AI settings, not by this control, so picking 'anonymous' here does not stop faces being matched.">
+        {/* STILL not enforced HERE, and that is about this panel rather than
+            about the setting. The same control in Zone Setup's rules drawer
+            does now reach the cameras: saving there writes
+            `settings.ai.faceRecognition` on the zone's cameras, which is what
+            makes "anonymous" true. It cannot work from this panel, which is
+            not mounted anywhere and passes `saveRoom` no camera registry --
+            so there is nothing here to write to and no one to ask first. The
+            reason says which screen to use rather than leaving two panels
+            making opposite claims about one setting. */}
+        <NotEnforced reason="This copy of the control never leaves the browser. Set the privacy mode in Zone Setup → Capacity & rules → Identity & privacy instead: saving there switches face recognition on or off for the zone's cameras, which is what makes 'anonymous' mean anything.">
           <Segmented name="Identity and privacy mode" options={PRIVACY_MODES} value={draft.privacy} onChange={(v) => set({ privacy: v })} />
         </NotEnforced>
       </Group>
