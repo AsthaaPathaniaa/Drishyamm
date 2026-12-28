@@ -200,6 +200,30 @@ const AI_LICENCES = Object.freeze([
   {
     key: 'headcount', label: 'Head count',
     features: ['headcount'],
+    // THE OPERATOR'S REQUEST, deliberately — not whether the detector has the
+    // camera open right now. The head-count service runs its own caps and can
+    // hold an enabled camera back (`deferred` in its /health; the Head Count
+    // page says so per camera). It is tempting to call such a camera "not on"
+    // here so the two agree. It must not be:
+    //
+    //   a licence is held by the REQUEST. A deferred camera starts the moment
+    //   a slot frees, with nobody present to re-check the limit — so freeing
+    //   its licence lets an account tick a replacement and end up over its
+    //   paid limit as soon as capacity returns;
+    //
+    //   with the detector unreachable NOTHING is running, so every head-count
+    //   camera would read as off, usage would fall to zero, and the licence
+    //   check would wave through any number of cameras until it came back.
+    //   An outage must not become free licences;
+    //
+    //   and this is a synchronous predicate over rows already in hand
+    //   (entitlements.countLicenceUsage). Making it ask a service over the
+    //   network puts an AI-box outage in the path of every admin screen that
+    //   counts licences.
+    //
+    // "Enabled, not running" is a RUNTIME state and is reported where it is
+    // observed: frontend/src/modules/headcount/counting-status.js, from the
+    // service's own /health. Licensing stays with what was asked for.
     isOn: (c) => c.settings?.headcount?.enabled === true,
   },
   {

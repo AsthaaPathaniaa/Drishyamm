@@ -168,3 +168,144 @@ class RowShapeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReconcileTest(unittest.TestCase):
+    """Workers must follow the product's list DOWN as well as up.
+
+    The loop this exercises used to only ever start workers, because selection
+    came from an environment variable that could not change while the process
+    ran. Every scenario below is one the product can now produce at any moment,
+    and each of them has to reach the decoder within one refresh:
+
+        the last zone on a camera is deleted or disabled
+        the operator switches that camera's AI off
+        the owner's plan lapses
+        an arm window closes at 17:00
+
+    All four look identical from here -- the camera simply stops being in the
+    list -- which is the point of answering with a list rather than a reason.
+
+    `spawn` and `release` are recorded instead of performed, so these assert
+    the DECISION (which workers exist) without starting a thread or dialling a
+    camera. A fake thread reports whether it is alive, which is the only thing
+    the reconcile asks of a real one.
+    """
+
+    class FakeThread:
+        def __init__(self, alive=True):
+            self.alive = alive
+
+        def is_alive(self):
+            return self.alive
+
+    def setUp(self):
+        self.workers = {}
+        self.started = []
+        self.released = []
+
+    def spawn(self, cam):
+        self.started.append(cam["monitorId"])
+        return (ReconcileTest.FakeThread(), "stop-event")
+
+    def release(self, mon, why):
+        self.released.append(mon)
+        self.workers.pop(mon, None)
+
+    def reconcile(self, cams):
+        zone_sim.reconcile_workers(self.workers, cams, self.spawn, self.release)
+
+    @staticmethod
+    def listed(*mons):
+        return [{"monitorId": m, "userId": "u1", "url": f"rtsp://r/{m}", "stream": "sub"}
+                for m in mons]
+
+    # ── the shape of the chapter's own scenario ──────────────────────────────
+    def test_only_the_camera_the_product_lists_gets_a_worker(self):
+        # Two cameras exist; one holds an enabled zone and one holds none, so
+        # the backend lists one. The other must never be opened at all.
+        self.reconcile(self.listed("cam-with-zone"))
+        self.assertEqual(self.started, ["cam-with-zone"])
+        self.assertEqual(sorted(self.workers), ["cam-with-zone"])
+
+    def test_a_camera_dropped_from_the_list_is_released_on_the_next_refresh(self):
+        # Switching that camera's AI off, deleting its zone, a lapsed plan and a
+        # closing arm window all arrive here as the SAME event: it is gone from
+        # the list. One refresh later its worker is gone too.
+        self.reconcile(self.listed("cam-a"))
+        self.assertEqual(self.started, ["cam-a"])
+
+        self.reconcile([])                      # AI switched off; zone untouched
+        self.assertEqual(self.released, ["cam-a"])
+        self.assertEqual(self.workers, {})
+
+    def test_a_still_listed_camera_is_not_restarted_every_refresh(self):
+        # The refresh runs every 60s for the life of the container. If a live
+        # worker were replaced each time, the fix for a leaked session would be
+        # a far worse one.
+        for _ in range(5):
+            self.reconcile(self.listed("cam-a"))
+        self.assertEqual(self.started, ["cam-a"])
+        self.assertEqual(self.released, [])
+
+    def test_one_camera_leaving_does_not_disturb_the_one_staying(self):
+        self.reconcile(self.listed("cam-a", "cam-b"))
+        self.started.clear()
+
+        self.reconcile(self.listed("cam-b"))
+        self.assertEqual(self.released, ["cam-a"])
+        self.assertEqual(self.started, [])      # cam-b was left alone
+        self.assertEqual(sorted(self.workers), ["cam-b"])
+
+    def test_a_camera_that_comes_back_is_started_again(self):
+        # Re-arming at 09:00, or switching AI back on, with no restart.
+        self.reconcile(self.listed("cam-a"))
+        self.reconcile([])
+        self.reconcile(self.listed("cam-a"))
+        self.assertEqual(self.started, ["cam-a", "cam-a"])
+        self.assertEqual(sorted(self.workers), ["cam-a"])
+
+    def test_a_worker_that_died_on_its_own_is_replaced_not_abandoned(self):
+        # Distinct from being de-listed: the product still wants this camera,
+        # so a crashed decode must not silence it until someone restarts us.
+        self.workers["cam-a"] = (ReconcileTest.FakeThread(alive=False), "stop-event")
+        self.reconcile(self.listed("cam-a"))
+        self.assertEqual(self.started, ["cam-a"])
+        self.assertTrue(self.workers["cam-a"][0].is_alive())
+        self.assertEqual(self.released, [])     # it died; it was not released
+
+    def test_an_empty_list_releases_everything(self):
+        self.reconcile(self.listed("cam-a", "cam-b", "cam-c"))
+        self.reconcile([])
+        self.assertEqual(sorted(self.released), ["cam-a", "cam-b", "cam-c"])
+        self.assertEqual(self.workers, {})
+
+    def test_stops_happen_before_starts(self):
+        # A refresh that swaps one camera for another should release the first
+        # decoder before claiming the second, so the peak number of open
+        # streams is the size of the list and not one more than it.
+        order = []
+        self.reconcile(self.listed("cam-a"))
+
+        def spawn(cam):
+            order.append(("start", cam["monitorId"]))
+            return (ReconcileTest.FakeThread(), "stop-event")
+
+        def release(mon, why):
+            order.append(("stop", mon))
+            self.workers.pop(mon, None)
+
+        zone_sim.reconcile_workers(self.workers, self.listed("cam-b"), spawn, release)
+        self.assertEqual(order, [("stop", "cam-a"), ("start", "cam-b")])
+
+    # ── the env var cannot reintroduce widening through this path ────────────
+    def test_a_filter_naming_an_unlisted_camera_yields_no_workers(self):
+        # ZONE_SIM_MONITORS naming a camera with no zone, or with AI off: the
+        # backend does not list it, so selection drops it and the reconcile
+        # never sees it. Nothing starts.
+        picked = zone_sim.select_cameras(
+            self.listed("cam-with-zone"), {"cam-ai-switched-off"},
+        )
+        self.reconcile(picked)
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.workers, {})

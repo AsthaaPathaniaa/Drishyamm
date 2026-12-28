@@ -8,7 +8,7 @@ and warns BEFORE a ninth camera is ticked. They are a contract with the VMS,
 not diagnostics.
 
 HOW THIS RUNS ANYWHERE. `health()` is called UNBOUND, on a stand-in carrying
-only the four attributes it touches. So no StreamManager is constructed, no
+only the attributes it touches. So no StreamManager is constructed, no
 model file is opened and no GPU is needed -- in CI, which has ultralytics, or
 on a laptop that does not. The code under test is the real `health()`; only its
 `self` is substituted. A stub for `ultralytics` is installed only when the real
@@ -59,6 +59,10 @@ def health_for(max_streams=8, per_host=4):
         config = cfg
         detectors = []
         _started_at = time.time()
+        # The deferred set the source poller publishes. Empty here: these
+        # tests are about the CAPS, and an empty list is the honest state of a
+        # service that has not polled yet.
+        _deferred = ()
 
         def all_snapshots(self):
             return []

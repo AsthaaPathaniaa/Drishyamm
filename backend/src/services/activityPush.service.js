@@ -46,6 +46,30 @@ function keyOf(cameras) {
   return cameras.map((c) => c.id).sort().join(',');
 }
 
+/** The ids behind a key, for naming what moved. */
+function idsOf(key) {
+  return key === null ? [] : key.split(',').filter(Boolean);
+}
+
+/**
+ * WHICH cameras came and went, not just how many.
+ *
+ * A count that moves from 7 to 7 looks like nothing happened, and "8 → 7" does
+ * not say which camera stopped being analysed. That is the one question asked
+ * of this log: an operator reports that a room stopped reporting activity, and
+ * the answer is whether this loop dropped that camera and when. Both lists are
+ * capped, because the first push after a deploy can legitimately be the whole
+ * fleet and a log line is not a camera inventory.
+ */
+function movement(previousKey, nextKey, cap = 20) {
+  const before = new Set(idsOf(previousKey));
+  const after = new Set(idsOf(nextKey));
+  const added = [...after].filter((id) => !before.has(id));
+  const removed = [...before].filter((id) => !after.has(id));
+  const trim = (list) => (list.length > cap ? [...list.slice(0, cap), `+${list.length - cap} more`] : list);
+  return { added: trim(added), removed: trim(removed) };
+}
+
 /** Reset on demand -- tests need this, and so does a deliberate re-push. */
 function forgetLastPosted() {
   _lastPostedKey = null;
@@ -87,9 +111,13 @@ async function pushActivityCameras({ force = false } = {}) {
     // Logged only when the set actually moved, so the loop is silent when
     // nothing is happening -- which is almost always.
     if (key !== _lastPostedKey) {
+      // previousCount null marks the FIRST statement after a restart, where
+      // "added" is every camera and means nothing moved -- so it is left out.
+      const first = _lastPostedKey === null;
       logger.info('activity cameras pushed', {
         count: desired.length,
-        previousCount: _lastPostedKey === null ? null : _lastPostedKey.split(',').filter(Boolean).length,
+        previousCount: first ? null : idsOf(_lastPostedKey).length,
+        ...(first ? {} : movement(_lastPostedKey, key)),
       });
     }
     _lastPostedKey = key;
@@ -102,4 +130,4 @@ async function pushActivityCameras({ force = false } = {}) {
   }
 }
 
-module.exports = { pushActivityCameras, forgetLastPosted };
+module.exports = { pushActivityCameras, forgetLastPosted, _internals: { movement } };

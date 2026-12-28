@@ -682,6 +682,7 @@ export default function HeadCount() {
           onDetail={saveDetail}
           onHours={saveHours}
           runningIds={runningIds} enabledCount={enabledCount}
+          detector={detector}
           onClose={() => setPickerOpen(false)}
         />
       )}
@@ -1082,7 +1083,7 @@ function DetailPicker({ value, onChange }) {
 }
 
 function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
-                        onDetail, onHours, runningIds, enabledCount, onClose }) {
+                        onDetail, onHours, runningIds, enabledCount, detector, onClose }) {
   const [group, setGroup] = useState('all');
 
   useEffect(() => {
@@ -1183,7 +1184,14 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
             // Ticked here and not counted there. The tick used to be the whole
             // story, so this card showed a grey rectangle and a confident
             // check mark for a camera that would never produce a number.
-            const stuck = notCountingReason(cam, counting);
+            // `detector` is passed, and the wall's own call has always passed
+            // it. This one did not, so the two halves of the same page gave
+            // different answers about the same camera: the wall named the cap
+            // holding it back and this card, behind a button on that wall,
+            // said "the detector has not started it yet" about the same
+            // camera at the same moment. Both read the same function; only
+            // the argument differed.
+            const stuck = notCountingReason(cam, counting, detector);
             const hasZone = (cam.headcount?.zones || []).length > 0;
             const limit = cam.headcount?.threshold || 0;
             return (

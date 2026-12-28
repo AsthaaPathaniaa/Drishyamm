@@ -763,6 +763,52 @@ def camera_worker(cam: dict, stop: threading.Event) -> None:
     log.info("[%s] worker stopped", name)
 
 
+def reconcile_workers(
+    workers: dict[str, tuple[threading.Thread, threading.Event]],
+    cams: list[dict],
+    spawn,
+    release,
+) -> None:
+    """Make the running workers match the product's list — BOTH directions.
+
+    The original loop only ever STARTED workers, because selection came from an
+    environment variable that could not change while the process ran. Now the
+    list is the product's answer and it SHRINKS as well as grows: deleting the
+    last zone on a camera, switching that camera's AI off, or an arm window
+    closing at 17:00 all take a camera out of it. Without the removal side
+    those stopped being answers to anything — the worker kept decoding and the
+    RTSP session leaked for the life of the container, with nothing in the
+    product able to reclaim it.
+
+    STOPS BEFORE STARTS, deliberately: a refresh that both drops one camera and
+    adds another should release the decoder before claiming the next, so the
+    peak number of open streams is the size of the list and not one more than it.
+
+    A worker found DEAD is replaced rather than left in the map. It is not the
+    same case as a de-listed one: the product still wants this camera, so the
+    entry is dropped and `spawn` is asked for a fresh thread on the next lines.
+    Were it merely skipped, one crashed decode would silence that camera until
+    somebody restarted the service.
+
+    `spawn` and `release` are passed in rather than reached for, so this — the
+    only part that decides WHICH workers exist — can be tested without starting
+    a thread or opening a camera. `workers` is mutated in place: it is the live
+    map `main` holds, and `release` pops from it.
+    """
+    want = {c["monitorId"]: c for c in cams}
+
+    for mon in [m for m in workers if m not in want]:
+        release(mon, "no longer listed by the product")
+
+    for mon, cam in want.items():
+        entry = workers.get(mon)
+        if entry is not None and entry[0].is_alive():
+            continue
+        if entry is not None:
+            workers.pop(mon, None)      # died on its own; replace it
+        workers[mon] = spawn(cam)
+
+
 def main() -> None:
     if not SERVICE_TOKEN:
         raise SystemExit("SERVICE_TOKEN is not set — the internal API would reject every post")
@@ -805,28 +851,20 @@ def main() -> None:
             # than block the refresh loop behind it.
             log.warning("camera %s worker still winding down; it will exit on its own", mon)
 
-    # Poll rather than reading once: a camera that gains a zone, or has its AI
-    # switched on, should start being covered without restarting this service —
-    # and one that loses either should stop.
+    def spawn(cam: dict) -> tuple[threading.Thread, threading.Event]:
+        own_stop = threading.Event()
+        t = threading.Thread(
+            target=camera_worker, args=(cam, own_stop),
+            name=f"cam-{cam['monitorId']}", daemon=True,
+        )
+        t.start()
+        return t, own_stop
+
+    # Poll rather than reading once: a camera that gains a zone, has its AI
+    # switched on, or whose arm window opens should start being covered without
+    # restarting this service — and one that loses any of those should stop.
     while not stop.is_set():
-        cams = fetch_cameras()
-        want = {c["monitorId"]: c for c in cams}
-
-        for mon in [m for m in workers if m not in want]:
-            release(mon, "no longer listed by the product")
-
-        for mon, cam in want.items():
-            entry = workers.get(mon)
-            if entry is not None and entry[0].is_alive():
-                continue
-            if entry is not None:
-                workers.pop(mon, None)      # died on its own; replace it
-            own_stop = threading.Event()
-            t = threading.Thread(
-                target=camera_worker, args=(cam, own_stop), name=f"cam-{mon}", daemon=True,
-            )
-            workers[mon] = (t, own_stop)
-            t.start()
+        reconcile_workers(workers, fetch_cameras(), spawn, release)
 
         if not workers:
             log.info(

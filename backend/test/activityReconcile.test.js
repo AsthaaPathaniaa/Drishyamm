@@ -166,3 +166,62 @@ test('a camera query failure is reported, never thrown at the loop', async () =>
   await expect(pushActivityCameras()).resolves.toMatchObject({ ok: false, error: 'db gone' });
   expect(posts()).toHaveLength(0);
 });
+
+// ── What the one log line says ───────────────────────────────────────────────
+// The loop is silent while nothing moves, so the line it does write is the
+// whole operational record of this feature. A count alone cannot answer the
+// question actually asked of it -- "which camera stopped being analysed, and
+// when" -- because 8 → 7 names no camera and 7 → 7 looks like nothing happened.
+describe('the state-change log', () => {
+  const { _internals } = require('../src/services/activityPush.service');
+  const { movement } = _internals;
+
+  test('it names what came and what went', () => {
+    expect(movement('cam-a,cam-b', 'cam-b,cam-c')).toEqual({
+      added: ['cam-c'],
+      removed: ['cam-a'],
+    });
+  });
+
+  test('a swap of equal size is still a change, which a count would hide', () => {
+    const { added, removed } = movement('cam-a', 'cam-b');
+    expect(added).toEqual(['cam-b']);
+    expect(removed).toEqual(['cam-a']);
+  });
+
+  test('nothing moving reads as nothing moving', () => {
+    expect(movement('cam-a,cam-b', 'cam-a,cam-b')).toEqual({ added: [], removed: [] });
+  });
+
+  test('an empty set names every camera it dropped', () => {
+    expect(movement('cam-a,cam-b', '')).toEqual({ added: [], removed: ['cam-a', 'cam-b'] });
+  });
+
+  test('long lists are capped, because a log line is not a camera inventory', () => {
+    const many = Array.from({ length: 25 }, (_, i) => `cam-${i}`).join(',');
+    const { added } = movement(null, many, 20);
+    expect(added).toHaveLength(21);
+    expect(added.at(-1)).toBe('+5 more');
+  });
+
+  test('the FIRST push after a restart does not list the whole fleet as added', async () => {
+    // previousCount null is what marks it, and added/removed are left out: on a
+    // fresh process every camera is "new" and none of them moved.
+    const logger = require('../src/config/logger');
+    const info = jest.spyOn(logger, 'info').mockImplementation(() => {});
+    Camera.findAll.mockResolvedValue([watched('cam-a'), watched('cam-b')]);
+
+    await pushActivityCameras();
+    const [, first] = info.mock.calls.find(([m]) => m === 'activity cameras pushed');
+    expect(first.previousCount).toBeNull();
+    expect(first).not.toHaveProperty('added');
+
+    // The SECOND, however, says exactly what moved.
+    Camera.findAll.mockResolvedValue([watched('cam-b'), watched('cam-c')]);
+    await pushActivityCameras();
+    const [, second] = info.mock.calls.filter(([m]) => m === 'activity cameras pushed').at(-1);
+    expect(second).toMatchObject({ count: 2, previousCount: 2, added: ['cam-c'], removed: ['cam-a'] });
+
+    info.mockRestore();
+  });
+});
