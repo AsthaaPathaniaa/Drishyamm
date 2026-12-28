@@ -253,7 +253,13 @@ export function buildLineZones(footfall, names = {}) {
         id: c.camera_id,
         monitorId: c.camera_code,
         label,
-        area: named?.groupName || 'Unassigned',
+        // WHERE the gate is, as a site -- the recorder the camera is a channel
+        // of. It was called `area`, and an area in this product is the
+        // occupancy unit on Camera setup, which this is not. `null` rather
+        // than "Unassigned": this list is many gates deep and the same
+        // placeholder repeated down a column is read as decoration, so the row
+        // simply leaves the site out when nobody has set one.
+        site: named?.groupName || null,
         in: inCount,
         out: outCount,
         inside: Math.max(0, inCount - outCount),

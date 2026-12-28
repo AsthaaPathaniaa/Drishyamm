@@ -158,7 +158,9 @@ export function GateActivityMatrix({ zones, onConfigure }) {
                   </p>
                   <p className="mt-0.5 flex items-center gap-1.5 break-words pl-5 text-[10px] text-fg-subtle">
                     <GateGlyph className="h-[11px] w-5 shrink-0 text-fg-subtle" direction={z.direction} line={z.line} />
-                    <span className="min-w-0">{z.area} · {describeLine(z.line)} · arrow side is IN</span>
+                    <span className="min-w-0">
+                      {z.site ? `${z.site} · ` : ''}{describeLine(z.line)} · arrow side is IN
+                    </span>
                   </p>
                 </td>
                 {z.status && !z.status.counting ? (

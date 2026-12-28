@@ -25,7 +25,7 @@
  * There are two doors into the editor and this module serves both:
  *
  *   the FEATURE LINK  carries the answer already. "Draw a zone" under
- *                     Restricted zone means guard; "Draw a counting area"
+ *                     Restricted zone means guard; "Draw a detection area"
  *                     under Head count means counting. aiCamera.js's
  *                     `featureSetupPath` puts it in the URL as `?for=`, and
  *                     `kindFromParam` reads it back. The click answered, so

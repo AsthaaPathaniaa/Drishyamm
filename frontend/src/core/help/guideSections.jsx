@@ -214,26 +214,29 @@ export const GUIDE = {
           {/* ── Counting ── */}
           <H2 id="counting">Counting</H2>
           <P>
-            <B>Smart features → Counting</B> tells you how many people are in each area, and how busy it has been.
+            <B>Smart features → Counting</B> tells you how many people are inside each detection area, and
+            how busy it has been. A <B>detection area</B> is a shape you draw on a camera’s picture — it is part
+            of the picture, not a place in your building. (A place with cameras in it is an <B>area</B>, set up
+            under Camera setup → Areas, and a camera’s own location is its <B>site</B>.)
           </P>
           <Table
             head={['Page', 'What it does']}
             rows={[
-              ['People count', 'How many people are in each area right now.'],
-              ['Past Headcount Data', 'How busy each area was on earlier days and at which hours, so you can plan staff.'],
-              ['Counting areas', 'Where you draw the areas and doors that Drishyam counts.'],
+              ['People count', 'How many people are inside each detection area right now.'],
+              ['Past Headcount Data', 'How busy each detection area was on earlier days and at which hours, so you can plan staff.'],
+              ['Detection areas', 'Where you draw the shapes and door lines, on each camera’s picture, that Drishyam counts inside.'],
             ]}
           />
-          <H3>Setting up a counting area</H3>
+          <H3>Setting up a detection area</H3>
           <StepList steps={[
-            <>Open <B>Counting → Counting areas</B> and pick a camera.</>,
-            'Draw the area on the picture by clicking its corners, or draw a line across a door to count people going in and out.',
+            <>Open <B>Counting → Detection areas</B> and pick a camera.</>,
+            'Draw the detection area on the camera’s picture by clicking its corners, or draw a line across a door to count people going in and out.',
             'Give it a name, like "Shop floor" or "Main door", and save.',
             <>Counts start appearing in <B>People count</B> within a minute.</>,
           ]} />
           <Note type="info">
-            If an area is not counting, the list on the Counting areas page tells you why (for example, the
-            camera is offline) and where to fix it.
+            If a detection area is not counting, the list on the Detection areas page tells you why (for
+            example, the camera is offline) and where to fix it.
           </Note>
       </>
     ),
@@ -250,7 +253,7 @@ export const GUIDE = {
           <Table
             head={['Page', 'What it warns you about']}
             rows={[
-              ['No-entry areas', 'Someone walked into an area where nobody should be, such as a store room or a roof. You mark these areas in Counting areas.'],
+              ['No-entry alerts', 'Someone walked into a detection area you marked no-entry, such as a store room or a roof. You mark it on the camera’s picture under Counting → Detection areas.'],
               ['Weapon alerts', 'A gun or a knife was seen on camera.'],
               ['Fire & smoke', 'Fire or smoke was seen on camera.'],
               ['Fights', 'Fighting or pushing was seen on camera.'],
@@ -514,7 +517,7 @@ export const GUIDE = {
             head={['Plan', 'What you get']}
             rows={[
               ['Basic VMS', 'Watch live, video wall, recordings, camera status and your team.'],
-              ['AI + VMS', 'Everything in Basic VMS, plus smart features such as people counting, known-people alerts and no-entry area alerts.'],
+              ['AI + VMS', 'Everything in Basic VMS, plus smart features such as people counting, known-people alerts and no-entry alerts.'],
             ]}
           />
           <Note type="info">

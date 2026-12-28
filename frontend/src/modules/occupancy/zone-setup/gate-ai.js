@@ -56,7 +56,7 @@ export const aiIsOn = (row) => row?.ai?.enabled === true;
 /**
  * What to call this camera's AI purpose. Mirrors AiDetectionSetup's
  * inferPurpose for a camera it has never been set for, except that a camera
- * being made a gate is a gate -- not the "Restricted area" fallback.
+ * being made a gate is a gate -- not the "Restricted zone" fallback.
  */
 export function gatePurpose(row) {
   const stored = row?.ai?.purpose;

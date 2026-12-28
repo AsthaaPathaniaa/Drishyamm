@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { groupStops } from '../live-session.js';
+import { cameraLabelFor, resolveCamera } from '../camera-ref.js';
+import { segmentTitle, cameraOf } from '../journey/journey-model.js';
 import {
   BREAK_GAP_SEC,
   DAY_STARTS_AT_HOUR,
@@ -22,7 +24,10 @@ import {
   dayStartMs,
   hoursIntoDay,
   mergeOverlapping,
+  needsSiteNote,
   OVERLAP_MERGE_SEC,
+  placeLabel,
+  siteLine,
   sampleFilmstrip,
   saveDelaySec,
   windowEdge,
@@ -270,6 +275,24 @@ test('cameraNameOf names the camera, and its absence falls back to the sighting'
     model.days[0].blocks.map((b) => b.cameraLabel),
     ['Gate 2 (renamed)', 'Back Door'],
   );
+});
+
+test('a sighting card cannot print a key as a camera name', () => {
+  // Every screen that names a camera goes through the one resolver, so a stay
+  // card is held to the same rule as a journey stop: a monitor id in the name
+  // column is a key wearing a name's clothes and is not printed as a name.
+  const ID = '04b149863bc7441cafee03b7';
+  const recs = [cand(DAY_START, { cam: 'cam-a' })];
+  const sightings = collapse(recs, PRESENCE_GAP_SEC).map((x) => ({ ...x, camera_name: ID }));
+
+  const bare = buildPresence(sightings, recs);
+  assert.equal(bare.days[0].blocks[0].cameraLabel, 'Unnamed camera');
+
+  // And the page's own lookup is held to it too: a VMS row auto-created with
+  // the monitor id in its name column used to go straight to the screen.
+  const viaPage = buildPresence(sightings, recs, { cameraNameOf: () => ID });
+  assert.equal(viaPage.days[0].blocks[0].cameraLabel, 'Unnamed camera');
+  assert.equal(viaPage.days[0].blocks[0].cameras[0].cameraLabel, 'Unnamed camera');
 });
 
 test('with no resolvers a stay still names its camera and reads as site-less', () => {
@@ -1074,4 +1097,113 @@ test('a merged stay keeps every camera\u2019s sighting, so its clip is whole', (
     [cand(DAY_START, { cam: 'cam-a' })], {},
   );
   assert.equal(solo.blocks[0].sightings.length, 1);
+});
+
+/**
+ * The two person screens, on one sighting.
+ *
+ * "Where they went" and the person tracker's stay list are the same
+ * appearances seen two ways, and an operator reads them side by side. Each
+ * used to build its own heading, so one could say "Main Gate" where the other
+ * said "Office 13 > Main Gate" -- and nothing on either screen tells a reader
+ * whether that is two cameras or one. The shape now comes from one function
+ * in `camera-ref`, and this is the test that notices if it stops.
+ */
+test('a stop on the journey is headed exactly as the stay beside it', () => {
+  // One sighting, as each screen receives it. The gateway writes
+  // `camera_place` and `camera_name`; the person tracker resolves the same
+  // camera through the groups payload and passes the two halves in.
+  const stop = { camera_place: 'Office 13', camera_name: 'Main Gate - CAM 01' };
+
+  const onTheJourney = segmentTitle({ stop, ...cameraOf(stop) });
+  const onTheTracker = placeLabel('Office 13', 'Main Gate - CAM 01');
+
+  assert.equal(onTheJourney, 'Office 13 > Main Gate - CAM 01');
+  assert.equal(onTheTracker, onTheJourney);
+  assert.equal(cameraLabelFor(resolveCamera(stop)), onTheJourney);
+});
+
+test('and a camera nobody has placed reads as itself on both', () => {
+  const stop = { camera_name: 'Main Gate - CAM 01' };
+
+  // NO_SITE is the tracker's sentinel for "no site resolved". Neither screen
+  // prints it: a stand-in in front of the camera's name would read as a place
+  // somebody chose, on both.
+  assert.equal(placeLabel(NO_SITE, 'Main Gate - CAM 01'), 'Main Gate - CAM 01');
+  assert.equal(placeLabel(null, 'Main Gate - CAM 01'), 'Main Gate - CAM 01');
+  assert.equal(segmentTitle({ stop, ...cameraOf(stop) }), 'Main Gate - CAM 01');
+});
+
+
+// ── Where a camera is, said once ─────────────────────────────────────────────
+//
+// The rule these two functions split between them: a camera nobody has placed
+// is admitted ONCE, on the stay the operator opened, and never on the rows of
+// a list. Most cameras in this product are on no recorder today, so the note
+// on every row is the note on every row -- and a column of identical words is
+// skipped, including on the day somebody does need to read it.
+
+test('a stay on a placed camera names its site in the list', () => {
+  assert.equal(siteLine({ cameras: [{ cameraLabel: 'Main Gate', site: 'Office 13' }] }), 'Office 13');
+  // One site said once when the cameras share it, not once per camera.
+  assert.equal(siteLine({
+    cameras: [
+      { cameraLabel: 'Front Door', site: 'Lobby' },
+      { cameraLabel: 'Side Door', site: 'Lobby' },
+    ],
+  }), 'Lobby');
+});
+
+test('two sites are both named: there the site is what tells the cameras apart', () => {
+  assert.equal(siteLine({
+    cameras: [
+      { cameraLabel: 'Front Door', site: 'Lobby' },
+      { cameraLabel: 'Bay 2', site: 'Yard' },
+    ],
+  }), 'Lobby + Yard');
+});
+
+test('an unplaced camera adds no words to a row, and an unplaced stay no line', () => {
+  // THE DEFECT: this used to read "not in a camera group" -- on this row and
+  // on every other row of the day, because the estate has no recorders set up.
+  assert.equal(siteLine({ cameras: [{ cameraLabel: 'Main Gate', site: NO_SITE }] }), '');
+  // The placed half of a mixed stay still shows; only the gap is silent, so a
+  // real site is never dropped to keep a row tidy.
+  assert.equal(siteLine({
+    cameras: [
+      { cameraLabel: 'Front Door', site: 'Lobby' },
+      { cameraLabel: 'Main Gate', site: NO_SITE },
+    ],
+  }), 'Lobby');
+});
+
+test('the stay that IS open says it, because that is where the fix is offered', () => {
+  assert.equal(needsSiteNote({ cameras: [{ cameraLabel: 'Main Gate', site: NO_SITE }] }), true);
+  // Nothing to admit on a placed camera: the heading above already says where.
+  assert.equal(needsSiteNote({ cameras: [{ cameraLabel: 'Main Gate', site: 'Office 13' }] }), false);
+  // Mixed: one camera of this stay IS placed, so the stay happened somewhere
+  // the heading can name, and a flat "No site set" would contradict it.
+  assert.equal(needsSiteNote({
+    cameras: [
+      { cameraLabel: 'Front Door', site: 'Lobby' },
+      { cameraLabel: 'Main Gate', site: NO_SITE },
+    ],
+  }), false);
+});
+
+test('a camera this account no longer has gets no note, because nothing clears it', () => {
+  // No name AND no site is the signature of a camera that is not on this
+  // account: the tracker resolves both from the same groups payload. Camera
+  // setup cannot put it back, so "Set it up" would be a link to nowhere --
+  // which is worse than silence, because it reads as a task.
+  assert.equal(needsSiteNote({ cameras: [{ cameraLabel: 'Unnamed camera', site: NO_SITE }] }), false);
+  assert.equal(needsSiteNote({ cameras: [{ cameraLabel: null, site: NO_SITE }] }), false);
+});
+
+test('a block that carries no cameras array is read the same way', () => {
+  // buildPresence always gives one, but a block built elsewhere (live mode,
+  // an older cached result) carries the single-camera fields instead. Reading
+  // only `cameras` there would make every such stay look placed.
+  assert.equal(siteLine({ cameraLabel: 'Main Gate', site: 'Office 13' }), 'Office 13');
+  assert.equal(needsSiteNote({ cameraLabel: 'Main Gate', site: NO_SITE }), true);
 });

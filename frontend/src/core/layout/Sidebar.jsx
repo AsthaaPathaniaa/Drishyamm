@@ -117,20 +117,28 @@ const NAV_SECTIONS = [
         id: 'counting', to: '/occupancy', label: 'Counting', icon: Users,
         hint: 'How many people, and where',
         children: [
-          { to: '/occupancy',            label: 'People count',   icon: LayoutGrid, feature: 'headcount', hint: 'How many people are in each area now', alsoActive: ['/ai-event/headcount'] },
+          { to: '/occupancy',            label: 'People count',   icon: LayoutGrid, feature: 'headcount', hint: 'How many people are inside each detection area now', alsoActive: ['/ai-event/headcount'] },
           // Its own row rather than a tab on People count: "how busy was it
           // last week" is a different question, asked at a different time, and
           // someone after last week's numbers looks in the nav — not in a strip
           // above a live number. Label matches the page's own title.
-          { to: '/occupancy/usage-trends', label: 'Past Headcount Data', icon: Activity, feature: 'headcount', hint: 'How busy each area was on earlier days' },
-          { to: '/occupancy/zone-setup', label: 'Counting areas', icon: MapPin,     feature: 'headcount', hint: 'Draw the areas and doors to count' },
+          { to: '/occupancy/usage-trends', label: 'Past Headcount Data', icon: Activity, feature: 'headcount', hint: 'How busy each detection area was on earlier days' },
+          // "Detection areas", not "Counting areas": an AREA in this product is the
+          // occupancy unit on Camera setup -- a room, with cameras in it. What
+          // this page draws is a shape on one camera's PICTURE. Two things
+          // called the same word, one nav apart, and the operator who clicked
+          // here looking for the room found a polygon editor.
+          { to: '/occupancy/zone-setup', label: 'Detection areas', icon: MapPin,     feature: 'headcount', hint: 'Draw the shapes and door lines on each camera’s picture' },
         ],
       },
       {
         id: 'safety', to: '/occupancy/breaches', label: 'Safety', icon: ShieldAlert,
-        hint: 'Alerts for danger and no-entry areas',
+        hint: 'Alerts for danger and for no-entry detection areas',
         children: [
-          { to: '/occupancy/breaches',      label: 'No-entry areas', icon: Ban,           feature: 'restricted_zone', hint: 'Someone went where they should not' },
+          // The page is a log of what happened, not a list of places, and it
+          // was the third thing in this nav called an "area". Named for what
+          // it holds.
+          { to: '/occupancy/breaches',      label: 'No-entry alerts', icon: Ban,           feature: 'restricted_zone', hint: 'Someone went where they should not' },
           { to: '/ai-analytics/weapon',     label: 'Weapon alerts',  icon: ShieldAlert,   feature: 'weapon',     hint: 'A gun or knife seen on camera' },
           { to: '/ai-analytics/fire',       label: 'Fire & smoke',   icon: FlameKindling, feature: 'fire',       hint: 'Fire or smoke seen on camera' },
           { to: '/ai-analytics/aggression', label: 'Fights',         icon: Flame,         feature: 'aggression', hint: 'Fighting or pushing seen on camera' },
@@ -257,7 +265,7 @@ function resolveItem(item, { allows, isAi, role, activityChildren }) {
   });
   if (!children.length) return null;
   if (children.length === 1 && !item.activity) {
-    // A group of one is just that row — e.g. Safety with only No-entry areas.
+    // A group of one is just that row — e.g. Safety with only No-entry alerts.
     const only = children[0];
     return { ...only, iconKey: item.iconKey || item.to };
   }

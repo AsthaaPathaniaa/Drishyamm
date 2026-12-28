@@ -144,7 +144,7 @@ function SetupDrawer({ camera, onClose, onSaved }) {
       // Made AFTER the AI save, so a failure here cannot lose the main edit --
       // and so that a submit which turns the master ON has already turned it
       // on by the time counting is asked for. `zones` is deliberately not
-      // sent: the backend keeps the counting area already drawn, so switching
+      // sent: the backend keeps the detection area already drawn, so switching
       // counting off and on again never wipes it.
       if (headcount.send) {
         try {
@@ -186,8 +186,8 @@ function SetupDrawer({ camera, onClose, onSaved }) {
   // `f.drawn`, NOT `f.on`. For a setup row the two differ now: a camera
   // ticked for counting with no shape on it is `on` (it counts its whole
   // view) and not `drawn`. This map answers "is there a shape here", which is
-  // what decides "Ready" and "Edit areas" -- reading `on` would make the row
-  // claim a counting area that does not exist, which is the reading
+  // what decides "Ready" and "Edit detection areas" -- reading `on` would make
+  // the row claim a detection area that does not exist, which is the reading
   // cameraFeatures' own comment was written to prevent. Flag rows have no
   // setup state at all, so they fall back to `on` and keep what they had.
   const drawn = Object.fromEntries(
@@ -255,8 +255,8 @@ function SetupDrawer({ camera, onClose, onSaved }) {
             // it is about to do. See countingScope for the whole argument.
             //
             // The link stays beside it rather than being replaced by a badge,
-            // because a camera that HAS areas is the one whose areas someone
-            // wants to change.
+            // because a camera that HAS detection areas is the one whose
+            // areas someone wants to change.
             if (f.key === 'head_count') {
               const scope = countingScope({ hasArea: drawn[f.key] });
               return (

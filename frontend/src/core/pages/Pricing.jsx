@@ -99,7 +99,7 @@ const FEATURE_GROUPS = [
     group: 'Watch areas & vehicles',
     features: [
       { id: 'alerts', name: 'Smart Alerts', icon: BellRing, accent: '#f59e0b',
-        why: 'Cameras tell you the moment something is wrong — someone enters a no-go area, lingers, or crosses a line.', effort: 3.0 },
+        why: 'Cameras tell you the moment something is wrong — someone enters a no-entry detection area, lingers, or crosses a line.', effort: 3.0 },
       { id: 'vehicles', name: 'Vehicles & Number Plates', icon: Car, accent: '#0ea5e9',
         why: 'Read number plates and search by vehicle across all cameras.', effort: 3.8 },
     ],

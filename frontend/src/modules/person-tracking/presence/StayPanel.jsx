@@ -11,11 +11,14 @@
 // last are always among them because they are the evidence of when the stay
 // began and ended.
 import { useState } from 'react';
-import { Camera as CameraIcon, PauseCircle, PlayCircle } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Camera as CameraIcon, MapPin, PauseCircle, PlayCircle } from 'lucide-react';
 
 import { SheetDescription, SheetTitle } from '@/core/ui/sheet';
-import { sampleFilmstrip, saveDelaySec, stayLabel } from './presence-model';
+import { needsSiteNote, sampleFilmstrip, saveDelaySec, stayLabel } from './presence-model';
+import { NO_SITE_SET } from '../camera-ref';
 import { formatTime, secondsToHuman, shortDay, shortTime } from '../time-format';
+
 
 function Frame({ record, src, label, onZoom }) {
   const [failed, setFailed] = useState(false);
@@ -77,6 +80,25 @@ export default function StayPanel({ block, resolveFrame, resolveCover, onPlayCli
               {' '}appeared {shortTime(new Date(block.savedAtMs).toISOString())} — the index was
               {' '}{secondsToHuman(saveDelaySec(block))} behind the camera, so a search run in
               {' '}between would not have found this appearance.
+            </p>
+          )}
+          {needsSiteNote(block) && (
+            // Said here and nowhere else in this screen -- see needsSiteNote.
+            // It LINKS, because a camera's place is the recorder it is a
+            // channel of and the site that recorder sits under, and both are
+            // added and named on Camera setup. That is a control which clears
+            // this line, so the link is an offer of a fix rather than advice
+            // wearing a button's clothes.
+            <p className="mt-2 flex flex-wrap items-center gap-x-1.5 text-caption text-fg-muted">
+              <MapPin size={13} className="flex-none text-fg-subtle" />
+              <span className="italic">{NO_SITE_SET}</span>
+              <Link
+                className="font-semibold text-brand-ink underline underline-offset-2 hover:text-brand"
+                title="This camera is not on a recorder, so there is no site to show. Add or name one under Camera setup."
+                to="/camera-setup?tab=devices"
+              >
+                Set it up
+              </Link>
             </p>
           )}
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-fg-muted">

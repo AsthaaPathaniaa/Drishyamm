@@ -126,7 +126,7 @@ export default function CameraDetailDrawer({
               {aiEnabled
                 ? (
                   <>
-                    <Action icon={MapPinned} onClick={onOpenZones} disabled={demo}>Detection Area{zones.length ? ` (${zones.length})` : ''}</Action>
+                    <Action icon={MapPinned} onClick={onOpenZones} disabled={demo}>Detection area{zones.length ? ` (${zones.length})` : ''}</Action>
                     <Action icon={ScanFace} onClick={() => onEnableAi?.(cam)} disabled={demo}>Edit AI</Action>
                   </>
                 )

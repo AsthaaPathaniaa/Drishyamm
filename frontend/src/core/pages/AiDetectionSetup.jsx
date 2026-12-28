@@ -208,7 +208,7 @@ function NoAiCamerasState({ onNavigate }) {
       ) : null}
       steps={[
         { title: 'Add cameras',     detail: 'Connect a recorder or add IP cameras.' },
-        { title: 'Pick feeds',      detail: 'Choose gates, reception and restricted areas.' },
+        { title: 'Pick feeds',      detail: 'Choose the cameras on gates, reception and the places nobody should enter.' },
         { title: 'Set alerts',      detail: 'Decide which detections raise an alert.' },
       ]}
     />

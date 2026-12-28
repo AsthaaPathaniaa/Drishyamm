@@ -88,12 +88,19 @@ export function planHeadcountChange({ camera, payload, headcountEnabled } = {}) 
 
 /** Every person in the picture, because no shape narrows it. */
 export const WHOLE_VIEW_LABEL = 'Count the whole view';
-/** Only the people standing inside the shapes drawn in Zone Setup. */
-export const IN_AREAS_LABEL = 'Count people inside the areas drawn';
+/**
+ * Only the people standing inside the shapes drawn on this camera's picture.
+ *
+ * "Detection area", never a bare "area": an AREA in this product is the
+ * occupancy unit on Camera setup -- a room with cameras in it -- and this is a
+ * shape on ONE camera's picture. The two were a word apart on screens an
+ * operator moves between in the same sitting.
+ */
+export const IN_AREAS_LABEL = 'Count people inside the detection areas drawn';
 
 /** Shown under the row, so the operator can read what the switch will do. */
-export const WHOLE_VIEW_NOTE = 'No counting area drawn, so the whole view is counted.';
-export const IN_AREAS_NOTE = 'Counts inside the areas drawn on this camera.';
+export const WHOLE_VIEW_NOTE = 'No detection area drawn on this camera’s picture, so the whole view is counted.';
+export const IN_AREAS_NOTE = 'Counts people inside the detection areas drawn on this camera’s picture.';
 
 /**
  * What the head-count switch says, and what the row says underneath it.
@@ -122,7 +129,7 @@ export const IN_AREAS_NOTE = 'Counts inside the areas drawn on this camera.';
  * operator has BEFORE they touch it; showing it only once counting had
  * started would answer it exactly one click too late.
  *
- * @param hasArea is a counting area drawn on this camera?
+ * @param hasArea is a detection area drawn on this camera's picture?
  * @returns {{ label: string, note: string }} label for the switch's
  *          aria-label, note for the visible line under the row
  */
@@ -135,17 +142,17 @@ export function countingScope({ hasArea = false } = {}) {
 /**
  * The link beside the switch, in BOTH states.
  *
- * The counting-areas page used to be reachable from this row only while
+ * The Detection areas page used to be reachable from this row only while
  * nothing was drawn (the link was the row's whole right-hand side, replaced
  * by a "Ready" badge the moment a shape existed). That is backwards: a
- * camera with areas already on it is the one whose areas someone wants to
+ * camera with shapes already on it is the one whose shapes someone wants to
  * change, and a camera counting its whole view is the one someone may want
  * to narrow. Either way the answer is the same page.
  *
  * `drawn` only changes the verb, so the link cannot disappear.
  */
 export function countingAreasLink(drawn) {
-  return drawn ? 'Edit areas' : 'Draw areas';
+  return drawn ? 'Edit detection areas' : 'Draw detection areas';
 }
 
 /* ── turning the master OFF while counting is on ────────────────────────────
@@ -184,7 +191,7 @@ export function countingStopsOnAiOff(camera) {
  *
  * Names the three things an operator needs in order to answer: what stops,
  * that it is not only counting that stops, and what is KEPT -- because the
- * reasonable fear here is that turning AI off discards the counting area they
+ * reasonable fear here is that turning AI off discards the detection area they
  * drew, and it does not. The lifecycle route writes `settings.ai` alone, so
  * the tick and the zones survive and counting resumes when the master comes
  * back on. Saying so is what makes "Turn AI off" a reversible decision rather
@@ -196,7 +203,7 @@ export function aiOffWarningCopy(camera) {
     title: 'Turn AI off and stop counting people?',
     body: `${name} is counting people right now. Turning AI off stops the count, `
       + 'along with every other AI feature on this camera. Nothing is lost — the '
-      + 'counting area stays drawn and the camera stays ticked, so counting starts '
+      + 'detection area stays drawn and the camera stays ticked, so counting starts '
       + 'again as soon as you switch AI back on.',
     confirmLabel: 'Turn AI off and stop counting',
     // Not "Cancel": leaving is a real answer, and this says what it means.

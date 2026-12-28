@@ -82,7 +82,7 @@ import {
 } from './counting-status';
 
 const PAGE_DESCRIPTION =
-  'Live people count per camera. Choose which cameras count here; counting areas and their capacity are set in Zone Setup. A camera with no counting area counts its whole view. Counts come from the head-count detector; a camera turns amber as it approaches its limit and red once it reaches it.';
+  'Live people count per camera. Choose which cameras count here; detection areas — the shapes drawn on each camera’s picture — and their capacity are set in Zone Setup. A camera with no detection area counts its whole view. Counts come from the head-count detector; a camera turns amber as it approaches its limit and red once it reaches it.';
 
 /** A `notCountingReason` fragment, as a sentence of its own. */
 const reasonLine = (reason) => {
@@ -111,7 +111,7 @@ const FILTERS = [
   { id: 'all',      label: 'All' },
   { id: 'people',   label: 'With people' },
   { id: 'over',     label: 'Over limit' },
-  { id: 'area',     label: 'Counting areas set' },
+  { id: 'area',     label: 'Detection area set' },
   { id: 'problem',  label: 'Needs attention' },
 ];
 
@@ -506,7 +506,7 @@ export default function HeadCount() {
           description={PAGE_DESCRIPTION}
           descriptionAs="tooltip"
           icon={Users}
-          tagline="Live people count per camera. Counting areas and capacity come from Zone Setup."
+          tagline="Live people count per camera. Detection areas and capacity come from Zone Setup."
           title="Head Count"
         />
 
@@ -910,7 +910,7 @@ function EmptyState({ onChoose, err, hasCameras }) {
           Choose cameras
         </Button>
       )}
-      description="Pick the cameras you want counted — each one appears here within about 15 seconds. Counting areas are optional: a camera with no counting area counts its whole view."
+      description="Pick the cameras you want counted — each one appears here within about 15 seconds. Detection areas are optional: a camera with no detection area drawn on its picture counts its whole view."
       title="No cameras are being counted yet"
     />
   );
@@ -1228,7 +1228,7 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
 
                     {hasZone && (
                       <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded bg-[#0A4994]/85 px-1.5 py-0.5 text-micro font-bold uppercase tracking-wide text-white">
-                        <Crop size={9} /> Area
+                        <Crop size={9} /> Detection area
                       </span>
                     )}
                   </div>
@@ -1263,11 +1263,11 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
                       value={cam.headcount?.countWindow || null}
                     />
                     <Link to={zoneSetupHref(cam.monitorId)}
-                      title="Draw the counting area and set its capacity in Zone Setup"
+                      title="Draw the detection area on this camera’s picture and set its capacity"
                       className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-line px-2 py-1.5
                                  text-micro font-semibold text-brand-ink transition duration-200
                                  hover:border-brand/40 hover:bg-brand-soft">
-                      <Crop size={11} /> Set up counting areas
+                      <Crop size={11} /> Set up detection areas
                     </Link>
                   </div>
                 )}
@@ -1281,7 +1281,8 @@ function CameraPicker({ camList, query, setQuery, savingId, onToggle, onAskAi,
 
         <footer className="flex items-center justify-between gap-3 border-t border-line px-5 py-3">
           <p className="text-caption text-fg-muted">
-            A camera with no counting area counts everyone it can see; counting areas and limits are set in Zone Setup.
+            A camera with no detection area counts everyone it can see; detection areas — the shapes drawn on
+            each camera’s picture — and their limits are set in Zone Setup.
             Raise <strong>detail</strong> for deep rooms — hover a level to see how far it reaches and what it costs.
             Changes apply within about 15 seconds.
           </p>
@@ -1334,7 +1335,7 @@ function Tile({ s }) {
         </div>
       )}
 
-      {/* The counting area, drawn over the picture. Without it an operator
+      {/* The detection area, drawn over the picture. Without it an operator
           cannot tell WHY someone plainly in shot isn't in the count. */}
       {/* Two layers. Polygon `points` take user units, not percentages -- a
           "40%,30%" list is invalid and draws nothing -- so the shapes live in a
@@ -1406,7 +1407,7 @@ function Tile({ s }) {
             {reliable ? heads : '—'}
           </div>
           <div className="text-micro font-semibold uppercase tracking-wider text-white/60">
-            {limit > 0 ? `of ${limit}` : scoped ? 'in area' : 'people'}
+            {limit > 0 ? `of ${limit}` : scoped ? 'in the area drawn' : 'people'}
           </div>
         </div>
       </div>
@@ -1455,8 +1456,8 @@ function Tile({ s }) {
                   (saved in Zone Setup without drawing), not "no zone". */}
               {pending && <AlertTriangle size={10} />}
               {pending ? ZONE_PENDING_LABEL
-                : scoped ? 'Counting area'
-                  : limit > 0 ? `Whole camera view · limit ${limit}` : 'Whole camera view · no counting areas set up'}
+                : scoped ? 'Detection area'
+                  : limit > 0 ? `Whole camera view · limit ${limit}` : 'Whole camera view · no detection area drawn'}
             </span>
           )}
           {counting && (
@@ -1469,12 +1470,12 @@ function Tile({ s }) {
         {/* Revealed on hover, but always reachable by keyboard so it is not a
             mouse-only control. */}
         <Link to={zoneSetupHref(s.id)}
-          title="Counting areas and their capacity are set in Zone Setup"
+          title="Detection areas and their capacity are set in Zone Setup"
           className="shrink-0 rounded-md bg-white/12 px-2.5 py-1.5 text-caption font-semibold text-white
                      opacity-0 ring-1 ring-white/20 transition duration-200 hover:bg-white/22
                      focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2
                      focus-visible:ring-[#4CC9F0] group-hover:opacity-100">
-          Set up counting areas
+          Set up detection areas
         </Link>
       </div>
     </div>

@@ -297,7 +297,7 @@ test('the saved file is named for the range it covers', () => {
 
 /* ──────────────────────── Who may open the page ───────────────────────── */
 
-test('restricted_zone opens No-entry areas without event_log', () => {
+test('restricted_zone opens No-entry alerts without event_log', () => {
   // The two pages are now one component, but the gate is per PATH. An account
   // licensed for restricted zones whose admin has switched the full log off
   // ('!event_log' — event_log is a DEFAULT_ON key, so off is explicit) must
@@ -313,7 +313,7 @@ test('a curated account keeps the log it was not switched off', () => {
   assert.equal(routeAllowed('/event-logs', user), true);
 });
 
-test('event_log alone does not open No-entry areas', () => {
+test('event_log alone does not open No-entry alerts', () => {
   const user = { aiEnabled: true, features: ['event_log'] };
   assert.equal(routeAllowed('/event-logs', user), true);
   assert.equal(routeAllowed('/occupancy/breaches', user), false);

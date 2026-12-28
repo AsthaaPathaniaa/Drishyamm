@@ -137,7 +137,11 @@ import {
 // What the canvas shows. The zone's shape and the camera's entry line are
 // drawn on the same picture, so they are two tools on one canvas, not two pages.
 const CANVAS_MODES = [
-  ['draw', 'Zone area', 'Draw the zone boundary'],
+  // "Detection area", not "Zone area": an AREA in this product is the occupancy
+  // unit on Camera setup -- a room with cameras in it -- and this tool draws a
+  // shape on ONE camera's picture. The tooltip says which of the two it is, in
+  // the place where the operator is about to draw.
+  ['draw', 'Detection area', 'Draw the shape on this camera’s picture'],
   ['line', 'Entry line', 'Place a line that counts people IN and OUT (footfall)'],
   ['live', 'Live', 'Watch live detections against this zone'],
 ];
@@ -733,7 +737,7 @@ function ZoneEditorPage({
   const [enablingBody, setEnablingBody] = useState(false);
   const [bodyNote, setBodyNote] = useState('');
   // Whether the operator touched a shape. An empty boundary only clears a
-  // camera's area when they did: the same empty array also means "the camera's
+  // camera's shape when they did: the same empty array also means "the camera's
   // shape had not loaded when this opened", and that must not wipe it.
   const [boundaryEdited, setBoundaryEdited] = useState(false);
   // The cameras on this zone that nothing is watching yet, held while the
