@@ -99,7 +99,10 @@ import { defaultRoom, pauseRoom, removeRoom, saveRoom } from '../room-settings';
 // Live or paused. `storedPause` is the rule that the EDITOR does not own this
 // field -- the rail toggles it on a zone that may be open here, and a draft
 // seeded before that must not answer for it.
-import { storedPause } from './zone-pause';
+import { isPaused, pauseApplies, storedPause } from './zone-pause';
+// The words the delete confirm says, and whether it may offer a pause. Pure
+// and tested, because the sentences ARE the change here.
+import { deleteZoneCopy } from './delete-zone-copy';
 import {
   boundaryOn, colorsOnCamera, hasShape, newZoneId, zonesOnCamera,
 } from '../zone-model';
@@ -329,6 +332,12 @@ export default function ZoneSetup() {
     // Never saved: nothing is armed on a camera, and the server has no id for
     // it. Deleting it is discarding a draft, and the dialog says so.
     unsaved: !saved[id],
+    // What this zone is DOING while the dialog is open, so the confirm can
+    // say it and can offer the pause where a pause would do. Asked of the
+    // stored record through the same two functions the rail asks, so the
+    // dialog cannot offer a pause on a zone whose menu does not.
+    paused: isPaused(saved[id]),
+    canPause: pauseApplies(saved[id]),
     cameraNames: [...new Set(cams?.length ? cams : (saved[id]?.cameras || []))].map(nameOfCam),
   });
 
@@ -409,7 +418,15 @@ export default function ZoneSetup() {
   );
 
   const deleteDialog = (
-    <DeleteZoneDialog onCancel={() => setDeleting(null)} onConfirm={runDelete} target={deleting} />
+    <DeleteZoneDialog
+      onCancel={() => setDeleting(null)}
+      onConfirm={runDelete}
+      // The zone is live, or the dialog would not be offering this: pausing
+      // it is the same call the rail's own menu item makes, so there is one
+      // pause in this page and not a second one worded differently.
+      onPause={() => togglePause({ id: deleting.id, name: deleting.name, paused: false })}
+      target={deleting}
+    />
   );
 
   // Rendered in BOTH branches that show the rail -- the zone editor and the
@@ -615,31 +632,34 @@ function StopGateDialog({ target, onCancel, onConfirm }) {
   );
 }
 
-function DeleteZoneDialog({ target, onCancel, onConfirm }) {
-  const cams = target?.cameraNames || [];
-  const many = cams.length > 1;
-  const where = many
-    ? `its ${cams.length} cameras (${cams.join(', ')})`
-    : cams.length === 1 ? cams[0] : 'its camera';
+function DeleteZoneDialog({ target, onCancel, onConfirm, onPause }) {
+  // The words come from delete-zone-copy.js, which is pure and tested: this
+  // dialog is the one place in Zone Setup where the sentences are the
+  // feature, and they were drifting out of step with what deleting actually
+  // does. Only the NAME is assembled here, because it is bold.
+  const copy = deleteZoneCopy(target);
 
   return (
     <ConfirmDialog
-      confirmLabel={target?.unsaved ? 'Discard zone' : 'Delete zone'}
-      description={!target ? null : target.unsaved ? (
+      // Beside Delete, never in front of it. The destructive button keeps its
+      // label, its colour and its place; this is an alternative on offer, not
+      // a gate to get past. Absent entirely on a draft and on a zone that is
+      // already paused -- a button that would do nothing is worse than none.
+      alternative={copy.offersPause ? {
+        label: 'Pause instead',
+        onSelect: onPause,
+        title: 'Stop this zone guarding, and keep everything it holds',
+      } : null}
+      confirmLabel={copy.confirmLabel}
+      description={!target ? null : (
         <>
-          Discard <b>{target.name}</b>? It has never been saved, so nothing is armed on any camera —
-          but the boundary drawn on {where} is lost, and so is anything typed against it.
-        </>
-      ) : (
-        <>
-          Delete <b>{target.name}</b>? Its boundary, capacity and rules are removed from {where}.
-          {many ? ' The cameras keep counting and are not removed' : ' The camera keeps counting and is not removed'} — only this zone is.
+          {copy.verb} <b>{target.name}</b>? {copy.sentences.join(' ')}
         </>
       )}
       onConfirm={onConfirm}
       onOpenChange={(v) => { if (!v) onCancel(); }}
       open={Boolean(target)}
-      title={target?.unsaved ? 'Discard unsaved zone' : 'Delete zone'}
+      title={copy.title}
     />
   );
 }

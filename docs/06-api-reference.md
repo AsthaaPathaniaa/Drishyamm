@@ -315,6 +315,21 @@ Every route is JWT-authenticated and takes a `groupKey` (which is `null` in Stre
 | PUT | `/restricted-zones/:id` | JWT | Update any of those fields except `cameraName` (below). |
 | DELETE | `/restricted-zones/:id` | JWT | Delete a zone. |
 
+**`enabled` is the pause, not a soft delete.** A zone with `enabled: false` keeps
+its row, its polygon, its capacity, its allow-list, its schedule and its past
+breaches, and stops being armed: `isArmed()` is `enabled` **and** inside the arm
+window, the intrusion engine exits early on anything else, and its queries
+filter `enabled: true`, so that camera is not decoded on the zone's behalf
+either. Two rules go with it. `PUT` patches the flag **only when a boolean
+arrives** — a request that omits it leaves the column exactly as it is, so a
+rename from a client that has not synced cannot resume a paused zone, and a
+string `"false"` is ignored rather than coerced. And re-enabling a zone runs the
+same two checks arming a new one does — the camera must have a detector
+producing boxes (`409` if not) and the account must have a restricted-zone
+licence free — while pausing runs neither, because pausing cannot create an
+obligation. A zone being re-enabled can come back with the same
+`notices: ["Saved, but not guarding yet…"]` a new zone does.
+
 **The camera's name is the camera's.** Every zone served by these routes carries
 `cameraName` — the name on the `cameras` row **now**, looked up by `monitorId`
 and scoped to the caller — plus `cameraPresent`, which says where that name came

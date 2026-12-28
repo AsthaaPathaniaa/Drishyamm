@@ -48,6 +48,14 @@
  * green tick. The menu is where the state is changed; the row is where it is
  * read, and a zone that is not guarding must not look like one that is.
  *
+ * It says it TWICE here and not three times. The subtitle carries the word
+ * (zone-rows' `subtitle`, ahead of the mode) and the diagnosis line carries
+ * the sentence and the control. A third copy as an eyebrow beside the name --
+ * which this rail briefly had, next to "No entry" -- was dropped: the two
+ * that remain are at different distances and do different work, and a badge
+ * saying the same word two lines above the sentence is noise on the row that
+ * can least afford it.
+ *
  * The two remove menus say different words on purpose. A zone is deleted; a
  * gate is only STOPPED, because the footfall service stores a gate as
  * `enabled` on a camera and has no delete. Switching it off does remove it
@@ -110,7 +118,7 @@ import { colorsOnCamera, zonesOnCamera } from '../zone-model';
 import { accessStepPath, zoneRows } from './zone-rows';
 // Live or paused. The same function the save path and the "By zone" rows ask,
 // so a row cannot say Paused over a menu offering Pause.
-import { isPaused } from './zone-pause';
+import { isPaused, pauseApplies } from './zone-pause';
 
 const MODES = [
   { id: 'camera', label: 'By camera', Icon: Video },
@@ -369,11 +377,15 @@ function CameraTree({
                   // delete on it would appear to do nothing -- the row would
                   // still be there on the next render.
                   const removable = isSaved || z.id === pendingId;
-                  // Only a STORED zone can be paused: pausing is a write to a
-                  // server row, and a zone that has never been saved has none
-                  // -- the same line `removable` draws for delete, minus the
-                  // draft, which has nothing armed to switch off.
-                  const paused = isSaved && isPaused(z);
+                  // Only a STORED zone that ALARMS can be paused: pausing is
+                  // a write to a server row, and a zone that has never been
+                  // saved has none -- while on a counting area the flag
+                  // changes nothing anyone can see (zone-pause.js
+                  // `pauseApplies`). The same two conditions decide the word
+                  // on the row and the item in its menu, so they cannot
+                  // disagree.
+                  const canPause = isSaved && pauseApplies(z);
+                  const paused = canPause && isPaused(z);
                   return (
                     <li key={z.id}>
                       <div className="relative flex items-start">
@@ -404,7 +416,7 @@ function CameraTree({
                             className="right-0.5 top-1"
                             name={label}
                             onDelete={() => onDeleteZone({ id: z.id, name: z.name, cameras: z.cameras })}
-                            onTogglePause={isSaved && onTogglePause
+                            onTogglePause={canPause && onTogglePause
                               ? () => onTogglePause({ id: z.id, name: label, paused })
                               : null}
                             paused={paused}
@@ -725,16 +737,6 @@ function ZoneList({
                         No entry
                       </span>
                     ) : null}
-                    {/* AFTER the mode, never instead of it. The two say
-                        different things -- what this zone is for, and whether
-                        it is doing it -- and a paused no-entry zone is
-                        precisely the row where both have to be readable at
-                        once. */}
-                    {z.paused ? (
-                      <span className="ml-1.5 align-middle text-micro font-bold uppercase text-warning-ink">
-                        Paused
-                      </span>
-                    ) : null}
                   </span>
                   <span className="mt-0.5 block text-small text-fg-subtle">
                     {z.subtitle}
@@ -774,6 +776,28 @@ function ZoneList({
                     >
                       Fix
                     </Link>
+                  ) : z.blocked.code === 'paused' ? (
+                    /* THE ONE REASON WHOSE FIX IS NOT A LINK. No page resumes
+                       a zone -- Camera Setup holds detectors and the rules
+                       drawer holds the access mode -- so the control itself
+                       goes here, in the place the link would have been. That
+                       is c6e41d4's rule at its strongest: not a link to the
+                       switch, the switch.
+
+                       It carries the same weight as a Fix link on purpose.
+                       The sentence beside it says the zone is not guarding,
+                       and the thing that ends that should not be quieter than
+                       the thing that opens a settings page. */
+                    onTogglePause ? (
+                      <button
+                        className="font-semibold text-brand hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                        onClick={() => onTogglePause({ id: z.id, name: z.label || 'Unnamed zone', paused: true })}
+                        title="Start guarding this zone again"
+                        type="button"
+                      >
+                        Resume
+                      </button>
+                    ) : null
                   ) : z.blocked.zoneId ? (
                     <Link
                       className="font-semibold text-brand hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
@@ -790,7 +814,7 @@ function ZoneList({
                   className="right-1 top-1.5"
                   name={z.label || 'Unnamed zone'}
                   onDelete={() => onDeleteZone({ id: z.id, name: z.label, cameras: z.cameras })}
-                  onTogglePause={saved[z.id] && onTogglePause
+                  onTogglePause={saved[z.id] && onTogglePause && pauseApplies(saved[z.id])
                     ? () => onTogglePause({ id: z.id, name: z.label || 'Unnamed zone', paused: z.paused })
                     : null}
                   paused={z.paused}

@@ -42,7 +42,7 @@ import { ACCESS_MODE_BY_ID, alarmsOnEntry } from './access-data.js';
 // Live or paused, asked through the module that answers it everywhere else --
 // the rail words its menu item from the same function, so the badge on a row
 // and the item in that row's menu cannot describe different zones.
-import { isPaused } from './zone-pause.js';
+import { isPaused, pauseApplies } from './zone-pause.js';
 // Relative, not '@/', for the same reason the rest of this file is pure: it
 // has to run under `node --test`. zoneDetector has no imports of its own.
 import { faceProducing, bodyProducing } from '../../../core/services/zoneDetector.js';
@@ -280,6 +280,56 @@ function facesOnly(room, cams, byMon) {
   };
 }
 
+export const PAUSED_LABEL = 'Paused \u2014 this zone is not guarding until you resume it';
+
+/**
+ * A zone the operator switched off -- or null.
+ *
+ * THE DEFECT CHAPTER 23 DOCUMENTED WAS A ZONE THAT IS SILENTLY OFF, and a
+ * pause is a new way to reach that state. So the state gets a label, in the
+ * same place every other "this zone is not doing what you think" line goes.
+ * Without it, pausing would have been a feature whose cost is the exact
+ * failure this rail was built to end: a row that looks armed over a room
+ * nothing is watching.
+ *
+ * NOT A FAULT, and `advisory` is how the rail is told so: nothing is broken,
+ * nobody needs to fix a camera, and a wrench here would send an operator
+ * hunting for a break they made on purpose. What it is, is the REASON THE ZONE
+ * IS QUIET -- which is why it outranks the camera faults below it rather than
+ * sitting with the advisories.
+ *
+ * ONLY A ZONE THAT ALARMS, and this is the same rule `facesOnly` applies one
+ * function down. `enabled` is the restricted-zone row's flag: it decides
+ * whether the intrusion engine arms this zone, and it has nothing to do with
+ * head counting, which is configured on the camera. So a counting area with
+ * the flag off goes on counting exactly as before -- "Paused" over it would
+ * name a state that changes nothing, and the rail would be offering a Resume
+ * that resumes nothing. That zone has its own line already ("Counting only"),
+ * and it is the true one.
+ *
+ * A BROKEN zone is not called paused either. A zone with no camera left has a
+ * worse thing to say, and it says it in the subtitle.
+ *
+ * The link this carries is the odd one out in this file, deliberately: no
+ * camera and no page. Nothing in Camera Setup resumes a zone, and neither
+ * does the zone editor -- the switch is the Resume item on this very row, so
+ * the rail renders the control itself rather than a link to somewhere it
+ * lives. That is the strongest form of the rule from c6e41d4: the fix is not
+ * a link to a control, it IS the control. `zoneId` names what gets changed,
+ * as `counting-only` does, so nothing has to infer it from the row.
+ */
+function pausedReason(room) {
+  if (!room?.id || room.broken) return null;
+  if (!isPaused(room) || !pauseApplies(room)) return null;
+  return {
+    code: 'paused',
+    label: PAUSED_LABEL,
+    cameraId: null,
+    zoneId: room.id,
+    advisory: true,
+  };
+}
+
 function countingOnly(room, guardIntent) {
   // No stored record at all. This is the whole-view card buildRegionZones
   // emits for a camera that is counting with nothing drawn on it -- not a
@@ -327,22 +377,38 @@ function row(id, live, room, at, byMon, plan, guardIntent) {
   // itself, for the same reason.
   const restricted = alarmsOnEntry(room);
   const cameras = live?.cameraIds || room?.cameras || [];
+  // THE ORDER IS THE DESIGN, and the pause moved into the middle of it.
+  //
+  //   plan     still first. An account that does not include restricted
+  //            zones cannot arm one, so the licence check refuses the resume
+  //            -- and a Resume offered there is the dead control this page
+  //            keeps taking out. Nothing to switch on, nothing offered.
+  //   paused   then the pause, ABOVE the camera faults. It is the reason the
+  //            zone is quiet right now; a camera's missing detector is the
+  //            reason it would be quiet if it were running. Saying the second
+  //            while the first is true sends an operator to fix a camera for
+  //            a zone that would still not guard when they came back.
+  //   faults   then the camera, then the advisory that fits the mode.
+  //
+  // THE TRADE: a zone that is paused AND on a blind camera says only that it
+  // is paused, and the resume is then refused -- with that camera's own
+  // sentence, which is the same words this row would have shown. So the fact
+  // is deferred, not lost.
+  const camera = blockedBy(cameras, byMon, plan, restricted ? 'restricted' : 'counting');
+  const reason = (camera?.code === 'plan' && camera)
+    || pausedReason(room)
+    || camera
+    || (restricted ? facesOnly(room, cameras, byMon) : countingOnly(room, guardIntent));
   return {
     id,
     label: live?.label || room?.name || 'Unnamed zone',
     restricted,
-    // SWITCHED OFF BY THE OPERATOR, and nothing else. Not a fault, so it does
-    // not go through `blocked`: a paused zone is doing exactly what it was
-    // told to do, and a wrench on it would send an operator looking for the
-    // break. It is reported because the alternative is a row that looks
-    // armed -- a green tick over a room nothing is watching, which is the
-    // same silence this list was built to end.
-    //
-    // The DIAGNOSIS on a paused zone is deliberately left in place. A camera
-    // with no detector still cannot carry this zone, and that is exactly what
-    // the server refuses the resume with, so the operator reads the obstacle
-    // before they meet it rather than after.
-    paused: isPaused(room),
+    // SWITCHED OFF BY THE OPERATOR. Read from `reason` rather than from the
+    // record, so the flag that paints the row and the line that explains it
+    // are the same answer: a zone this file will not call paused (a counting
+    // area, where the flag changes nothing, or a broken one, which has worse
+    // to say) must not wear the badge either.
+    paused: reason?.code === 'paused',
     // THE ORDER IS THE DESIGN, one level up from blockedBy's own ordering.
     // A real fault always wins: `countingOnly` is advice about a zone that
     // WORKS, and a zone whose camera has AI off has a worse problem than the
@@ -358,8 +424,7 @@ function row(id, live, room, at, byMon, plan, guardIntent) {
     // counting zone is told it will never alarm, an alarming one is told what
     // its detector cannot see. Neither question applies to the other mode, so
     // they share the slot rather than competing for it.
-    blocked: blockedBy(cameras, byMon, plan, restricted ? 'restricted' : 'counting')
-      || (restricted ? facesOnly(room, cameras, byMon) : countingOnly(room, guardIntent)),
+    blocked: reason,
     // Monitor ids, as the rail's row click, camera count and delete payload
     // all expect. (`live.cameras` is camera NAMES -- not this.)
     cameras,
@@ -399,9 +464,16 @@ function row(id, live, room, at, byMon, plan, guardIntent) {
     // A zone synced from the server has NEITHER -- no profile column there,
     // and no access record until it is edited here -- so it degrades to
     // "Configured" rather than printing "Not configured" beside a green tick.
+    // PAUSED COMES FIRST, ahead of the mode and the profile. What a zone is
+    // for matters less than whether it is doing it: "Strict lockout" on a row
+    // that is switched off is a true sentence that reads as a working zone,
+    // which is the whole of the defect chapter 23 wrote down.
     subtitle: broken
       ? (BROKEN_LABEL[broken] || 'Needs attention')
-      : mode?.label || profile?.label || (room ? 'Configured' : 'Not configured'),
+      : [
+        reason?.code === 'paused' ? 'Paused' : null,
+        mode?.label || profile?.label || (room ? 'Configured' : 'Not configured'),
+      ].filter(Boolean).join(' \u00b7 '),
   };
 }
 

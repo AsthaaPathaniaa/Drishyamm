@@ -12,7 +12,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { COUNTING_ONLY_LABEL, accessStepPath, zoneRows } from './zone-rows.js';
+import { COUNTING_ONLY_LABEL, PAUSED_LABEL, accessStepPath, zoneRows } from './zone-rows.js';
 import { buildRegionZones } from '../occupancy-data.js';
 import { BROKEN_LABEL, BROKEN_NO_CAMERA, normalizeZones } from '../zone-model.js';
 
@@ -647,15 +647,79 @@ test('a draft cannot be paused: there is no armed row to switch off', () => {
   assert.equal(rows[0].paused, false);
 });
 
-test('pausing a zone does not hide the obstacle waiting for it on resume', () => {
-  // The route re-checks the camera's detector when a zone is re-enabled, so
-  // the diagnosis on a paused row is what the operator will be refused with.
-  // Silencing it while paused would move that news to the moment it blocks
-  // them.
-  const rows = zoneRows({
+test('a paused zone says PAUSED before it says what it is for', () => {
+  // The subtitle is the row's sentence, and the mode is not the headline on a
+  // zone that is switched off: "Strict lockout" alone reads as a working
+  // no-entry zone. Paused goes in front of it, and in front of the profile
+  // that stands in for it on a zone with no access record.
+  const rows = rowsAt(DAY, { saved: { ...SAVED, server: { ...SAVED.server, enabled: false } } });
+  const server = rows.find((z) => z.id === 'server');
+  assert.equal(server.subtitle, 'Paused \u00b7 Strict lockout (max = 0)');
+  // And the live zone beside it is untouched. (SAVED.lobby carries neither an
+  // access mode nor a profile, so 'Configured' is its own subtitle -- the
+  // point is that nothing was prefixed to it.)
+  assert.equal(rows.find((z) => z.id === 'lobby').subtitle, 'Configured');
+});
+
+test('a paused zone is diagnosed as paused, not as broken and not as a camera fault', () => {
+  const row = zoneRows({
     saved: { server: { ...SAVED.server, enabled: false } },
     regionZones: [], at: DAY, camByMonitor: REGISTRY, plan: FULL,
-  });
-  assert.equal(rows[0].paused, true);
-  assert.ok(rows[0].blocked, 'a paused zone still reports what is in its way');
+  })[0];
+  assert.equal(row.blocked.code, 'paused');
+  assert.equal(row.blocked.label, PAUSED_LABEL);
+  assert.match(row.blocked.label, /not guarding/);
+  // NOT a fault: nothing is broken and nobody is being asked to fix a camera.
+  // The rail reads this to keep the wrench off the row.
+  assert.equal(row.blocked.advisory, true);
+  assert.equal(row.broken, null);
+  // It names the ZONE, because the zone is what gets changed. No camera: no
+  // panel in Camera Setup resumes anything.
+  assert.equal(row.blocked.zoneId, 'server');
+  assert.equal(row.blocked.cameraId, null);
+});
+
+test('the pause outranks a camera fault, and a plan block outranks the pause', () => {
+  const paused = { server: { ...SAVED.server, enabled: false } };
+  // A broken camera under a paused zone: the pause is the reason it is quiet
+  // NOW, and the camera is the reason it would be quiet if it ran. Saying the
+  // second would send the operator to fix a camera for a zone that would
+  // still not guard when they came back.
+  //
+  // Both camera faults, so neither ordering is pinned by accident: m9's AI is
+  // off in REGISTRY, and `blind` is a camera with the master switch on and
+  // nothing producing boxes.
+  for (const byMon of [REGISTRY, { m9: blind('cam-9') }]) {
+    const row = zoneRows({ saved: paused, regionZones: [], at: DAY, camByMonitor: byMon, plan: FULL })[0];
+    assert.equal(row.blocked.code, 'paused');
+    assert.equal(row.paused, true);
+  }
+  // And with the pause lifted, the camera fault is exactly what it was.
+  const live = zoneRows({
+    saved: { server: SAVED.server }, regionZones: [], at: DAY, camByMonitor: REGISTRY, plan: FULL,
+  })[0];
+  assert.equal(live.blocked.code, 'ai-off');
+
+  // Except where the account cannot arm the zone at all. Resuming is refused
+  // by the licence check, so offering Resume there would be a control that
+  // cannot work -- the one thing this rail will not do.
+  const gated = zoneRows({
+    saved: paused, regionZones: [], at: DAY, camByMonitor: REGISTRY,
+    plan: { headcount: true, restricted_zone: false },
+  })[0];
+  assert.equal(gated.blocked.code, 'plan');
+  assert.equal(gated.paused, false, 'nothing offers a resume that would be refused');
+});
+
+test('a counting zone is never called paused: the flag changes nothing it does', () => {
+  // `enabled` is the restricted-zone row's flag. Head counting is configured
+  // on the camera and is not touched by it, so a counting area with the flag
+  // off goes on counting -- and a row saying Paused over it, with a Resume
+  // beside it, would be naming a state nobody can see and offering a switch
+  // that changes nothing.
+  const rows = rowsAt(DAY, { saved: { ...SAVED, lobby: { ...SAVED.lobby, enabled: false } } });
+  const lobby = rows.find((z) => z.id === 'lobby');
+  assert.equal(lobby.paused, false);
+  assert.equal(lobby.subtitle, 'Configured');   // no prefix, as for any live zone
+  assert.notEqual(lobby.blocked?.code, 'paused');
 });
