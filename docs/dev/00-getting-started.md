@@ -889,6 +889,13 @@ behaves differently than the code's defaults suggest, read the compose file — 
 one, you must change it in **both** `smart-cam-ai` and `smart-cam-ai-worker` or the tracker and
 the matcher will disagree.
 
+**Four stores look like "where the camera is"; one is.** A camera's place is its site's name,
+else its recorder's name, else nothing — resolved on read in the gateway and stored nowhere.
+`spaces` is an occupancy unit, `detection_zones` is a polygon on a picture, and the AI service's
+`cameras.zone` is a dead column that still has readers. This has been re-derived from the source
+twice; read [`08-where-a-camera-is.md`](./08-where-a-camera-is.md) before you add a fifth store, a
+column, or a second way to resolve a place.
+
 **Alerting has a deliberate two-tier design; don't collapse it.** Per-frame detection boxes go to
 the console as an **ephemeral** `ai.live` overlay and are never persisted. Only debounced state
 transitions (watchlist hit, unknown dwell, zone intrusion) become `AIEvent` rows and fan out to
@@ -935,6 +942,7 @@ Read in this order once you're running:
 | Understand the whole design | [`docs/SYSTEM_DESIGN.md`](../SYSTEM_DESIGN.md) — canonical; update it first when a subsystem changes |
 | Get the product-level orientation | [`docs/01-overview.md`](../01-overview.md) |
 | Find where to change X | [`docs/05-codebase-guide.md`](../05-codebase-guide.md) — the monorepo map |
+| Know where a camera's location lives | [`docs/dev/08-where-a-camera-is.md`](./08-where-a-camera-is.md) — the four stores, which one answers, and the dead column |
 | Understand streaming and recording properly | [`docs/04-architecture.md`](../04-architecture.md), then [`docs/12-streaming-recording-architecture.md`](../12-streaming-recording-architecture.md) |
 | Call or extend the API | [`docs/06-api-reference.md`](../06-api-reference.md); the served spec is `GET /api/openapi.yaml` |
 | Look up any env var | [`docs/07-env-variables.md`](../07-env-variables.md) |

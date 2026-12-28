@@ -312,8 +312,21 @@ Every route is JWT-authenticated and takes a `groupKey` (which is `null` in Stre
 |---|---|---|---|
 | GET | `/restricted-zones?monitorId=` | JWT | List the caller's zones, optionally filtered to one camera. |
 | POST | `/restricted-zones` | JWT | Create a zone. Body `{ monitorId, name, cameraName?, shape ('polygon'\|'rectangle'), points?, rect?, priority?, schedule?, armWindow?, dwellSec? (default 5), alertOnEntry?, allowed?, enabled? }`. |
-| PUT | `/restricted-zones/:id` | JWT | Update any of those fields. |
+| PUT | `/restricted-zones/:id` | JWT | Update any of those fields except `cameraName` (below). |
 | DELETE | `/restricted-zones/:id` | JWT | Delete a zone. |
+
+**The camera's name is the camera's.** Every zone served by these routes carries
+`cameraName` — the name on the `cameras` row **now**, looked up by `monitorId`
+and scoped to the caller — plus `cameraPresent`, which says where that name came
+from. `restricted_zones.cameraName` is a stored copy, refreshed from the camera
+on each save, and it is served only when the camera row has gone; then
+`cameraPresent` is `false` and the name is the one the zone was saved with, which
+a screen should mark rather than show as a live camera. A request body's own
+`cameraName` is used only when creating a zone on a camera this account does not
+have — nothing else can name it — and is ignored on `PUT`, so a client editing
+the zone of a deleted camera cannot overwrite the last real name it had. There is
+deliberately **no migration backfilling that column**: a zone whose camera was
+deleted holds the only name anybody has left.
 
 ## `/api/playback` — NVR playback
 

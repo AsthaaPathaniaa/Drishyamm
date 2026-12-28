@@ -118,6 +118,10 @@ import {
 // purpose (room-settings.js says why). What was missing is the sentence that
 // comment promised, and the switch beside it.
 import { countingLeftOn } from './counting-left-on';
+// One rule for what a camera is called, shared by this page and the save path
+// -- including the zone of a camera that has been deleted, which carries the
+// only name left for it.
+import { cameraLabel, savedCameraNames } from './camera-name.js';
 import { useZoneDetections } from './useZoneDetections';
 // The save sentence is DERIVED from the enforcement table rather than typed
 // here. Typed here, it had drifted into claiming the access mode and the
@@ -284,7 +288,15 @@ export default function ZoneSetup() {
   // confirm is up; nothing is touched until it resolves.
   const [deleting, setDeleting] = useState(null);
 
-  const nameOfCam = (m) => cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name || m;
+  // monitorId -> the name the zones saved on it were saved with, for the
+  // cameras the registry can no longer name.
+  const savedCams = useMemo(() => savedCameraNames(saved), [saved]);
+
+  // A camera the lists cannot find is named from the zones saved on it, and
+  // marked -- not printed as its monitor id. See camera-name.js: the zone of a
+  // deleted camera keeps the only name anybody has left, and this is where
+  // that name is read.
+  const nameOfCam = (m) => cameraLabel(m, cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name, savedCams[m]);
 
   /**
    * What every delete ends with. Only the zone ON SCREEN loses the editor:
@@ -761,7 +773,11 @@ function ZoneEditorPage({
   // selection and is why a link that meant "open this camera" must not use
   // this parameter: it fails silently, landing on whatever zone was chosen.
   const activeCam = draft.cameras.includes(camParam) ? camParam : draft.cameras[0];
-  const nameOf = (m) => cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name || m;
+  // Same rule as the page's own `nameOfCam`, through the same helper: a camera
+  // the lists cannot find is named from the zone that was saved on it, and
+  // marked as removed rather than printed as a database key.
+  const savedCams = useMemo(() => savedCameraNames(saved), [saved]);
+  const nameOf = (m) => cameraLabel(m, cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name, savedCams[m]);
   const notCounting = cameras.find((c) => c.id === activeCam)?.counting === false;
 
   // The zones as they would be if this draft were saved: every other saved

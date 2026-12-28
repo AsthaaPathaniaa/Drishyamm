@@ -311,9 +311,21 @@ async function maybeAlert(evt) {
     // Fallback: resolve the readable name by monitorId (zone.intrusion and other
     // events created without a cameraId) so the alert shows "demo-12 - Camera 01"
     // instead of the raw monitor-id hash.
-    if (!cameraName && evt.monitorId) {
+    //
+    // SCOPED TO THE EVENT'S OWN ACCOUNT. `monitor_id` is unique per user, not
+    // globally -- the unique index on `cameras` is user_id + monitor_id -- so
+    // two accounts can hold the same id, and this lookup had no `userId` in it:
+    // an intrusion alert could be sent to one customer naming another
+    // customer's camera. Whose camera it is was never ambiguous (the event
+    // carries the account), it was simply not asked, and the name goes out in
+    // an email nobody can recall. A zone intrusion is the event most likely to
+    // reach this line, because it is created with no cameraId at all.
+    if (!cameraName && evt.monitorId && evt.userId) {
       try {
-        const cam = await Camera.findOne({ where: { monitorId: evt.monitorId }, attributes: ['name'] });
+        const cam = await Camera.findOne({
+          where: { monitorId: evt.monitorId, userId: evt.userId },
+          attributes: ['name'],
+        });
         cameraName = cam?.name || null;
       } catch { /* best-effort */ }
     }

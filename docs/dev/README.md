@@ -46,6 +46,7 @@ New to the codebase? Read in this order:
 | [05-data-model.md](./05-data-model.md) | Both databases, ER diagram, table semantics, migrations | Changing schema or writing a query |
 | [06-debugging-runbook.md](./06-debugging-runbook.md) | Symptom-first diagnosis and fixes | Something is broken |
 | [07-error-case-studies.md](./07-error-case-studies.md) | Write-ups of novel failures: what shipped them, what class they belong to, what guard rail now blocks them | You hit something nobody has seen before — read it, then add yours |
+| [08-where-a-camera-is.md](./08-where-a-camera-is.md) | The four stores that look like a camera's location, which one answers, the one resolution rule, and the dead column | Before you add any column, table or key that says where a camera is |
 
 ---
 
@@ -57,6 +58,7 @@ New to the codebase? Read in this order:
 | Add a database column or table | `smart-cam-backend/migrations/` + `src/models/` | [05](./05-data-model.md) |
 | Support a new camera brand | `smart-cam-backend/src/services/vendors/index.js` | [02](./02-streaming.md) |
 | Change how a camera's RTSP URL is built | `services/vendors/index.js`, `streamRouter.service.js` | [02](./02-streaming.md) |
+| Say where a camera is, or read it | Nothing new — read the chain; see the page first | [08](./08-where-a-camera-is.md) |
 | Change recording, retention or S3 upload | `recordingRetention.service.js`, `recordingSync.service.js` | [02](./02-streaming.md) |
 | Change what makes a camera "online" | `streamSupervisor.service.js`, `cameraReachability.service.js` | [02](./02-streaming.md) |
 | Fix a camera that streams but shows black | `recordingSync.service.js` (HLS muxer probe) | [06](./06-debugging-runbook.md) |

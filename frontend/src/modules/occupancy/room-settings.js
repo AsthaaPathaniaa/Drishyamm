@@ -44,6 +44,10 @@ import { alarmOnlyZone, defaultAccess } from './zone-setup/access-data';
 // not start life wearing a counting area's numbers.
 import { roomSeedForKind } from './zone-setup/zone-kind';
 import { deleteZone, listZones, putZone } from './zone-setup/restricted-zones-api';
+// Which of the three things that can name a camera is allowed to -- see
+// camera-name.js. Asked here so the name STORED beside a zone and the name
+// SHOWN on that zone's screen can never come from two different rules.
+import { cameraNameFor } from './zone-setup/camera-name.js';
 
 const KEY = 'drishyam.occupancy.rooms.v1';
 
@@ -373,9 +377,21 @@ export async function saveRoom(room, opts = {}) {
   // failed.
   let notices = [];
   try {
+    const primary = saved.cameras[0];
     const back = await putZone(
-      { ...saved, monitorId: saved.cameras[0], boundary: boundaryOn(saved, saved.cameras[0]) },
-      { cameraName: saved.name },
+      { ...saved, monitorId: primary, boundary: boundaryOn(saved, primary) },
+      // THE CAMERA'S name, not the zone's. This passed `saved.name` -- the
+      // zone's own name -- into the field the server stores as the camera's,
+      // so the copy kept for "what was this camera called before it was
+      // deleted" held the name of the zone instead. `opts.cameraName` is the
+      // page's own resolver (ZoneSetup's `nameOf`), so this is the name the
+      // operator sees on that camera everywhere else.
+      //
+      // That resolver answers with the monitor id for a camera it cannot find,
+      // and a database key is not a name: it is dropped here rather than
+      // stored. The server prefers the camera's own row in any case and reads
+      // this only when it has no camera left to ask.
+      { cameraName: cameraNameFor(opts.cameraName, primary) },
     );
     notices = Array.isArray(back?.notices) ? back.notices : [];
     saved = normalizeZone(zone.id, { ...merge(saved, back || {}), id: zone.id });
