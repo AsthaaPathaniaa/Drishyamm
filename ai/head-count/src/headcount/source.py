@@ -38,6 +38,41 @@ log = logging.getLogger("headcount.source")
 # debugging why a camera is missing.
 CAMERAS_PATH = "/api/internal/headcount/cameras"
 
+# The detail levels a camera may be set to — the model input size, which is
+# what decides how far the camera can count (640 reaches ~9 m on a standard
+# lens, 1280 ~18 m). THE SAME LIST THE BACKEND VALIDATES AGAINST
+# (ai.controller.js ALLOWED_DETAIL). Restated here rather than trusted,
+# because this service is fed by an HTTP endpoint: a value that never passed
+# the backend's check -- an older row, a hand-edited setting, a future level
+# this build does not know -- must not reach the model, which raises on an
+# input size it cannot accept and would take the camera out of service
+# entirely. An unusable value is dropped to the service default instead: a
+# camera counting at the wrong range is a bad number, a camera that will not
+# start is no number at all.
+ALLOWED_IMGSZ = frozenset({416, 512, 640, 800, 960, 1280})
+
+
+def _detail_level(hc: dict) -> int | None:
+    """The camera's detail level, or None to use the service default.
+
+    None is not a failure: it is what a camera that has never been given a
+    level should get, and what an unusable one falls back to.
+    """
+    raw = hc.get("imgsz")
+    if raw is None:
+        return None
+    try:
+        # `int(raw)` and not `raw in ALLOWED_IMGSZ` directly: JSON numbers
+        # arrive as int, but a value stored as a string ("1280") is still the
+        # operator's choice and should be honoured. A bool is not -- in Python
+        # True == 1 and would pass an int() check silently.
+        if isinstance(raw, bool):
+            return None
+        size = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return size if size in ALLOWED_IMGSZ else None
+
 
 def _resolve(cfg) -> tuple[str, str]: 
     backend = (getattr(cfg, "backend_url", "") or os.environ.get("BACKEND_URL", "")).rstrip("/")
@@ -183,8 +218,14 @@ def select_streams(cams: list[dict], prefer_sub: bool,
         # Counting zones the operator drew in the VMS. Normalised polygons, so
         # they survive any resolution change. Absent/empty = count everyone.
         zones = hc.get("zones") or []
+        # The detail level the operator chose for THIS camera. It was read
+        # from the registry, saved, and shown on the page as "long range" --
+        # and then never put on the stream config, so every camera ran at the
+        # detector's global default however deep the room was. The one control
+        # offered for "people at the back are being missed" changed nothing.
         out.append(StreamConfig(id=str(monitor), name=name, source=rtsp,
-                                zones=zones if isinstance(zones, list) else []))
+                                zones=zones if isinstance(zones, list) else [],
+                                imgsz=_detail_level(hc)))
     if deferred:
         log.warning("head-count: %d camera(s) enabled but NOT started: %s",
                     len(deferred),
