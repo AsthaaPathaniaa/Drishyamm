@@ -854,7 +854,7 @@ export default function EventLog({ mode = null }) {
         filename: breachExportName(from, to, kind),
         tagline: 'AI VIDEO ANALYTICS  -  RESTRICTED ZONES',
         subtitle: overflow || kindMeta.reportSubtitle,
-        footer: 'Exported from Drishyam No-entry areas.',
+        footer: 'Exported from Drishyam No-entry alerts.',
         rowNoun: 'breaches',
         tableTitle: 'Breaches',
       });
@@ -892,7 +892,7 @@ export default function EventLog({ mode = null }) {
     <OperationsPage>
       <PageHeader
         icon={noEntry ? Ban : ScrollText}
-        title={noEntry ? 'No-entry areas' : 'Activity history'}
+        title={noEntry ? 'No-entry alerts' : 'Activity history'}
         description={noEntry
           ? 'What your zones reported: entries into a restricted zone, and the times a zone went over its capacity — two lists, because they take different actions. Newest first, with the evidence attached. Filter by site, camera, zone, severity, date range and shift; acknowledge or resolve each one, and export the whole range as CSV or PDF.'
           : 'Every AI detection, security event and system event, in one searchable record — with the evidence attached.'}

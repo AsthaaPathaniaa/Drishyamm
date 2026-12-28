@@ -191,7 +191,7 @@ export default function Sites({ summary, onNavigate }) {
             },
             ...(hasAi ? [{
               label: 'Turn on AI detection',
-              detail: 'Choose gates, reception and restricted areas.',
+              detail: 'Choose the cameras on gates, reception and the places nobody should enter.',
               done: (aiOn || 0) > 0,
               action: <Button size="sm" variant="outline" onClick={() => onNavigate?.('ai-detection')}>Open AI Detection</Button>,
             }] : []),

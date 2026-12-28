@@ -630,7 +630,7 @@ export default function AiFeed() {
         detectionZones: zones,
       });
       if (response.reconcile && response.reconcile.ok === false) {
-        throw new Error(response.reconcile.error || 'AI service did not apply this area.');
+        throw new Error(response.reconcile.error || 'AI service did not apply this detection area.');
       }
       await loadAiRows();
       // Mirror the in/out line to the attendance watcher (see ZoneEditorModal).

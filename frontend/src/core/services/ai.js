@@ -40,7 +40,7 @@ export const aiService = {
   },
 
   /**
-   * Restricted-zone breaches — the No-entry areas page.
+   * Restricted-zone breaches — the No-entry alerts page.
    *
    * Not `listEvents`: that route returns at most 200 rows of EVERY type and
    * leaves the filtering to the browser, so on an account with a thousand
@@ -467,8 +467,8 @@ export const aiService = {
     enabled, threshold, zones, imgsz, enableAi, countWindow, schedule,
   } = {}) {
     // `zones` is only sent when supplied — the backend preserves the existing
-    // ones otherwise, so toggling a camera on/off never wipes the counting area
-    // an operator drew.
+    // ones otherwise, so toggling a camera on/off never wipes the detection
+    // area an operator drew.
     const body = { enabled, threshold };
     if (zones !== undefined) body.zones = zones;
     if (imgsz !== undefined) body.imgsz = imgsz;

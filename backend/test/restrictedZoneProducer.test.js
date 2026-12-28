@@ -57,6 +57,20 @@ function run(handler, request) {
 
 const NEW_ZONE = { monitorId: 'cam-a', name: 'Server room' };
 
+/**
+ * Did the PRODUCER GATE run?
+ *
+ * Asked by what that gate READS, not by whether the cameras table was touched
+ * at all. These tests used `Camera.findOne` having no calls as the proof, and
+ * that stopped being the same question: every write on this route now also
+ * looks up the camera's NAME, so that the copy stored beside the zone follows
+ * the camera when it is renamed (restrictedZone.controller.js, savedCopyFor).
+ * Both lookups are `Camera.findOne`; only the gate asks for `settings`, which
+ * is the thing it exists to inspect.
+ */
+const producerGateRan = () => Camera.findOne.mock.calls
+  .some(([query]) => (query?.attributes || []).includes('settings'));
+
 beforeEach(() => {
   jest.clearAllMocks();
   RestrictedZone.count.mockResolvedValue(0);
@@ -139,7 +153,7 @@ describe('create', () => {
 
     expect(err).toBeNull();
     expect(response.statusCode).toBe(201);
-    expect(Camera.findOne).not.toHaveBeenCalled();
+    expect(producerGateRan()).toBe(false);
   });
 
   test('a camera the AI registry has never seen is not refused', async () => {
@@ -209,7 +223,7 @@ describe('update', () => {
     const { err } = await run(update, req({ name: 'Renamed' }, { id: 'zone-1' }));
 
     expect(err).toBeNull();
-    expect(Camera.findOne).not.toHaveBeenCalled();
+    expect(producerGateRan()).toBe(false);
     expect(zone.update).toHaveBeenCalledWith(expect.objectContaining({ name: 'Renamed' }));
   });
 
@@ -220,7 +234,7 @@ describe('update', () => {
     const { err } = await run(update, req({ enabled: false }, { id: 'zone-1' }));
 
     expect(err).toBeNull();
-    expect(Camera.findOne).not.toHaveBeenCalled();
+    expect(producerGateRan()).toBe(false);
     expect(zone.update).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
   });
 });

@@ -33,6 +33,19 @@ import { toneClass } from '@/core/ui/tone';
  * confirm button and stays open until it resolves, closing itself on
  * success. A thrown/rejected `onConfirm` leaves the dialog open with the
  * error message shown inline, so the operator doesn't lose their place.
+ *
+ * `alternative` is an OPTIONAL third button: `{ label, onSelect, title }`,
+ * for the case where the destructive action has a reversible cousin that
+ * does most of what the operator came for — deleting a restricted zone when
+ * pausing it would do (ZoneSetup's delete confirm). It behaves exactly like
+ * the confirm button, errors and busy state included, and it is the only
+ * addition to this component: the destructive button keeps its words, its
+ * colour and its place, because an escape hatch that demotes the action the
+ * operator asked for is a dialog that argues with them.
+ *
+ * It sits between Cancel and the destructive button, and is `secondary`
+ * rather than outline, so three buttons still read as one row with one
+ * dangerous end rather than as two cancels.
  */
 export function ConfirmDialog({
   open,
@@ -46,16 +59,22 @@ export function ConfirmDialog({
   confirmLabel = 'Delete',
   cancelLabel = 'Cancel',
   tone = 'danger',
+  alternative = null,
   onConfirm,
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
 
-  const handleConfirm = async () => {
+  /**
+   * One runner for both buttons, so the alternative cannot grow its own idea
+   * of what a failure looks like: busy while it runs, closed when it
+   * resolves, and left open with the reason when it does not.
+   */
+  const run = (action) => async () => {
     setError(null);
     setBusy(true);
     try {
-      await onConfirm?.();
+      await action?.();
       onOpenChange?.(false);
     } catch (err) {
       setError(err?.response?.data?.message || err?.message || 'Something went wrong.');
@@ -63,6 +82,8 @@ export function ConfirmDialog({
       setBusy(false);
     }
   };
+
+  const handleConfirm = run(onConfirm);
 
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!busy) onOpenChange?.(v); }}>
@@ -91,6 +112,17 @@ export function ConfirmDialog({
           <Button type="button" variant="outline" onClick={() => onOpenChange?.(false)} disabled={busy}>
             {cancelLabel}
           </Button>
+          {alternative ? (
+            <Button
+              disabled={busy}
+              onClick={run(alternative.onSelect)}
+              title={alternative.title}
+              type="button"
+              variant="secondary"
+            >
+              {alternative.label}
+            </Button>
+          ) : null}
           <Button
             type="button"
             variant={tone === 'danger' ? 'destructive' : 'default'}

@@ -89,7 +89,7 @@ export default function ZoneEditorModal({ open, camera, zones, groups = [], onCl
   // Re-seed the draft only when the modal opens or the camera changes — NOT on
   // every background poll of `zones`, which would otherwise wipe a drawing in
   // progress. We read the freshest zones from a ref so switching the camera
-  // loads the newly-selected camera's saved areas.
+  // loads the newly-selected camera's saved detection areas.
   const monitorId = camera?.monitorId;
   useEffect(() => {
     if (!open) return;
@@ -101,7 +101,7 @@ export default function ZoneEditorModal({ open, camera, zones, groups = [], onCl
     initialRef.current = JSON.stringify(next);
   }, [open, monitorId]);
 
-  // Areas saved on this camera before the box took the picture's shape.
+  // Detection areas saved on this camera before the box took the picture's shape.
   useEffect(() => {
     if (!open || !camera) return;
     noteLegacyZones(mediaAspect, {
@@ -263,8 +263,8 @@ export default function ZoneEditorModal({ open, camera, zones, groups = [], onCl
   ];
 
   const hint = pointCount === 0
-    ? (shape === 'line' ? 'Drag a straight line across the area to watch'
-      : shape === 'box' ? 'Drag a box around the area to watch'
+    ? (shape === 'line' ? 'Drag a straight line across the part of the picture to watch'
+      : shape === 'box' ? 'Drag a box around the part of the picture to watch'
         : 'Click to drop the first corner')
     : shape === 'line' ? 'Line set — drag again to redraw'
       : shape === 'box' ? 'Box set — drag again to redraw'
@@ -282,7 +282,7 @@ export default function ZoneEditorModal({ open, camera, zones, groups = [], onCl
             </span>
             <div className="min-w-0 leading-tight">
               <p className="text-heading font-semibold tracking-[-0.012em] text-fg">
-                Detection Area
+                Detection area
               </p>
               <p className="mt-0.5 truncate text-caption font-medium text-fg-muted">
                 {draftZones.length} zone{draftZones.length === 1 ? '' : 's'}
@@ -584,11 +584,11 @@ export default function ZoneEditorModal({ open, camera, zones, groups = [], onCl
                   <div className="rounded-2xl border border-white/15 bg-black/40 px-5 py-4 text-center backdrop-blur-sm">
                     <MousePointer2 className="mx-auto h-6 w-6 text-brand" strokeWidth={2} />
                     <p className="mt-2 text-body font-semibold tracking-[-0.005em] text-white">
-                      Mark the area you want AI to watch
+                      Mark the part of this picture you want AI to watch
                     </p>
                     <p className="mt-1 text-caption font-medium text-white/70">
                       {shape === 'line' ? 'Drag a single straight line — AI watches the marked side'
-                        : shape === 'box' ? 'Drag a box around the area to watch'
+                        : shape === 'box' ? 'Drag a box around the part of the picture to watch'
                           : 'Click 3 or more corners — close by clicking the first point'}
                     </p>
                   </div>
@@ -773,10 +773,10 @@ export default function ZoneEditorModal({ open, camera, zones, groups = [], onCl
                       isReady ? 'text-success-ink' : pointCount === 0 ? 'text-fg-muted' : 'text-warning-ink'
                     }`}>
                       {isReady
-                        ? 'Click "Save zones" to apply this area, or redraw.'
+                        ? 'Click "Save zones" to apply this detection area, or redraw.'
                         : shape === 'line' ? 'Drag once across the frame to set the boundary.'
                           : shape === 'box' ? 'Drag from one corner to the opposite corner.'
-                            : 'Detection zones need at least 3 points to define an area.'}
+                            : 'A detection area needs at least 3 points.'}
                     </p>
                   </div>
                 </div>

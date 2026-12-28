@@ -13,6 +13,10 @@
  * Pure functions, no React and no JSX: frontend tests run on `node --test`.
  */
 
+import {
+  UNNAMED_CAMERA, cameraNameFor, placeLabel as sitedLabel, resolveCamera,
+} from '../camera-ref.js';
+
 // The gap that separates two stays. Below it, the person never left — the face
 // just stopped being matchable (turned away, too small, blurred). Sent to the
 // service as `window_sec`, and used for the live store's thinning so both sides
@@ -141,10 +145,18 @@ export const RECORDS_PAGE_SIZE = 100;
 // bar's own background. Cameras past the fourth share the neutral slot.
 export const SERIES_SLOTS = 4;
 
-// Label for a camera whose site we cannot resolve. A camera reaches this page
-// through the AI service, which carries no site; the page maps it back by
-// camera code. One that is missing from that list (deleted, or another
-// tenant's) gets this rather than a guessed site.
+// The SENTINEL for a camera whose site we cannot resolve -- not a label, and
+// never printed. A camera reaches this page through the AI service, which
+// carries no site; the page maps it back by camera code, and one that is
+// missing from that list (deleted, or another tenant's) gets this rather than
+// a guessed site. Blocks carry it so a day can count its real sites without
+// treating "unset" as one.
+//
+// Nothing renders this string. There is exactly one sentence in this product
+// for "nobody has said where this camera is" -- `NO_SITE_SET` in camera-ref,
+// "No site set" -- and it is said on the one stay open on screen (StayPanel),
+// not on every row of a list. Two spellings of the same admission is how the
+// journey and the tracker came to word it differently for the same camera.
 export const NO_SITE = 'Site not set';
 
 /**
@@ -153,10 +165,66 @@ export const NO_SITE = 'Site not set';
  * names a stop (stay rows, timeline bars, the printable report), so the shape
  * cannot drift between them. A camera whose site never resolved reads as its
  * own name rather than carrying a placeholder.
+ *
+ * The shape itself lives in `camera-ref`, shared with the journey screen: the
+ * stops on "Where they went" are these same sightings, and the two pages are
+ * read side by side. This wrapper only unwraps the NO_SITE sentinel, which is
+ * a presence-model idea — blocks carry it so a day can count its real sites
+ * without treating "unset" as one.
  */
-export const placeLabel = (site, camera) => (
-  site && site !== NO_SITE ? `${site} > ${camera}` : camera
+export const placeLabel = (site, camera) => sitedLabel(
+  site && site !== NO_SITE ? site : null,
+  camera,
 );
+
+/** Every camera on a stay, as a list, whichever shape the block arrived in. */
+const camerasOf = (block) => (block?.cameras?.length
+  ? block.cameras
+  : [{ cameraKey: block?.cameraKey, cameraLabel: block?.cameraLabel, site: block?.site }]);
+
+/**
+ * The site line under a stay in a LIST — "Lobby", "Lobby + Yard", or nothing.
+ *
+ * Nothing is the point. A camera nobody has placed contributes no words at
+ * all, and a stay where none of its cameras is placed gets an empty string,
+ * which the row then leaves out entirely.
+ *
+ * It used to print "not in a camera group" on every such row. A day's results
+ * are dozens of rows deep and most cameras in this product are on no recorder
+ * yet, so that was the same five words repeated down the whole column — which
+ * is read as decoration rather than as a thing to fix, and it crowded out the
+ * one fact the line exists for. The admission is made ONCE instead, on the
+ * stay the operator has opened (StayPanel), where there is a link that clears
+ * it. Said in a list it is noise; said on the open stay it is a task.
+ *
+ * Two different sites still both appear: there the site is the thing telling
+ * the cameras apart, and dropping one would merge two places into one line.
+ */
+export function siteLine(block) {
+  const sites = [...new Set(camerasOf(block).map((c) => c.site))];
+  return sites.filter((x) => x && x !== NO_SITE).join(' + ');
+}
+
+/**
+ * Does this stay need the admission that nobody has said where its camera is?
+ *
+ * Two conditions, and the second is what keeps the note honest:
+ *
+ *   no site on ANY camera of the stay — otherwise the heading already says
+ *     where it happened, and the note would contradict it.
+ *   at least one camera we can NAME — a camera with neither a name nor a site
+ *     is one this account no longer has (deleted, or another tenant's). Its
+ *     place is not a setting anybody forgot, Camera setup cannot put it back,
+ *     and a "set it up" link would be a dead end.
+ *
+ * The same pair of rules the journey applies on its played stop, so the two
+ * person screens admit the same gap about the same camera.
+ */
+export function needsSiteNote(block) {
+  const cameras = camerasOf(block);
+  if (cameras.some((c) => c.site && c.site !== NO_SITE)) return false;
+  return cameras.some((c) => c.cameraLabel && c.cameraLabel !== UNNAMED_CAMERA);
+}
 
 /**
  * What a stay is called, however many cameras reported it.
@@ -485,7 +553,22 @@ export function axisForDay(day, axis) {
   };
 }
 
-const cameraLabelOf = (s) => s.camera_name || s.camera_code || 'Unnamed camera';
+/**
+ * The camera's name for a stay, or the admission that it has none.
+ *
+ * Resolved by the one resolver every screen uses (`camera-ref.js`), so a stay
+ * card, a journey stop and the route player cannot disagree about what a
+ * camera is called. `camera_code` is NOT a rung: it is the monitor id, a
+ * database key, and the gateway leaves the name absent precisely when it could
+ * not find the camera in THIS account. Printing the key there would present a
+ * thing we could not resolve as a name.
+ *
+ * `fromPage` is the caller's own lookup (`cameraNameOf`), which maps the
+ * monitor id back to this account's camera table. It is handed to the resolver
+ * as a name rather than used raw, so a VMS row auto-created with the monitor
+ * id in its name column cannot print that id here either.
+ */
+const cameraLabelOf = (s, fromPage = null) => cameraNameFor(resolveCamera({ ...s, label: fromPage }));
 
 /**
  * Build the nested presence model.
@@ -546,13 +629,13 @@ export function buildPresence(
       sightings: [s],
       site: (siteOf ? siteOf(s) : null) || NO_SITE,
       cameraKey: String(s.camera_id),
-      cameraLabel: (cameraNameOf ? cameraNameOf(s) : null) || cameraLabelOf(s),
+      cameraLabel: cameraLabelOf(s, cameraNameOf ? cameraNameOf(s) : null),
       // Always a list, even of one. A merged stay names several cameras, and
       // a consumer that had to check whether the field existed would read the
       // unmerged case as "no camera" rather than "one camera".
       cameras: [{
         cameraKey: String(s.camera_id),
-        cameraLabel: (cameraNameOf ? cameraNameOf(s) : null) || cameraLabelOf(s),
+        cameraLabel: cameraLabelOf(s, cameraNameOf ? cameraNameOf(s) : null),
         site: (siteOf ? siteOf(s) : null) || NO_SITE,
       }],
       startMs,

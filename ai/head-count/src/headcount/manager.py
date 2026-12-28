@@ -32,6 +32,12 @@ class StreamManager:
         self.detectors = [Detector(dc) for dc in config.detectors]
         self._model_lock = Lock()  # shared hardware → serialize inference
         self._reconcile_lock = Lock()  # serialize dynamic add/remove of workers
+        # Cameras the operator asked for that a cap held back, as the camera
+        # source last computed them (source.select_streams). Written by the
+        # poller thread, read by the API thread; rebound as a whole new list
+        # rather than mutated, so a reader always sees one consistent poll's
+        # answer and never a half-built list.
+        self._deferred: tuple[dict, ...] = ()
         self.workers: dict[str, StreamWorker] = {}
         for stream in config.streams:
             self.workers[stream.id] = StreamWorker(
@@ -91,6 +97,16 @@ class StreamManager:
                     w.start()
                     log.info("head-count: added camera %s (%s)", sid, stream.name or sid)
 
+    def set_deferred(self, deferred) -> None:
+        """Record which cameras a cap held back on the last successful poll.
+
+        The source thread calls this; `health()` reports it. It lives on the
+        manager rather than in the source module because /health is the
+        service's one answer to "what are you doing and why", and an operator
+        asking why a camera is not counting is asking exactly that.
+        """
+        self._deferred = tuple(deferred or ())
+
     # -- queries used by the API ------------------------------------------
     def get(self, stream_id: str) -> dict | None:
         w = self.workers.get(stream_id)
@@ -144,5 +160,13 @@ class StreamManager:
             "max_streams": int(getattr(self.config.source, "max_streams", 8)),
             "max_streams_per_host": int(
                 getattr(self.config.source, "max_streams_per_host", 4)),
+            # WHICH cameras those caps are currently holding back, and which
+            # cap did it. The numbers above let the page say "the detector is
+            # full"; this lets it say that about the RIGHT camera, and say the
+            # other thing -- "that recorder is full" -- which the numbers
+            # alone cannot express at all. Empty list = nothing held back,
+            # which is a different claim from the field being absent (an older
+            # service), and the page reads it as one.
+            "deferred": [dict(d) for d in self._deferred],
             "version": __import__("headcount").__version__,
         }

@@ -154,6 +154,24 @@ class Settings(BaseSettings):
     # records why a silently corrected number is worse than a warned one --
     # config_notes() and /healthz say so if the pair ever clashes.
     journey_block_break_gap_sec: int = 60
+    # What ends a STOP on GET /journey/map: a person seen again at the same
+    # camera after a wider gap than this left and came back, and gets a second
+    # stop rather than one long one.
+    #
+    # 300 because that is what the browser groups a past search on
+    # (PRESENCE_GAP_SEC) and what /journey/search defaults to, so a person's
+    # stays and their route are cut in the same places. Three screens that cut
+    # one day three different ways are three answers to one question.
+    #
+    # It exists as its own setting, rather than reusing the search's gap,
+    # because the two are reached differently: a search can be asked for a
+    # different gap per request and the map cannot, so the map's number has to
+    # live somewhere an operator can reach. Before there was any number here
+    # the map merged on camera alone, so a guard seen at one camera at 09:00
+    # and again at 17:00 came back as a single stop with a dwell of eight
+    # hours -- a measurement of nothing, indistinguishable from someone who
+    # really had stood there all day.
+    journey_map_stop_gap_sec: int = _DEFAULT_GROUPING_GAP_SEC
     # How long a cached query vector stays usable (POST /journey/query). Live
     # tracking polls search every few seconds; re-detecting and re-embedding the
     # same uploaded photo each time is the same GPU work for the same answer.
@@ -1079,6 +1097,22 @@ class Settings(BaseSettings):
                 f"({_DEFAULT_GROUPING_GAP_SEC}s), so no stay can ever report a break — a gap "
                 f"that wide ends the stay instead. Lower it, or raise the gap_sec the search "
                 f"sends."
+            )
+        # The same arithmetic on the map's own gap, which unlike the search's is
+        # configured here rather than sent per request — so a deployment can set
+        # the two into a combination the search's note would never see.
+        stop_gap = self.journey_map_stop_gap_sec
+        if stop_gap <= 0:
+            notes.append(
+                f"JOURNEY_MAP_STOP_GAP_SEC={stop_gap} puts every detection in its own stop, so "
+                f"a journey becomes one card per frame — hundreds of them for a person who "
+                f"stood still. The configured {stop_gap}s is being used as set."
+            )
+        elif gap >= stop_gap:
+            notes.append(
+                f"JOURNEY_BLOCK_BREAK_GAP_SEC={gap} is at or above JOURNEY_MAP_STOP_GAP_SEC="
+                f"{stop_gap}, so no stop on a journey can ever report a break — a gap that wide "
+                f"ends the stop instead. Lower the break gap, or raise the stop gap."
             )
         return notes
 

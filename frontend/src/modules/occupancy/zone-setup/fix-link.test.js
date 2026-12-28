@@ -39,8 +39,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  COUNTING_ONLY_LABEL, FACES_ONLY_LABEL, accessStepPath, zoneRows,
+  COUNTING_ONLY_LABEL, FACES_ONLY_LABEL, PAUSED_LABEL, accessStepPath, zoneRows,
 } from './zone-rows.js';
+// The resume, asked through the same two functions the save path uses, so
+// what this test calls "the fix" cannot drift from what the server is told.
+import { isPaused, pauseFromApi, pauseToApi } from './zone-pause.js';
 import { ACCESS_MODE_BY_ID, SELECTABLE_ACCESS_MODES, alarmsOnEntry } from './access-data.js';
 import { GUARD, accessForKind } from './zone-kind.js';
 import {
@@ -637,4 +640,145 @@ test('faces-only: an allow-list zone is never advised to use zone-guard', () => 
   const row = railRow({ m7: camera() }, allowList);
   assert.equal(alarmsOnEntry(allowList.vault), true, 'the premise: this zone does alarm');
   assert.notEqual(row.blocked?.code, 'faces-only');
+});
+
+/* ───────── paused: the only reason whose control is on the row ─────────── */
+
+/**
+ * A zone an operator stood down, which is a new way to reach the state this
+ * whole chapter is about: a zone that is quiet and does not say why.
+ *
+ * It is the one diagnosis with NO PAGE BEHIND IT, and that is not a gap in
+ * the rule from c6e41d4 -- it is the rule taken to its end. Camera Setup does
+ * not resume a zone and neither does the rules drawer; the switch is the
+ * Resume item on this very row. So the rail renders the control instead of a
+ * link to it, and what these tests check is that the reason names no page it
+ * cannot deliver, and that the control really does clear the row.
+ */
+const PAUSED = { vault: { ...ZONE.vault, enabled: false } };
+/** The same camera with nothing else wrong with it: body detection opted in. */
+const healthy = () => camera({ ai: { zoneBodyDetection: true } });
+
+test('paused: the row says so, and says it instead of what a working zone would be told', () => {
+  const row = railRow({ m7: healthy() }, PAUSED);
+  assert.equal(row.blocked.code, 'paused');
+  assert.equal(row.blocked.label, PAUSED_LABEL);
+  assert.match(row.blocked.label, /not guarding/);
+  assert.equal(row.paused, true);
+  // The subtitle carries it too, ahead of the mode: the line and the label
+  // are read at different distances, and the mode alone reads as a zone that
+  // is working.
+  assert.match(row.subtitle, /^Paused · /);
+});
+
+test('paused: no link, because no page resumes a zone', () => {
+  const row = railRow({ m7: healthy() }, PAUSED);
+  // No camera: a Fix into Camera Setup would open a panel that cannot change
+  // this, which is the dead link this file exists to prevent.
+  assert.equal(row.blocked.cameraId, null);
+  // It names the ZONE, as counting-only does -- but the rail must not reuse
+  // counting-only's href for it: that link opens the access step, which holds
+  // the MODE and nothing about the pause.
+  assert.equal(row.blocked.zoneId, 'vault');
+  assert.equal(accessStepPath('vault'), '/occupancy/zone-setup?zone=vault&rules=access');
+  assert.notEqual(row.blocked.code, 'counting-only');
+});
+
+test('paused: the control on the row clears it, and sends what the server reads', () => {
+  // The fix, applied -- through the mapper, not through a literal. Resuming
+  // sends `enabled: true`; the row that comes back is read by the same
+  // function every sync uses.
+  const resumed = { vault: { ...PAUSED.vault, ...pauseFromApi({ enabled: true }) } };
+  assert.equal(isPaused(resumed.vault), false);
+  assert.equal(railRow({ m7: healthy() }, resumed).blocked, null);
+  // And a later save of that zone states what it now knows, so the resume is
+  // not undone by the next edit.
+  assert.deepEqual(pauseToApi({ ...resumed.vault, zoneId: 'z-1' }), { enabled: true });
+});
+
+test('paused: it is not a fault, and no camera is blamed for it', () => {
+  const row = railRow({ m7: healthy() }, PAUSED);
+  // `advisory` is what keeps the wrench off the row: nothing is broken, and
+  // the operator did this on purpose. It is still said, because a silent
+  // paused zone is the defect, not the label.
+  assert.equal(row.blocked.advisory, true);
+  assert.equal(row.broken, null);
+  assert.equal(row.configured, true);
+
+  // Even where the camera has a real fault of its own, the pause is what is
+  // reported: it is why the zone is quiet NOW. The camera's sentence is not
+  // lost -- the server refuses the resume with it.
+  for (const byMon of [{ m7: blind() }, { m7: aiOff() }, { m7: camera() }]) {
+    const paused = railRow(byMon, PAUSED);
+    assert.equal(paused.blocked.code, 'paused');
+    assert.equal(paused.blocked.cameraId, null);
+  }
+});
+
+test('paused: a live zone is diagnosed exactly as it was', () => {
+  // THE REGRESSION GUARD. Every case above this chapter, re-run with the flag
+  // present and true, and with it absent as every zone saved before it is --
+  // both must read as they always did.
+  const cases = [
+    [{ m7: blind() }, 'no-eyes'],
+    [{ m7: aiOff() }, 'ai-off'],
+    [{ m7: camera() }, 'faces-only'],
+    [{ m7: healthy() }, undefined],
+  ];
+  for (const [byMon, code] of cases) {
+    const absent = railRow(byMon, ZONE);
+    const stated = railRow(byMon, { vault: { ...ZONE.vault, enabled: true } });
+    assert.equal(absent.blocked?.code, code);
+    assert.equal(stated.blocked?.code, code);
+    assert.equal(absent.paused, false);
+    assert.equal(stated.paused, false);
+    assert.equal(stated.subtitle, absent.subtitle);
+  }
+  // And the counting zone, which the pause does not apply to at all: the flag
+  // off changes neither its line nor its subtitle, because `enabled` does not
+  // decide whether a camera counts heads.
+  const offCounting = { lobby: { ...NO_LIMIT.lobby, enabled: false } };
+  assert.equal(railRow({ m7: camera() }, offCounting).blocked.code, 'counting-only');
+  assert.equal(railRow({ m7: camera() }, offCounting).paused, false);
+  assert.equal(
+    railRow({ m7: camera() }, offCounting).subtitle,
+    railRow({ m7: camera() }, NO_LIMIT).subtitle,
+  );
+});
+
+test('every reason the rail shows is answered by exactly one control', () => {
+  // THE RULE, made total. Each diagnosis either names a camera whose panel
+  // changes it, names the zone and opens the step that holds the control, is
+  // the plan block (nothing to switch on, so nothing offered), or is the
+  // pause, whose switch is the row itself. A reason added later that answers
+  // to none of these fails here.
+  const seen = [
+    railRow({ m7: aiOff() }, ZONE).blocked,
+    railRow({ m7: blind() }, ZONE).blocked,
+    railRow({ m7: camera() }, ZONE).blocked,
+    railRow({ m7: camera() }, NO_LIMIT).blocked,
+    railRow({ m7: healthy() }, PAUSED).blocked,
+    zoneRows({
+      saved: ZONE, regionZones: [], at: DAY, camByMonitor: { m7: blind() },
+      plan: { headcount: true, restricted_zone: false },
+    })[0].blocked,
+  ];
+  for (const reason of seen) {
+    assert.ok(reason, 'every case above produces a diagnosis');
+    if (reason.cameraId) {
+      const panel = panelFor(camera());
+      assert.ok(panel.canStartAi || panel.bodyRow, `${reason.code}: the camera panel offers nothing`);
+    } else if (reason.code === 'paused') {
+      // The control is on the row, so the reason must carry the zone it acts
+      // on and must NOT carry a camera that would be linked instead.
+      assert.equal(reason.zoneId, 'vault');
+      assert.equal(reason.cameraId, null);
+    } else if (reason.code === 'plan') {
+      assert.equal(reason.cameraId, null, 'a plan block offers no link at all');
+      assert.equal(reason.zoneId, undefined);
+    } else {
+      assert.ok(reason.zoneId, `${reason.code}: nothing to link to and nothing to act on`);
+      assert.match(accessStepPath(reason.zoneId), /rules=access/);
+    }
+  }
 });

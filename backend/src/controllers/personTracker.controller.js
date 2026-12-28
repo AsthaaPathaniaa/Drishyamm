@@ -16,7 +16,7 @@ const ptValidation = require('../validations/personTracker.validation');
 const AppError = require('../utils/AppError');
 const logger = require('../config/logger');
 const { aiAuthHeader } = require('../utils/aiTenant');
-const { Camera } = require('../models');
+const { Camera, CameraGroup, Site } = require('../models');
 
 // In-memory multipart upload — same pattern as the AI face-enhance route.
 // 10 MB cap: face photos are kilobytes, not megabytes; this is a generous
@@ -68,26 +68,112 @@ async function journeyEnabledCodes(userId) {
   return { codes, someDisabled: disabled > 0 };
 }
 
-// The AI service only knows cameras by monitor_id (its `camera_code`); the
-// human name ("office 13 - Camera 03") lives here in MySQL. Enrich any list of
-// journey rows (candidates or sightings) in place so the SPA can show real
-// camera names instead of the raw id. One batched query per response.
-async function attachCameraNames(rows) {
-  if (!Array.isArray(rows) || !rows.length) return;
-  const codes = [...new Set(rows.map((r) => r?.camera_code).filter(Boolean))];
-  if (!codes.length) return;
-  const cams = await Camera.findAll({
-    where: { monitorId: codes },
-    attributes: ['monitorId', 'name'],
-  });
-  const nameByCode = {};
-  for (const c of cams) if (c.name) nameByCode[c.monitorId] = c.name;
-  for (const r of rows) {
-    if (!r?.camera_code) continue;
-    // MySQL is authoritative. On a miss (stale/decommissioned camera in the
-    // AI's Postgres), show the honest raw code — NEVER keep the AI's obsolete
-    // human name (that's how "office 13 - Camera 03" style wrong names leaked).
-    r.camera_name = nameByCode[r.camera_code] || r.camera_code;
+// Where a camera's name belongs on a journey row. `camera_name` is what the
+// cards and tables read; `label` is what the route map prints on a stop and
+// splits into "<place> - CAM 03". Both are written from the SAME value so the
+// two can never disagree about which camera an operator is looking at.
+const NAME_FIELDS = ['camera_name', 'label'];
+// map.json names its stops `name` (the Leaflet pin's title) and nothing reads
+// `label` there.
+const MAP_NAME_FIELDS = ['name', 'camera_name'];
+
+/**
+ * Put the camera's REAL name on every journey row, or no name at all.
+ *
+ * The AI service keeps its own camera table and fills it in itself: switching
+ * AI on for a monitor creates a row with the monitor id in both the code and
+ * the name column, and nothing ever updates the name. So the AI has never had
+ * a camera's name to give us — it used to answer with "Camera 01", "Camera 02"
+ * numbered per response, and this function used to fall back to the monitor id
+ * itself. A 24-character key is not an answer to "which camera was that", and
+ * it travelled into exported reports.
+ *
+ * The name lives in THIS database, so it is resolved here, where the answer
+ * leaves, on the one key both sides share: monitor_id.
+ *
+ * Three rules, each of which has to hold or the name is worse than none:
+ *
+ *   1. ONE query per response, over `monitorId IN (...)`. A journey is dozens
+ *      of stops; a query per stop makes the page's cost grow with how far the
+ *      person walked.
+ *   2. SCOPED TO THE CALLER. monitor_id is unique per user, not globally (the
+ *      unique index on `cameras` is user_id + monitor_id), so two accounts can
+ *      legitimately hold the same id. An unscoped join hands one tenant the
+ *      other's camera name, which is a disclosure, not a cosmetic bug.
+ *   3. A camera this account no longer has gets NO name: the field is removed,
+ *      not set to the monitor id and not set to an empty string. An empty
+ *      string renders as a blank label, which reads as a camera with no name
+ *      rather than as a camera we cannot find; absent makes the page say
+ *      "Unnamed camera", which is the truth.
+ *
+ * The same query also answers WHERE the camera is, as `camera_place`. The
+ * place is the camera's group -- the recorder it is a channel of -- or, where
+ * that group has been put under a site, the site's name. That chain is not a
+ * preference: it is exactly what the person tracker walks on the client
+ * (group.siteId -> site name, else the group's own name), and the two screens
+ * describe the same sightings. Resolving it any other way here would let one
+ * person's two screens print two different places for one sighting.
+ *
+ * Nothing is written back: the place is read where the answer leaves, from the
+ * tables the operator already edits, so re-grouping a camera moves its label
+ * with it on the next journey and no stale copy survives anywhere.
+ *
+ * Mutates `rows` in place. Rows from several arrays of one response (stops and
+ * timeline, candidates and blocks) should be passed together in one call so
+ * they cost one query between them.
+ */
+async function attachCameraNames(rows, userId, nameFields = NAME_FIELDS) {
+  const list = (Array.isArray(rows) ? rows : []).filter((r) => r && typeof r === 'object');
+  if (!list.length) return;
+
+  // No signed-in account means nothing can be scoped, so nothing may be named:
+  // the alternative is an unscoped lookup, i.e. rule 2 broken.
+  const codes = userId ? [...new Set(list.map((r) => r.camera_code).filter(Boolean))] : [];
+
+  const found = new Map();
+  if (codes.length) {
+    const cams = await Camera.findAll({
+      where: { userId, monitorId: codes },
+      attributes: ['monitorId', 'name'],
+      // Where the camera is, in the SAME query as what it is called -- so a
+      // journey of forty stops still costs one round trip.
+      //
+      // `required: false` on both keeps them LEFT joins. A camera on no
+      // recorder, and a recorder under no site, must still come back with
+      // their names; an inner join would silently drop those cameras and the
+      // stop would lose its name as well as its place.
+      include: [{
+        model: CameraGroup,
+        as: 'group',
+        attributes: ['name'],
+        required: false,
+        include: [{ model: Site, as: 'site', attributes: ['name'], required: false }],
+      }],
+    });
+    for (const c of cams) {
+      // `name` is NOT NULL on this table, so a row without one is a fake or a
+      // half-written record; it is not a name and is not treated as one.
+      if (c?.monitorId && c.name) {
+        found.set(String(c.monitorId), {
+          name: String(c.name),
+          // Site first, recorder second, nothing third. A camera nobody has
+          // placed gets null here and no field at all below -- not '' and not
+          // a placeholder, either of which would read on the page as a place
+          // somebody chose.
+          place: c.group?.site?.name || c.group?.name || null,
+        });
+      }
+    }
+  }
+
+  for (const r of list) {
+    const hit = r.camera_code ? found.get(String(r.camera_code)) : null;
+    for (const field of nameFields) {
+      if (hit) r[field] = hit.name;
+      else delete r[field];           // absent, never '' and never the id
+    }
+    if (hit?.place) r.camera_place = hit.place;
+    else delete r.camera_place;
   }
 }
 
@@ -182,10 +268,12 @@ const search = [
         maxBodyLength: 20 * 1024 * 1024,
       });
       // A grouped response carries blocks as well as the page's raw records,
-      // and both are shown with a camera name — name them both or a block card
-      // falls back to the raw monitor_id while the record below it reads right.
-      await attachCameraNames(data?.candidates);
-      await attachCameraNames(data?.blocks);
+      // and both are shown with a camera name — name them both, in ONE call so
+      // the two arrays share a single camera query.
+      await attachCameraNames(
+        [...(data?.candidates || []), ...(data?.blocks || [])],
+        req.user?.id,
+      );
       res.json(data);
     } catch (err) {
       throw mapUpstreamError(err, 'search');
@@ -198,7 +286,7 @@ const search = [
 const clusterSightings = asyncHandler(async (req, res) => {
   try {
     const { data } = await ptaxios.post('/journey/cluster', req.body || {}, { headers: opHeaders(req) });
-    await attachCameraNames(data?.sightings);
+    await attachCameraNames(data?.sightings, req.user?.id);
     res.json(data);
   } catch (err) {
     throw mapUpstreamError(err, 'clusterSightings');
@@ -283,6 +371,9 @@ const downloadReport = asyncHandler(async (req, res) => {
 const getMap = asyncHandler(async (req, res) => {
   try {
     const { data } = await ptaxios.get(`/journey/stitch/${req.params.jobId}/map.json`, { headers: opHeaders(req) });
+    // The pins are named here for the same reason the stops are: the AI's own
+    // `name` for a camera is the monitor id it filed the row under.
+    await attachCameraNames(data?.stops, req.user?.id, MAP_NAME_FIELDS);
     res.json(data);
   } catch (err) {
     throw mapUpstreamError(err, 'getMap');
@@ -328,6 +419,9 @@ function mapUpstreamError(err, where) {
 
 
 module.exports = {
+  // Exported for the /api/ai/journey/map proxy, which answers with the same
+  // stops and must name them the same way.
+  attachCameraNames,
   createQuery,
   search,
   clusterSightings,

@@ -17,11 +17,27 @@
  *   severity critical|warn|info  priority critical|high|medium|low
  *   alertAfterSec                dwellSec
  *   maxCapacity                  maxOccupancy
+ *   enabled (live / paused)      enabled
  *
  * What does NOT fit, and is kept on the browser alongside: the individual
- * whitelist, the loitering ceiling and the privacy mode. The server model has
- * no field for those, and inventing keys it will drop would be worse than a
- * split an operator can see — the panel says which half is enforced where.
+ * whitelist and the loitering ceiling. The server model has no field for
+ * those, and inventing keys it will drop would be worse than a split an
+ * operator can see — the panel says which half is enforced where.
+ *
+ * THE PRIVACY MODE WAS ON THAT LIST AND IS NOT ANY MORE, and it did not get
+ * here by growing a column. It is applied to the CAMERA the zone is drawn on,
+ * as `settings.ai.faceRecognition` — see zone-privacy.js. Deliberately not
+ * added to this payload: a zone row with its own copy would be a second owner
+ * of one setting, and the camera's copy is the one the AI reconcile loop
+ * reads. A zone is not where "does this camera match faces" is stored.
+ *
+ * ONE FIELD TRAVELS THE OTHER WAY. `cameraName` is not a zone's property at
+ * all: the server reads it off the camera's own row and sends it down, falling
+ * back to the copy stored beside the zone only when that camera has been
+ * deleted -- `cameraPresent` says which of the two came back. So this adapter
+ * carries it IN and sends it OUT only as a last resort, for a camera the
+ * server could not name either (see `toApi` below). Treating it as a zone
+ * field is what let the ZONE's name be saved into it.
  *
  * CORRECTION: this header used to list "the capacity numbers" among the fields
  * the server cannot hold. That was wrong. `restricted_zones.maxOccupancy` has
@@ -31,6 +47,10 @@
  * over its cap alarmed on every person instead. The capacity now round-trips.
  */
 import api from '@/core/services/api';
+// Live or paused, asked through the one module that answers it -- the rail
+// words its menu item from the same functions, and a zone that reads live in
+// the list while the save path sends "paused" is the drift this prevents.
+import { pauseFromApi, pauseToApi } from './zone-pause.js';
 
 // ── Coordinates ─────────────────────────────────────────────────────────────
 // The app stores normalised pairs because a zone has to survive the camera
@@ -87,7 +107,20 @@ export function toApi(room, { cameraName } = {}) {
 
   return {
     monitorId: room.monitorId,
-    cameraName: cameraName || room.name || room.monitorId,
+    // The CAMERA's name, or nothing.
+    //
+    // It used to fall back to `room.name` -- the ZONE's name -- and the one
+    // caller passed `{ cameraName: saved.name }`, which is the zone's name
+    // again. So `restricted_zones.cameraName`, the column kept as the name to
+    // fall back on when a camera is deleted, was being filled with "Server
+    // room" (a zone) rather than "Dock cam 2" (a camera): a fallback that,
+    // the day it was finally needed, would have named the wrong thing.
+    //
+    // The server prefers the camera's own row anyway and only reads this when
+    // it has no camera to ask, so sending nothing is strictly better than
+    // sending a guess. `undefined` is dropped by JSON; a null here would ask
+    // the server to store "no name".
+    ...(cameraName ? { cameraName } : null),
     name: room.name || 'Zone',
     shape: 'polygon',
     points,
@@ -110,6 +143,11 @@ export function toApi(room, { cameraName } = {}) {
     // back to entry alerts, which is what an operator who removed the limit
     // asked for.
     maxOccupancy: Number(room.maxCapacity) > 0 ? Math.round(Number(room.maxCapacity)) : null,
+    // LIVE OR PAUSED. Stated on a create, and on an update only when this
+    // record knows the answer -- zone-pause.js holds the whole of that rule
+    // and the reason it is not one rule. Spread last because it is the one
+    // field here that may contribute no key at all.
+    ...pauseToApi(room),
   };
 }
 
@@ -139,6 +177,22 @@ export function fromApi(zone) {
     zoneId: zone.id,
     monitorId: zone.monitorId,
     name: zone.name || '',
+    // What the camera the zone is drawn on is called, and whether the account
+    // still has that camera. The server resolves the first from the camera's
+    // own row and only falls back to the copy stored beside the zone; the flag
+    // says which of the two came back, so a screen can name a camera that has
+    // been deleted without implying it is still there.
+    //
+    // The key is OMITTED rather than set to null when the server sends no
+    // name: this is a partial room merged over the local record, so a null
+    // would blank a name already cached here -- the same reason maxCapacity
+    // below is conditional.
+    ...(zone.cameraName ? { cameraName: String(zone.cameraName) } : null),
+    // Absent means "not told", which has to read as PRESENT: the optimistic
+    // record putZone builds from its own payload carries no such field, and a
+    // default of false there would mark every freshly saved zone as belonging
+    // to a deleted camera.
+    cameraPresent: zone.cameraPresent !== false,
     boundary: toAppBoundary(zone.points),
     severity: PRIORITY_TO_SEVERITY[zone.priority] || 'critical',
     alertAfterSec: Number(zone.dwellSec) || 0,
@@ -146,6 +200,11 @@ export function fromApi(zone) {
     // record, so returning `undefined` here would blank a capacity the operator
     // set before this field round-tripped; omitting the key preserves it.
     ...(Number(zone.maxOccupancy) > 0 ? { maxCapacity: Number(zone.maxOccupancy) } : null),
+    // Whether the zone is guarding at all. Read back for the same reason the
+    // capacity is: without it a zone paused on one screen came back live on
+    // the next sync, and the pause looked like a control that did nothing.
+    // A row that says nothing is left unanswered -- see zone-pause.js.
+    ...pauseFromApi(zone),
     access: {
       mode,
       roles: allowed,
@@ -188,6 +247,38 @@ export async function putZone(room, opts) {
   const back = data?.zone
     ? fromApi(data.zone)
     : { ...fromApi({ ...payload, id: room.zoneId }), zoneId: room.zoneId };
+  return notices.length ? { ...back, notices } : back;
+}
+
+/**
+ * Pause or resume one stored zone, and change nothing else about it.
+ *
+ * `{ enabled }` ALONE. The route patches only the keys it is sent
+ * (restrictedZone.controller.js update), so a body carrying the whole zone
+ * would make a pause into a full save -- rewriting the boundary, the
+ * allow-list and the schedule from whatever this browser happens to hold,
+ * which on a stale tab is how an operator "pauses" a zone and silently
+ * restores last week's shape. The same restraint, for the same reason, as
+ * `{ enabled: false }` on the head-count route in ZoneSetup's stopCounting.
+ *
+ * `notices` is carried through exactly as `putZone` carries it: the server
+ * says here when a zone is stored but not yet guarding, and a zone being
+ * RESUMED needs that sentence as much as a new one does -- it is the only
+ * place the operator can learn that the thing they just switched back on is
+ * not watching yet.
+ *
+ * It does NOT catch. Pausing a zone that is still armed, or resuming one that
+ * is not, are the two states this control exists to make visible, so a failure
+ * belongs to the caller that can tell the operator about it (room-settings'
+ * `pauseRoom`), not to a `return` that reports success it did not have.
+ */
+export async function setZonePaused(zoneId, paused) {
+  const { data } = await api.put(`/restricted-zones/${zoneId}`, { enabled: !paused });
+  const notices = Array.isArray(data?.notices) ? data.notices.filter(Boolean) : [];
+  // The server's own row when it sent one, so the record is refreshed by the
+  // same reader every other write uses. With no row to read, the one fact
+  // this call establishes is the flag it just set.
+  const back = data?.zone ? fromApi(data.zone) : { zoneId, enabled: !paused };
   return notices.length ? { ...back, notices } : back;
 }
 

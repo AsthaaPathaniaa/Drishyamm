@@ -34,9 +34,17 @@ const INPUT = 'mt-1 w-full rounded-lg border border-line bg-surface px-2.5 py-1.
  *
  * RoomBehaviorPanel.jsx gained this treatment first; the same controls are
  * offered again HERE, on the zone-setup drawer, and were missed. Verified
- * against restricted-zones-api.js `toApi`, which is the whole save payload:
- * `hours`, `offHoursLock`, `minCapacity`, `maxDwellMin`, `dwellEnabled` and
- * `privacy` appear in it ZERO times. The server never learns any of them.
+ * against restricted-zones-api.js `toApi`, which is the whole ZONE-ROW
+ * payload: `hours`, `offHoursLock`, `minCapacity`, `maxDwellMin` and
+ * `dwellEnabled` appear in it ZERO times. The server never learns any of them.
+ *
+ * `privacy` was on that list and has come off it, and the difference is worth
+ * stating because it is the only way off: a rule leaves this wrapper by
+ * reaching a service, never by the wrapper being removed. The privacy mode now
+ * reaches one -- the camera's own AI settings, where `faceRecognition` decides
+ * whether the face pipeline runs at all. It does NOT reach `toApi` and is not
+ * going to; a zone row with its own copy of the setting would be a second
+ * owner. See rule-enforcement.js, which now records the route each rule takes.
  *
  * A disabled <fieldset> is deliberate: it disables every control inside it
  * natively, including Toggle and Segmented, which take no `disabled` prop of
@@ -253,17 +261,30 @@ export function ZoneIdentityFields({ draft, set, floors }) {
   );
 }
 
-/** Identity tracking (privacy mode), shown under Access & identity. */
-export function IdentityTracking({ draft, set }) {
+/**
+ * Identity tracking (privacy mode), shown under Access & identity.
+ *
+ * NO LONGER WRAPPED IN `NotEnforced`. The reason it carried -- "this choice
+ * never leaves the browser" -- was true and is not any more: saving the zone
+ * now writes `settings.ai.faceRecognition` on the cameras it is drawn on, so
+ * "Anonymous counting only" stops faces being matched in that room instead of
+ * only promising to. zone-privacy.js holds the rule and the wording.
+ *
+ * The note under the picker names the CAMERAS the save would change, not the
+ * mode -- the mode is already on screen, and which views it is about to touch
+ * is the part an operator cannot see. It also says when a save would change
+ * nothing, because a control that goes quiet reads as a control that does
+ * nothing, which is what this one used to be.
+ */
+export function IdentityTracking({ draft, set, note }) {
   return (
     <div>
       <p className="flex items-center gap-1.5 text-body font-semibold text-fg-secondary">
         <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-brand" strokeWidth={2.25} />
         Identity tracking
       </p>
-      <NotEnforced reason="This choice never leaves the browser. Face recognition is governed by the camera's own AI settings, not by this control, so picking 'anonymous' here does not stop faces being matched.">
-        <Segmented compact name="Identity tracking" onChange={(v) => set({ privacy: v })} options={PRIVACY_MODES} value={draft.privacy} />
-      </NotEnforced>
+      <Segmented compact name="Identity tracking" onChange={(v) => set({ privacy: v })} options={PRIVACY_MODES} value={draft.privacy} />
+      {note ? <p className="mt-1.5 text-[10.5px] leading-relaxed text-fg-subtle">{note}</p> : null}
     </div>
   );
 }

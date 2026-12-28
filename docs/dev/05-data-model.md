@@ -410,8 +410,18 @@ One row per no-entry area per camera; many zones per camera and per user are jus
 | `dwellSec` (5), `alertOnEntry` | the L3 debounce parameters |
 | `allowed` | JSON array of person categories that pass through |
 | `enabled` | BOOLEAN |
+| `cameraName` | a **copy** of the camera's name, kept only as a fallback — see below |
 
 Normalised coordinates mean a zone survives a resolution change on the camera; if you add a new geometry field, keep the same 0..100 convention or the overlay and the engine will disagree.
+
+`cameraName` is not the camera's name, it is a copy of it. `GET /restricted-zones`
+resolves the name from the `cameras` row by `monitor_id`, scoped to the caller
+(`monitor_id` is unique per user, not globally), and serves this column only when
+that row has gone — flagged with `cameraPresent: false`, so a screen can say the
+name is the one the zone was saved with. Each save refreshes the copy from the
+camera; a save on a camera that no longer exists leaves it untouched. **Do not
+write a migration that backfills it:** the zone of a deleted camera is the only
+row it exists for, and it holds the only name anybody has left for that camera.
 
 ### 3.7 Platform-admin tables (no Sequelize models)
 

@@ -26,11 +26,20 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from '@/core/ui/she
 import DayBar from './DayBar';
 import StayPanel from './StayPanel';
 import StayRow from './StayRow';
-import { NO_SITE, stayLabel } from './presence-model';
+import { stayLabel } from './presence-model';
 import { seriesClass } from './series-color';
 import { secondsToHuman, shortDay, shortTime } from '../time-format';
 
-/** Which camera is which colour. Always shown: colour alone never identifies. */
+/**
+ * Which camera is which colour. Always shown: colour alone never identifies.
+ *
+ * A camera nobody has placed says nothing here. This is a list of every
+ * camera that saw the person that day, and the old "· no camera group" note
+ * rode on each unplaced one -- on an estate where most cameras are on no
+ * recorder, that is the same phrase repeated down the whole legend, which is
+ * read as decoration rather than as a thing to fix. It is said once instead,
+ * on the stay that is open, where there is a link that clears it.
+ */
 function CameraLegend({ cameras }) {
   const shared = cameras.filter((c) => c.colorIndex < 0);
   return (
@@ -42,7 +51,6 @@ function CameraLegend({ cameras }) {
           <span className="text-fg-muted">
             {c.stays} appearance{c.stays === 1 ? '' : 's'} · {secondsToHuman(c.seenSec)}
           </span>
-          {c.site === NO_SITE && <span className="text-fg-subtle">· no camera group</span>}
         </li>
       ))}
       {shared.length > 1 && (

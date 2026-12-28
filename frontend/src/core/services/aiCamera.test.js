@@ -65,7 +65,7 @@ test('features: head count is READY only when a gate line is drawn', () => {
   const flagOnly = cameraFeatures(row({ headcount: { enabled: true, zones: [] } }));
   const bare = flagOnly.find((x) => x.key === 'head_count');
   // THE GUARD THIS TEST EXISTS FOR, and it is now asserted on the field that
-  // means it. "Ready" and "Edit areas" in the AI drawer are driven by `drawn`,
+  // means it. "Ready" and "Edit detection areas" in the AI drawer are driven by `drawn`,
   // so a camera with `zones: []` must read false here however it is ticked.
   assert.equal(bare.drawn, false, 'a flag with nothing drawn is not a drawn area');
   // AI is off on this fixture, so the feature is not running either way.

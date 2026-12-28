@@ -25,7 +25,7 @@ const PIP_TONE = {
   [NODE.END]: 'bg-success',
   [NODE.ALERT]: 'bg-danger',
   [NODE.CLUSTER]: 'bg-brand',
-  [NODE.SIGHTING]: 'bg-line-strong',
+  [NODE.STOP]: 'bg-line-strong',
 };
 
 /**
@@ -129,7 +129,7 @@ export default function TimeScrubber({
             {/* One transport: the journey's two ends on the outside, the
                 footage controls in the middle — the order a media bar reads.
                 Chevron icons rather than a second Skip pair, because Skip
-                already means "one step" in this very row. */}
+                already means "one clip" in this very row. */}
             <div className="inline-flex overflow-hidden rounded-md border border-line">
               {onFirst ? (
                 <DockButton disabled={!canFirst} label="Jump to first seen" onClick={onFirst}>
@@ -139,7 +139,7 @@ export default function TimeScrubber({
               <DockButton
                 className={onFirst ? 'border-l border-line' : ''}
                 disabled={!transport.canPrev}
-                label="Previous step"
+                label="Previous clip"
                 onClick={transport.onPrev}
               >
                 <SkipBack className="h-3 w-3" strokeWidth={2.5} />
@@ -154,7 +154,7 @@ export default function TimeScrubber({
                   ? <Pause className="h-3 w-3" strokeWidth={2.5} />
                   : <Play className="h-3 w-3" strokeWidth={2.5} />}
               </DockButton>
-              <DockButton disabled={!transport.canNext} label="Next step" onClick={transport.onNext}>
+              <DockButton disabled={!transport.canNext} label="Next clip" onClick={transport.onNext}>
                 <SkipForward className="h-3 w-3" strokeWidth={2.5} />
               </DockButton>
               {onLast ? (

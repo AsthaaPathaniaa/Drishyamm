@@ -20,7 +20,11 @@ export const REPORT_TYPES = [
   { type: 'ai_events',       label: 'AI Event Report',          blurb: 'All AI detections with event details.', icon: FileBarChart, ai: true },
   { type: 'face',            label: 'Face Detection Report',    blurb: 'Recognised and unknown faces.',         icon: ScanFace, ai: true },
   { type: 'occupancy',       label: 'Crowd & Occupancy Report', blurb: 'People count and crowd density.',       icon: Users, ai: true },
-  { type: 'restricted_area', label: 'Restricted Area Report',   blurb: 'Zone violations and intrusions.',       icon: AlertTriangle, ai: true },
+  // `restricted_area` is the stored report TYPE and does not move -- renaming
+  // it would orphan every saved and scheduled report. Only the words change:
+  // an "area" in this product is the occupancy unit on Camera setup, and this
+  // report is about no-entry detection areas drawn on a camera's picture.
+  { type: 'restricted_area', label: 'No-entry Report',          blurb: 'Entries into no-entry detection areas.', icon: AlertTriangle, ai: true },
   { type: 'camera_health',   label: 'Camera Health Report',     blurb: 'Camera status and uptime.',             icon: Video },
   { type: 'recording',       label: 'Recording Report',         blurb: 'Recording availability and storage.',   icon: PlayCircle },
   { type: 'incident',        label: 'Incident Report',          blurb: 'Detailed incident summary.',            icon: Layers, ai: true },

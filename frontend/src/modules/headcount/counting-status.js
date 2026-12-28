@@ -27,8 +27,25 @@
  * So a counted camera that reports NO areas, while the registry says a zone is
  * drawn on it, is telling us the shape has not reached it: the registry write
  * landed and the detector's 15-second poll has not caught up, or never will.
- * The tile used to render that as "Counting area" over the whole-view number,
+ * The tile used to render that as "Detection area" over the whole-view number,
  * which is the one reading it is not.
+ *
+ * THE DETECTOR'S CAPS ARE THE THIRD DROP, and the only one this file cannot
+ * work out for itself. The service refuses to open more than `max_streams`
+ * cameras at all, and more than `max_streams_per_host` on any one recorder --
+ * both deliberate, the second because entry NVRs stop answering past a
+ * handful of concurrent sessions and take every camera on them offline. A
+ * camera either cap holds back is ENABLED AND NOT RUNNING: a third state, not
+ * on and not off, that the page had no vocabulary for. It could half-guess
+ * the first cap by comparing counts, and could not see the second at all --
+ * a camera whose recorder is full while the detector has slots to spare is
+ * arithmetically indistinguishable from one that started a second ago.
+ *
+ * So the service now names them: GET /health carries `deferred`, one entry per
+ * held-back camera with the cap that stopped it (head-count source.py
+ * `select_streams`). Where it has spoken this file repeats it; where it has
+ * not -- an older detector -- it falls back to the old guess. See
+ * `reportsDeferred`, which is what tells those two apart.
  *
  * Its one import is the AI-consent rule in core/services/aiConsent.js, which
  * is pure too, so this still runs under `node --test` -- the JSX around it
@@ -44,8 +61,30 @@ export const AI_OFF = 'ai-off';
 export const OFFLINE = 'offline';
 /** Nothing is visibly wrong; the detector has not started it yet. */
 export const WAITING = 'waiting';
-/** The detector is already counting as many cameras as it will open. */
+/**
+ * The detector is already counting as many cameras as it will open.
+ *
+ * Reported by the service when it can be (`deferred` in GET /health names the
+ * camera and the cap), and only INFERRED -- from `counting >= max` -- when
+ * talking to an older detector that does not send it.
+ */
 export const AT_CAPACITY = 'at-capacity';
+/**
+ * The camera's RECORDER is already sending as many streams as it will answer.
+ *
+ * This one can only ever be reported, never inferred, and that is why the
+ * service had to start saying it. The per-recorder cap is not about our
+ * capacity: entry NVRs stop answering past a handful of concurrent RTSP
+ * sessions and take EVERY camera on them offline. So a camera can be held
+ * back while the detector has slots to spare -- `counting >= max` is false,
+ * the page's own arithmetic says nothing is full, and the camera still never
+ * starts. It used to be told "the detector has not started it yet", for ever.
+ *
+ * Not fixable from this page, and deliberately not offered as one: the fix is
+ * to count fewer cameras on that recorder, or to put it behind the relay.
+ * Raising the cap is the one action that can take the recorder down.
+ */
+export const RECORDER_FULL = 'recorder-full';
 /**
  * The camera is outside its own counting hours. The ONLY reason in this file
  * that is not a fault: the operator asked for this, and it is the system
@@ -73,6 +112,59 @@ export const DETECTOR_DOWN = 'detector-down';
 export const wanted = (cam) => cam?.headcount?.enabled === true;
 
 /**
+ * Does this detector report its deferred set at all?
+ *
+ * The difference between an EMPTY list and a MISSING field, and the page acts
+ * on it: an empty list is the service saying "nothing is held back", which
+ * rules capacity out; a missing field is a service too old to have an
+ * opinion, and only then does the page fall back to guessing from the counts.
+ * Collapsing the two would make a healthy new detector look like an old one.
+ */
+export function reportsDeferred(detector) {
+  return Array.isArray(detector?.deferred);
+}
+
+/**
+ * The reason the SERVICE gave for holding this camera back, or null.
+ *
+ * Matched on monitorId, which is what the detector keys a stream by and what
+ * the registry row carries -- the same join the wall already makes.
+ */
+export function deferredFor(detector, cam) {
+  if (!reportsDeferred(detector)) return null;
+  const id = cam?.monitorId;
+  if (!id) return null;
+  const hit = detector.deferred.find((d) => d && String(d.monitorId) === String(id));
+  if (!hit) return null;
+
+  const n = Number(hit.capValue) || 0;
+  if (hit.reason === 'recorder-cap') {
+    // The recorder is NAMED when the service names it. A deployment has
+    // several, and "a recorder is full" sends an operator to check them all.
+    const which = hit.host ? `its recorder (${hit.host})` : 'its recorder';
+    return {
+      code: RECORDER_FULL,
+      line: `${which} is already sending ${n} cameras, which is all it will answer`,
+      fix: '',
+      fixable: false,
+    };
+  }
+  // `service-cap`, and anything a later service adds: the detector held it
+  // back for capacity and we know no more than that. An unknown reason code
+  // must still produce a sentence -- falling through to "not started yet"
+  // for a camera the service has explicitly deferred is the exact defect
+  // this function exists to remove.
+  return {
+    code: AT_CAPACITY,
+    line: n > 0
+      ? `the detector is already counting ${n} cameras, which is all it will open`
+      : 'the detector is already counting as many cameras as it will open',
+    fix: '',
+    fixable: false,
+  };
+}
+
+/**
  * Why `cam` is not being counted, or null when there is nothing to say.
  *
  * Null for a camera nobody asked to count, and null for one that IS counting:
@@ -80,11 +172,17 @@ export const wanted = (cam) => cam?.headcount?.enabled === true;
  *
  * @param cam      a `GET /ai/cameras` row
  * @param running  is the detector serving a stream for it right now?
- * @param detector `{ max, counting }` from GET /health -- how many cameras the
- *                 service will open, and how many it has open. Optional: with
- *                 no numbers the capacity case simply is not reported, which
- *                 is what happens while /health is still loading or when an
- *                 older detector does not send the caps.
+ * @param detector `detectorCapacity(...)` from GET /health -- how many cameras
+ *                 the service will open, how many it has open, whether it is
+ *                 answering, and `deferred`: the cameras it says a cap is
+ *                 holding back. Optional: with none of it the capacity cases
+ *                 simply are not reported, which is what happens while
+ *                 /health is still loading or when an older detector sends
+ *                 neither the caps nor the deferred set.
+ *
+ *                 PASS IT. Every caller should: omitting it is why the camera
+ *                 picker told a deferred camera "the detector has not started
+ *                 it yet" while the wall, three feet away, named the cap.
  * @returns {{ code, line, fix, fixable }|null}
  */
 export function notCountingReason(cam, running = false, detector = {}) {
@@ -146,29 +244,45 @@ export function notCountingReason(cam, running = false, detector = {}) {
     };
   }
 
-  // The detector is full. This used to be indistinguishable from "not yet"
-  // from the page's side, so both came out as "not started it yet" -- true,
-  // and useless to somebody who had been waiting ten minutes. /health now
-  // reports the cap, so the real answer can be given.
-  if (atCapacity(detector)) {
+  // ABOVE BOTH CAPACITY ANSWERS, and this is load-bearing now. The page keeps
+  // the LAST good /health when a poll fails, so with the service down
+  // `deferred` is still populated -- with a list describing a service that is
+  // no longer running. Asked first, it would tell an operator their recorder
+  // was full when the truth is that nothing is counting anything. The cap is
+  // not why this camera is idle once the detector has stopped answering.
+  //
+  // Still below OFFLINE and the AI switch: a camera with a problem of its own
+  // keeps reporting that problem, so a dead service cannot mask a camera the
+  // VMS has also lost, or one whose AI a human switched off.
+  if (detector?.reachable === false) {
     return {
-      code: AT_CAPACITY,
-      line: `the detector is already counting ${detector.max} cameras, which is all it will open`,
+      code: DETECTOR_DOWN,
+      line: 'the head-count service is not responding, so nothing is being counted',
       fix: '',
       fixable: false,
     };
   }
 
-  // BEFORE "not started yet", because it is the same observation with a known
-  // cause. Below OFFLINE and AT_CAPACITY on purpose: a camera with a problem
-  // of its own keeps reporting that problem, so a dead service cannot mask a
-  // camera the VMS has also lost. (AT_CAPACITY cannot fire here anyway -- the
-  // caps come from the /health call that just failed -- but the order is
-  // stated rather than relied on.)
-  if (detector?.reachable === false) {
+  // WHAT THE SERVICE ITSELF SAID, before anything this page works out on its
+  // own. The detector names the cameras a cap held back and which cap did it
+  // (source.py `select_streams` → /health `deferred`), so where it has spoken
+  // there is nothing to infer.
+  const held = deferredFor(detector, cam);
+  if (held) return held;
+
+  // The detector is full, WORKED OUT rather than told. Only reached against a
+  // service too old to send `deferred` -- a newer one would have answered
+  // above, and `reports` below is what tells the two apart.
+  //
+  // It used to be the only answer available, and it is a guess: it says the
+  // service is full, not that THIS camera is one of the ones it dropped. The
+  // per-recorder cap it cannot see at all. Kept so an older detector keeps
+  // the answer it already gave, rather than falling back to "not started yet"
+  // the day this shipped.
+  if (!reportsDeferred(detector) && atCapacity(detector)) {
     return {
-      code: DETECTOR_DOWN,
-      line: 'the head-count service is not responding, so nothing is being counted',
+      code: AT_CAPACITY,
+      line: `the detector is already counting ${detector.max} cameras, which is all it will open`,
       fix: '',
       fixable: false,
     };
@@ -204,6 +318,19 @@ export function detectorCapacity(health, countingNow = 0, reachable = true) {
     // every existing one) gets `true`, so an older call site cannot silently
     // start reporting a dead detector on a healthy one.
     reachable: reachable !== false,
+    // The cameras the service says a cap is holding back, UNTOUCHED: an array
+    // when it reported one (empty included), and NO KEY AT ALL when it did
+    // not. Two deliberate choices:
+    //
+    //   Not normalised to []. That would tell the page "nothing is held back"
+    //   on behalf of a service that never said so -- see reportsDeferred,
+    //   which is the only reader of that distinction.
+    //
+    //   Absent rather than `undefined`, so the object an older detector
+    //   produces is byte-for-byte the one it produced before this field
+    //   existed. A key holding `undefined` is a key, and it would have
+    //   changed the shape for every deployment that gains nothing from it.
+    ...(Array.isArray(health?.deferred) ? { deferred: health.deferred } : {}),
   };
 }
 
@@ -381,7 +508,7 @@ export function zonesPending(stream) {
 }
 
 /** What the tile should say it is counting. */
-export const ZONE_PENDING_LABEL = 'Counting area drawn, not yet applied · counting the whole view';
+export const ZONE_PENDING_LABEL = 'Detection area drawn, not yet applied · counting the whole view';
 
 /* ── consent to switch the camera's AI on ───────────────────────────────────
  *

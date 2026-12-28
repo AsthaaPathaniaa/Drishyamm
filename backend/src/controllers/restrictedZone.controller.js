@@ -9,6 +9,97 @@ const { Camera, RestrictedZone } = require('../models');
 const { assertAiLicence } = require('../services/entitlements.service');
 const { zoneHasProducer, NO_PRODUCER_REASON } = require('../services/zoneProducer.service');
 
+/**
+ * monitorId -> what that camera is called NOW, for this account only.
+ *
+ * THE CAMERA IS THE AUTHORITY ON ITS OWN NAME, not the copy on the zone.
+ *
+ * `restricted_zones.cameraName` is a copy taken when the zone was saved, and
+ * nothing ever refreshed it. Rename a camera and the copy keeps the old name
+ * for ever -- on a security control, where the whole point of the name is that
+ * an operator can go and stand in front of the right camera.
+ *
+ * Two rules here, both of which fail quietly when broken:
+ *
+ *   1. ONE query per response, over `monitorId IN (...)`. An account with
+ *      thirty zones must not cost thirty lookups.
+ *   2. SCOPED TO THE CALLER. `monitorId` is unique per user, not globally (the
+ *      unique index on `cameras` is user_id + monitor_id), so two accounts can
+ *      hold the same id, and an unscoped lookup would hand one tenant the
+ *      other's camera name -- a disclosure, not a cosmetic bug. The same rule
+ *      is written out at length in personTracker.controller.js
+ *      (attachCameraNames), which names journey stops from this same table.
+ *
+ * A row whose `name` is empty is not a name and is not treated as one: that
+ * column is NOT NULL, so a blank there is a half-written record, and letting
+ * it win would replace a usable saved copy with an empty label.
+ */
+async function currentCameraNames(userId, monitorIds) {
+  const ids = [...new Set((monitorIds || []).filter(Boolean).map(String))];
+  const out = new Map();
+  if (!userId || !ids.length) return out;
+  const cams = await Camera.findAll({
+    where: { userId, monitorId: ids },
+    attributes: ['monitorId', 'name'],
+    raw: true,
+  });
+  for (const c of cams) {
+    if (c && c.monitorId && c.name) out.set(String(c.monitorId), String(c.name));
+  }
+  return out;
+}
+
+/**
+ * One zone as this API serves it: named after its camera, with the saved copy
+ * kept for the camera that is gone.
+ *
+ * `cameraName` is the name to SHOW. `cameraPresent` says which of the two it
+ * is -- true when the account still has that camera, false when the only name
+ * left is the one the zone was saved with. That flag is what lets a screen say
+ * "this is the name it was saved with" rather than implying the camera is
+ * still there; without it the two cases look identical, which is how a deleted
+ * camera comes to read as a live one.
+ *
+ * The stored column is never cleared here and never wins while the camera
+ * exists. A zone whose camera was deleted holds the only name anybody has
+ * left, which is also why no migration backfills this table: the copy is the
+ * fallback, so rewriting it in bulk would throw away the one case it is for.
+ */
+function serveZone(zone, names) {
+  const row = zone && typeof zone.toJSON === 'function' ? zone.toJSON() : { ...zone };
+  const live = names.get(String(row.monitorId)) || null;
+  return {
+    ...row,
+    cameraName: live || row.cameraName || null,
+    cameraPresent: Boolean(live),
+  };
+}
+
+/**
+ * The copy to STORE beside a zone: the camera's name as it is at this save.
+ *
+ * Refreshed on every write, so the fallback is the newest name the camera ever
+ * had rather than its name on the day the zone was drawn. This is not the bulk
+ * backfill that is deliberately absent: it touches one zone, the one being
+ * saved, and only while its camera is there to be read.
+ *
+ * `null` when the camera is gone, and the callers below read that as "leave
+ * the stored copy alone". A client's own string is accepted only when there is
+ * nothing stored at all -- a zone saved by a caller that sends no name at all
+ * is better off with its guess than with nothing.
+ *
+ * One row, so `findOne` -- the same lookup, scoped the same way, that this
+ * route already makes to check the camera has a detector on it.
+ */
+async function savedCopyFor(userId, monitorId) {
+  if (!userId || !monitorId) return null;
+  const cam = await Camera.findOne({
+    where: { userId, monitorId: String(monitorId) },
+    attributes: ['name'],
+  });
+  return cam && cam.name ? String(cam.name) : null;
+}
+
 // A camera spends one restricted-zone licence while it has at least one armed
 // zone, so arming the FIRST zone on a camera is the licensed step.
 async function assertZoneLicence(req, monitorId) {
@@ -60,7 +151,16 @@ const list = asyncHandler(async (req, res) => {
   const where = { userId: req.user.id };
   if (req.query.monitorId) where.monitorId = String(req.query.monitorId);
   const zones = await RestrictedZone.findAll({ where, order: [['created_at', 'DESC']] });
-  res.json({ success: true, zones });
+  // Named from the CAMERAS, in one query for the whole list -- see
+  // currentCameraNames. The rows still carry everything they stored; only the
+  // camera's name is answered by the camera.
+  //
+  // Not wrapped in a try: both queries are the same database, so there is no
+  // real state in which the zones load and their cameras do not, and inventing
+  // a third "we could not check" answer would only give a screen a way to
+  // claim a camera is gone when nothing has been looked at.
+  const names = await currentCameraNames(req.user.id, zones.map((z) => z.monitorId));
+  res.json({ success: true, zones: zones.map((z) => serveZone(z, names)) });
 });
 
 /**
@@ -112,10 +212,22 @@ const create = asyncHandler(async (req, res) => {
     await assertZoneHasProducer(req, b.monitorId);
     await assertZoneLicence(req, b.monitorId);
   }
+  // The camera's name as it is RIGHT NOW, not as the client believes it to be.
+  // A client's own string is a copy of a copy: the zone editor sends the label
+  // off a camera list it loaded minutes ago, and it used to send the ZONE's
+  // name in this field (room-settings passed `{ cameraName: saved.name }`), so
+  // the column meant to hold a camera's name was being filled with "Server
+  // room" -- the zone. Asked of the camera here, so the stored copy is a
+  // camera name whatever the caller sends.
+  const liveName = await savedCopyFor(req.user.id, b.monitorId);
   const zone = await RestrictedZone.create({
     userId: req.user.id,
     monitorId: String(b.monitorId),
-    cameraName: b.cameraName ? String(b.cameraName).slice(0, 120) : null,
+    // The camera's own name when there is a camera, the caller's guess only
+    // when there is not one to ask. This column is the FALLBACK for a camera
+    // that no longer exists, and nothing else now reads it while the camera is
+    // there -- see serveZone.
+    cameraName: liveName || (b.cameraName ? String(b.cameraName).slice(0, 120) : null),
     name: String(b.name).slice(0, 120),
     shape: b.shape === 'rectangle' ? 'rectangle' : 'polygon',
     points: Array.isArray(b.points) ? b.points : null,
@@ -155,7 +267,11 @@ const create = asyncHandler(async (req, res) => {
   // always-present empty array as ai.controller.js's writes, so a caller reads
   // one convention for "things to tell the operator about this save".
   res.status(201).json({
-    success: true, zone, notices: notArmedYetNotices(zone.monitorId, zone.enabled),
+    success: true,
+    // The SAME shape the list serves, so the zone the editor shows after a
+    // save cannot be named differently from the zone it shows after a reload.
+    zone: serveZone(zone, new Map(liveName ? [[String(zone.monitorId), liveName]] : [])),
+    notices: notArmedYetNotices(zone.monitorId, zone.enabled),
   });
 });
 
@@ -169,7 +285,22 @@ const update = asyncHandler(async (req, res) => {
     await assertZoneLicence(req, zone.monitorId);
   }
   const patch = {};
-  ['name', 'priority', 'schedule', 'shape', 'cameraName'].forEach((k) => { if (b[k] != null) patch[k] = b[k]; });
+  ['name', 'priority', 'schedule', 'shape'].forEach((k) => { if (b[k] != null) patch[k] = b[k]; });
+  // `cameraName` IS NOT TAKEN FROM THE REQUEST any more, on either path.
+  //
+  // It is the camera's name, so the camera answers for it: the copy is
+  // refreshed from the camera row on every save, which keeps the fallback at
+  // the camera's newest name instead of its name on the day the zone was
+  // drawn. One zone, the one being saved -- not the bulk backfill this change
+  // deliberately does not write.
+  //
+  // And when the camera is GONE the stored copy is left exactly as it is. That
+  // zone holds the only name anybody has left, and a client editing it sends
+  // whatever its own stale list says -- which, for a camera that has been
+  // deleted, is usually the monitor id. Letting that land would overwrite the
+  // last real name with a database key, one zone at a time.
+  const liveName = await savedCopyFor(req.user.id, zone.monitorId);
+  if (liveName && liveName !== zone.cameraName) patch.cameraName = liveName;
   if (b.points != null) patch.points = b.points;
   if (b.rect != null) patch.rect = b.rect;
   if (b.armWindow != null || b.window != null) patch.armWindow = b.armWindow || b.window;
@@ -202,7 +333,9 @@ const update = asyncHandler(async (req, res) => {
   // Asked after the write, so it reads the zone as it now is -- a zone just
   // re-enabled needs the sentence as much as a brand new one.
   res.json({
-    success: true, zone, notices: notArmedYetNotices(zone.monitorId, zone.enabled),
+    success: true,
+    zone: serveZone(zone, new Map(liveName ? [[String(zone.monitorId), liveName]] : [])),
+    notices: notArmedYetNotices(zone.monitorId, zone.enabled),
   });
 });
 

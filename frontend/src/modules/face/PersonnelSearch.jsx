@@ -326,7 +326,7 @@ export default function PersonnelSearch() {
       { label: 'On camera now', value: fmtNumber(s.live_tracking), sub: 'Seen in the last few minutes', Icon: Radio, tone: 'success' },
       // `alert` colours the number itself: a non-zero review queue is the one
       // metric here that is itself the problem.
-      { label: 'Needs your review', value: fmtNumber(s.needs_review), sub: 'Restricted area or watchlist hits', Icon: ShieldAlert, tone: 'danger', alert: true },
+      { label: 'Needs your review', value: fmtNumber(s.needs_review), sub: 'No-entry or watchlist hits', Icon: ShieldAlert, tone: 'danger', alert: true },
       { label: 'Last result in', value: s.search_ms ? `${fmtNumber(s.search_ms, 0)} ms` : 'Ready', sub: 'How fast we found these people', Icon: CheckCircle2, tone: 'brand' },
     ];
   }, [people, stats, total]);
@@ -768,7 +768,7 @@ function recommendationFor(person) {
   if (person.status === 'alert') {
     return {
       title: 'Needs your attention',
-      body: 'This person was just seen in a sensitive area. Open the journey map to see how they got there before raising an alert.',
+      body: 'This person was just seen somewhere sensitive. Open the journey map to see how they got there before raising an alert.',
       tone: 'border-danger-line bg-danger-soft',
       iconColor: 'text-danger-ink',
     };

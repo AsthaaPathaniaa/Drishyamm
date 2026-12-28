@@ -213,8 +213,8 @@ test('the counting-areas link changes its verb, never its existence', () => {
   // Both states return a label, so the caller has nothing to render "instead"
   // of the link. A camera that already has areas is the one whose areas get
   // changed, so it keeps the way in.
-  assert.equal(countingAreasLink(false), 'Draw areas');
-  assert.equal(countingAreasLink(true), 'Edit areas');
+  assert.equal(countingAreasLink(false), 'Draw detection areas');
+  assert.equal(countingAreasLink(true), 'Edit detection areas');
   assert.ok(countingAreasLink(undefined));
   assert.notEqual(countingAreasLink(true), countingAreasLink(false));
 });
@@ -342,7 +342,7 @@ test('the dialog names the camera, what stops, and what is kept', () => {
   assert.match(copy.body, /every other AI feature/);
   // The reversibility promise. Without it the operator has to guess whether
   // the area they drew survives, and the safe guess is "don't touch it".
-  assert.match(copy.body, /counting area stays drawn/);
+  assert.match(copy.body, /detection area stays drawn/);
   assert.match(copy.body, /as soon as you switch AI back on/);
   // "Cancel" would not say what leaving means.
   assert.equal(copy.cancelLabel, 'Keep AI on');

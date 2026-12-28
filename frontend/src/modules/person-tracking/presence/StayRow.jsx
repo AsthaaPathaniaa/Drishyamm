@@ -9,7 +9,7 @@ import { useState } from 'react';
 import { Camera as CameraIcon, ChevronRight, Images, PauseCircle } from 'lucide-react';
 
 import { seriesClass } from './series-color';
-import { NO_SITE, saveDelaySec, stayLabel } from './presence-model';
+import { saveDelaySec, siteLine, stayLabel } from './presence-model';
 import { secondsToHuman, shortTime } from '../time-format';
 
 export default function StayRow({ block, cover, onOpen }) {
@@ -20,12 +20,11 @@ export default function StayRow({ block, cover, onOpen }) {
   const cameras = block.cameras?.length
     ? block.cameras
     : [{ cameraKey: block.cameraKey, cameraLabel: block.cameraLabel, site: block.site }];
-  // One site said once when the cameras share it; each named when they do not,
-  // because then the site is the thing that distinguishes them.
-  const sites = [...new Set(cameras.map((c) => c.site))];
-  const siteLine = sites.length === 1
-    ? (sites[0] === NO_SITE ? 'not in a camera group' : sites[0])
-    : sites.map((x) => (x === NO_SITE ? 'no group' : x)).join(' + ');
+  // One site said once when the cameras share it; each named when they do not.
+  // A camera nobody has placed says nothing here, and a stay where none of
+  // them is placed shows no site at all -- see `siteLine` for why the
+  // admission belongs on the open stay rather than on every row of a list.
+  const sites = siteLine(block);
   const startIso = new Date(block.startMs).toISOString();
   const endIso = new Date(block.endMs).toISOString();
   // A stay built from one frame has no measurable length. Saying "0s" invites
@@ -98,7 +97,7 @@ export default function StayRow({ block, cover, onOpen }) {
           )}
         </span>
         <span className="mt-0.5 block truncate text-caption text-fg-muted">
-          {siteLine} · {pct}% match
+          {sites ? `${sites} · ` : ''}{pct}% match
         </span>
         {savedIso && (
           <span

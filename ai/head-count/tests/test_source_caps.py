@@ -172,3 +172,44 @@ class TestDetailLevelFlowsThrough:
             got = _to_streams([c], prefer_sub=False, max_streams=8, max_per_host=4)
             assert len(got) == 1, f"camera dropped for imgsz={bad!r}"
             assert got[0].imgsz is None, f"unsafe imgsz={bad!r} accepted"
+
+    def test_every_level_the_page_offers_actually_reaches_the_worker(self):
+        """The page offers Standard / High / Max and the backend accepts six
+        values. Carrying only some of them would be the same defect again,
+        quieter: the operator picks High and gets Standard."""
+        for level in (416, 512, 640, 800, 960, 1280):
+            c = cam("z", "rtsp://stream-service:8554/cam_z")
+            c["settings"]["headcount"]["imgsz"] = level
+            got = _to_streams([c], prefer_sub=False, max_streams=8, max_per_host=4)
+            assert got[0].imgsz == level, f"level {level} was dropped"
+
+    def test_a_level_stored_as_text_is_still_the_operators_choice(self):
+        """JSON gives us an int, but a row written by an older path can hold
+        "1280". Discarding it would silently halve that camera's range."""
+        c = cam("z", "rtsp://stream-service:8554/cam_z")
+        c["settings"]["headcount"]["imgsz"] = "1280"
+        got = _to_streams([c], prefer_sub=False, max_streams=8, max_per_host=4)
+        assert got[0].imgsz == 1280
+
+    def test_a_boolean_is_not_a_detail_level(self):
+        """In Python True == 1, so a bool sails through an int() check. It is
+        not a size anyone chose, and must not be read as one."""
+        for flag in (True, False):
+            c = cam("z", "rtsp://stream-service:8554/cam_z")
+            c["settings"]["headcount"]["imgsz"] = flag
+            got = _to_streams([c], prefer_sub=False, max_streams=8, max_per_host=4)
+            assert got[0].imgsz is None, f"bool {flag!r} read as a detail level"
+
+    def test_the_level_is_part_of_the_config_so_a_change_restarts_the_worker(self):
+        """Changing the detail level must actually take effect. The camera
+        keeps its id, so if the level were not part of the config the
+        reconcile loop would leave the old worker counting at the old range
+        for ever -- exactly the bug this field already had once."""
+        base = cam("z", "rtsp://stream-service:8554/cam_z")
+        base["settings"]["headcount"]["imgsz"] = 640
+        a = _to_streams([base], prefer_sub=False, max_streams=8, max_per_host=4)[0]
+        changed = cam("z", "rtsp://stream-service:8554/cam_z")
+        changed["settings"]["headcount"]["imgsz"] = 1280
+        b = _to_streams([changed], prefer_sub=False, max_streams=8, max_per_host=4)[0]
+        assert a.id == b.id, "ids match — an id-only comparison would miss this"
+        assert a != b, "configs must compare unequal so reconcile restarts the worker"

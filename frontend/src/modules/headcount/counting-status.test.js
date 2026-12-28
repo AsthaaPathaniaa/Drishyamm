@@ -16,6 +16,7 @@ import {
   AT_CAPACITY, atCapacity, detectorCapacity, capacityCopy,
   OUTSIDE_HOURS, faults, paused, capacityHolders,
   DETECTOR_DOWN, wallRows,
+  RECORDER_FULL, reportsDeferred, deferredFor,
 } from './counting-status.js';
 
 // A camera the way GET /ai/cameras serialises one. `ai.enabled` + mode are the
@@ -837,4 +838,173 @@ test('wallRows: survives the shapes the page can actually hold', () => {
   // A registry row with no monitorId cannot be matched to a stream or linked
   // to, so it is not put on the wall as a nameless tile.
   assert.deepEqual(wallRows({ camList: [cam({ monitorId: undefined })] }).length, 1);
+});
+
+
+// ── the third state: enabled, and not running ──────────────────────────────
+//
+// A camera a cap held back is not on and not off. The caps are deliberate and
+// nothing here proposes changing them -- the per-recorder one is PROTECTIVE,
+// because an entry NVR asked for too many concurrent sessions drops every
+// camera on it. What changed is that the service now SAYS which cameras it
+// held back and which cap did it, instead of writing it to a log on the AI
+// box and leaving the page to guess.
+
+/** /health as the service sends it, with a deferred set. */
+const healthWith = (deferred, max = 8, perHost = 4) => ({
+  max_streams: max, max_streams_per_host: perHost, deferred,
+});
+
+const SERVICE_HELD = { monitorId: 'm9', name: 'Gate', reason: 'service-cap',
+  cap: 'max_streams', capValue: 8, host: null };
+const RECORDER_HELD = { monitorId: 'm9', name: 'Gate', reason: 'recorder-cap',
+  cap: 'max_streams_per_host', capValue: 4, host: '10.0.0.5' };
+
+test('an empty deferred list is not the same as no deferred list', () => {
+  // The whole fallback hinges on this. An empty list is a new service saying
+  // "nothing is held back"; a missing field is an old one with no opinion.
+  // Read as the same thing, a healthy new detector would be treated as old
+  // and the page would go back to guessing from the counts.
+  assert.equal(reportsDeferred(detectorCapacity(healthWith([]), 0)), true);
+  assert.equal(reportsDeferred(detectorCapacity({ max_streams: 8 }, 0)), false);
+  assert.equal(reportsDeferred(detectorCapacity(null, 0)), false);
+});
+
+test('detectorCapacity does not invent a deferred list for a service that sent none', () => {
+  assert.equal(detectorCapacity({ max_streams: 8 }, 0).deferred, undefined);
+  assert.deepEqual(detectorCapacity(healthWith([]), 0).deferred, []);
+});
+
+test('a camera the service deferred for the SERVICE cap says so, with the number', () => {
+  const d = detectorCapacity(healthWith([SERVICE_HELD]), 8);
+  const r = notCountingReason(cam({ monitorId: 'm9' }), false, d);
+  assert.equal(r.code, AT_CAPACITY);
+  assert.equal(r.line,
+    'the detector is already counting 8 cameras, which is all it will open');
+  // Nothing to press. Raising the cap is a server setting, and the per-
+  // recorder half of it can take an NVR down.
+  assert.equal(r.fixable, false);
+});
+
+test('a camera the service deferred for the RECORDER cap blames the recorder, by name', () => {
+  // THE CASE THE PAGE COULD NOT SEE. Eight slots, one camera counting, and
+  // this camera still never starts -- `counting >= max` is false, so the old
+  // arithmetic said nothing was full and the camera was told "not started
+  // yet" for ever.
+  const d = detectorCapacity(healthWith([RECORDER_HELD]), 1);
+  assert.equal(atCapacity(d), false, 'the service has room — the guess says nothing');
+  const r = notCountingReason(cam({ monitorId: 'm9' }), false, d);
+  assert.equal(r.code, RECORDER_FULL);
+  assert.equal(r.line,
+    'its recorder (10.0.0.5) is already sending 4 cameras, which is all it will answer');
+});
+
+test('the recorder is only named when the service named it', () => {
+  const d = detectorCapacity(healthWith([{ ...RECORDER_HELD, host: null }]), 1);
+  const r = notCountingReason(cam({ monitorId: 'm9' }), false, d);
+  assert.equal(r.line,
+    'its recorder is already sending 4 cameras, which is all it will answer');
+});
+
+test('a deferred camera with a reason code this page has never seen still gets a sentence', () => {
+  // A later service may add a third cap. Falling through to "the detector has
+  // not started it yet" for a camera it has EXPLICITLY deferred is the exact
+  // defect this work removes, so an unknown code must not reopen it.
+  const d = detectorCapacity(healthWith([
+    { monitorId: 'm9', reason: 'some-future-cap', capValue: 3 }]), 1);
+  const r = notCountingReason(cam({ monitorId: 'm9' }), false, d);
+  assert.notEqual(r.code, WAITING);
+  assert.match(r.line, /already counting 3 cameras/);
+});
+
+test('a deferred entry with no usable cap number still reads as a sentence', () => {
+  const d = detectorCapacity(healthWith([{ monitorId: 'm9', reason: 'service-cap' }]), 1);
+  const r = notCountingReason(cam({ monitorId: 'm9' }), false, d);
+  assert.equal(r.code, AT_CAPACITY);
+  assert.match(r.line, /as many cameras as it will open/);
+  assert.doesNotMatch(r.line, /\b0 cameras\b/, 'a missing number must not print as 0');
+});
+
+test('a camera the service did NOT defer is not told the detector is full', () => {
+  // The service is full AND has spoken: these other cameras are running or
+  // are idle for some other reason, and "the detector is full" is a sentence
+  // about a camera that is not this one.
+  const d = detectorCapacity(healthWith([SERVICE_HELD]), 8);
+  const r = notCountingReason(cam({ monitorId: 'other' }), false, d);
+  assert.equal(r.code, WAITING);
+});
+
+test('an older detector that sends no deferred set keeps the answer it used to give', () => {
+  // The guess is worse than being told -- it says the service is full, not
+  // that THIS camera is one it dropped -- but it is much better than "not
+  // started yet", and it must not be withdrawn from deployments still on the
+  // old service.
+  const d = detectorCapacity({ max_streams: 8, max_streams_per_host: 4 }, 8);
+  const r = notCountingReason(cam({ monitorId: 'm9' }), false, d);
+  assert.equal(r.code, AT_CAPACITY);
+});
+
+test('a detector that is not answering outranks a stale deferred list', () => {
+  // The page keeps the LAST good /health when a poll fails, so `deferred`
+  // survives the service dying and describes a world that has stopped. Asked
+  // first it would send an operator to their recorder when the truth is that
+  // nothing is counting anything at all.
+  const d = detectorCapacity(healthWith([RECORDER_HELD]), 1, false);
+  const r = notCountingReason(cam({ monitorId: 'm9' }), false, d);
+  assert.equal(r.code, DETECTOR_DOWN);
+});
+
+test('a camera with its own problem still reports that, not the cap', () => {
+  // The caps are reported, not used to explain away a camera the VMS has lost
+  // or one a human switched AI off on. Both are the bigger fact, and the
+  // second is the only one with an action attached.
+  const d = detectorCapacity(healthWith([SERVICE_HELD]), 8);
+  assert.equal(
+    notCountingReason(cam({ monitorId: 'm9', status: 'offline' }), false, d).code,
+    OFFLINE,
+  );
+  assert.equal(
+    notCountingReason(
+      cam({ monitorId: 'm9', ai: { enabled: false, mode: 'off' } }), false, d).code,
+    AI_OFF,
+  );
+});
+
+test('a camera that IS counting is never called deferred', () => {
+  // A stale list arriving one poll after the worker started must not put a
+  // running camera into the third state.
+  const d = detectorCapacity(healthWith([SERVICE_HELD]), 8);
+  assert.equal(notCountingReason(cam({ monitorId: 'm9' }), true, d), null);
+});
+
+test('deferredFor matches on monitorId across the string/number join', () => {
+  // The registry and the detector both carry monitorId, but one has been seen
+  // to serialise it as a number.
+  const d = detectorCapacity(healthWith([{ ...SERVICE_HELD, monitorId: 9 }]), 8);
+  assert.ok(deferredFor(d, { monitorId: '9' }));
+  // A camera with no monitorId cannot be matched to anything.
+  assert.equal(deferredFor(d, { monitorId: undefined }), null);
+  assert.equal(deferredFor(d, undefined), null);
+});
+
+test('the deferred cameras are faults, and appear in the wall and its summary', () => {
+  // The three places the third state has to show up: the amber strip, the
+  // sentence above the wall, and a tile of its own. A camera with no tile and
+  // no sentence is the original defect.
+  const held = cam({ monitorId: 'm9', name: 'Gate' });
+  const d = detectorCapacity(healthWith([RECORDER_HELD]), 1);
+  const items = notCounting([held], new Set(), d);
+
+  assert.equal(items.length, 1);
+  assert.equal(faults(items).length, 1, 'a held-back camera is a fault, not a quiet pause');
+  assert.equal(paused(items).length, 0);
+  assert.match(notCountingSummary(items), /Gate is not counting because its recorder \(10\.0\.0\.5\)/);
+
+  const rows = wallRows({ streams: [], camList: [held], detector: d });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].counting, false);
+  assert.equal(rows[0].reason.code, RECORDER_FULL);
+  // Never 0: "nobody is in the room" and "nothing is counting this room" are
+  // opposite claims.
+  assert.equal(rows[0].heads, null);
 });

@@ -21,6 +21,7 @@ from reportlab.platypus import (Image, Paragraph, SimpleDocTemplate, Spacer,
 from vms_face.config import settings
 from vms_face.core.logging import get_logger
 from vms_face.infra.minio_store import get_object_store
+from vms_face.journey.naming import human_camera_name
 from vms_face.journey.timefmt import fmt_local
 
 log = get_logger(__name__)
@@ -55,7 +56,14 @@ def render_for_job(job: dict, *, key: str) -> None:
         thumb = _fetch_thumbnail_flowable(s.get("best_snapshot_uri"))
         started = s.get("started_at", "")
         dur = _humanise_duration(started, s.get("ended_at", ""))
-        camera = s.get("camera_code") or s.get("camera_id", "?")
+        # The camera's name as the GATEWAY resolved it, carried here on the
+        # operator's own stitch request. Not this service's `camera_code` and
+        # not its row uuid, which is what this column used to print: a report
+        # is read by people who were not in the room, and a 24-character
+        # database key answers none of their questions about which camera saw
+        # this. Where there is no name the report says so rather than printing
+        # a key as though it were an answer.
+        camera = human_camera_name(s.get("camera_name"), s.get("camera_code")) or "Unnamed camera"
         match = f"{round(100 * float(s.get('best_similarity', 0)))}%"
         rows.append([thumb, camera, fmt_local(started), dur, match])  # local-tz display
 

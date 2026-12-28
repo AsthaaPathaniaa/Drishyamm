@@ -93,9 +93,23 @@ import {
 import ZoneCanvas from '@/modules/headcount/ZoneCanvas';
 import { aiService } from '@/core/services/ai';
 import { buildEnablePayload } from '@/core/services/aiCamera';
+// The one reading of a refused write on the front end. Used here so a face
+// licence that has run out reaches the operator in the server's own words,
+// rather than as "something went wrong" on a dialog they cannot act on.
+import { errorText } from '@/core/services/aiConsent';
+// "A, B and C" inside a sentence. The save's own failures are worded through
+// the same helper, so a half-applied batch reads like the rest of the page.
+import { andList } from '../room-messages';
 import { useOccupancy } from '../useOccupancy';
 import { consentCopy } from '@/modules/headcount/counting-status';
-import { defaultRoom, removeRoom, saveRoom } from '../room-settings';
+import { defaultRoom, pauseRoom, removeRoom, saveRoom } from '../room-settings';
+// Live or paused. `storedPause` is the rule that the EDITOR does not own this
+// field -- the rail toggles it on a zone that may be open here, and a draft
+// seeded before that must not answer for it.
+import { isPaused, pauseApplies, storedPause } from './zone-pause';
+// The words the delete confirm says, and whether it may offer a pause. Pure
+// and tested, because the sentences ARE the change here.
+import { deleteZoneCopy } from './delete-zone-copy';
 import {
   boundaryOn, colorsOnCamera, hasShape, newZoneId, zonesOnCamera,
 } from '../zone-model';
@@ -118,6 +132,10 @@ import {
 // purpose (room-settings.js says why). What was missing is the sentence that
 // comment promised, and the switch beside it.
 import { countingLeftOn } from './counting-left-on';
+// One rule for what a camera is called, shared by this page and the save path
+// -- including the zone of a camera that has been deleted, which carries the
+// only name left for it.
+import { cameraLabel, savedCameraNames } from './camera-name.js';
 import { useZoneDetections } from './useZoneDetections';
 // The save sentence is DERIVED from the enforcement table rather than typed
 // here. Typed here, it had drifted into claiming the access mode and the
@@ -125,6 +143,10 @@ import { useZoneDetections } from './useZoneDetections';
 // the one rule that decides whether the zone alarms at all.
 import { savedSummary } from './rule-enforcement';
 import { COUNTING_ONLY_AI, countingAiGate, zoneSaveProblems } from './save-problems';
+// The privacy mode, which until now reached nothing. These decide what it
+// would do to each camera and what the operator is asked; the write itself is
+// below, beside the other two gates, because it is the same kind of question.
+import { privacyConsentCopy, privacyEffectNote, privacyFaceGate } from '../zone-privacy';
 import { alarmsOnEntry, defaultAccess } from './access-data';
 // The whitelist's suggestion list, and what to say when the enrolled half of
 // it could not be read. Pure, and covered by `npm test`.
@@ -137,7 +159,11 @@ import {
 // What the canvas shows. The zone's shape and the camera's entry line are
 // drawn on the same picture, so they are two tools on one canvas, not two pages.
 const CANVAS_MODES = [
-  ['draw', 'Zone area', 'Draw the zone boundary'],
+  // "Detection area", not "Zone area": an AREA in this product is the occupancy
+  // unit on Camera setup -- a room with cameras in it -- and this tool draws a
+  // shape on ONE camera's picture. The tooltip says which of the two it is, in
+  // the place where the operator is about to draw.
+  ['draw', 'Detection area', 'Draw the shape on this camera’s picture'],
   ['line', 'Entry line', 'Place a line that counts people IN and OUT (footfall)'],
   ['live', 'Live', 'Watch live detections against this zone'],
 ];
@@ -280,7 +306,15 @@ export default function ZoneSetup() {
   // confirm is up; nothing is touched until it resolves.
   const [deleting, setDeleting] = useState(null);
 
-  const nameOfCam = (m) => cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name || m;
+  // monitorId -> the name the zones saved on it were saved with, for the
+  // cameras the registry can no longer name.
+  const savedCams = useMemo(() => savedCameraNames(saved), [saved]);
+
+  // A camera the lists cannot find is named from the zones saved on it, and
+  // marked -- not printed as its monitor id. See camera-name.js: the zone of a
+  // deleted camera keeps the only name anybody has left, and this is where
+  // that name is read.
+  const nameOfCam = (m) => cameraLabel(m, cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name, savedCams[m]);
 
   /**
    * What every delete ends with. Only the zone ON SCREEN loses the editor:
@@ -309,6 +343,12 @@ export default function ZoneSetup() {
     // Never saved: nothing is armed on a camera, and the server has no id for
     // it. Deleting it is discarding a draft, and the dialog says so.
     unsaved: !saved[id],
+    // What this zone is DOING while the dialog is open, so the confirm can
+    // say it and can offer the pause where a pause would do. Asked of the
+    // stored record through the same two functions the rail asks, so the
+    // dialog cannot offer a pause on a zone whose menu does not.
+    paused: isPaused(saved[id]),
+    canPause: pauseApplies(saved[id]),
     cameraNames: [...new Set(cams?.length ? cams : (saved[id]?.cameras || []))].map(nameOfCam),
   });
 
@@ -325,6 +365,38 @@ export default function ZoneSetup() {
     }
     const res = await removeRoom(t.id, { registry: camByMonitor });
     onZoneDeleted(res.rooms, res.error || `${t.name} deleted.`, t.id);
+  };
+
+  // ── Pausing a zone ────────────────────────────────────────────────────────
+  // A zone could be live or deleted and nothing in between, so an operator who
+  // wanted a zone to stop alarming for an afternoon deleted it and drew it
+  // again the next morning. This stands it down and puts it back: the row, the
+  // boundary, the capacity, the allow-list, the schedule and the breaches it
+  // already raised all stay exactly where they are.
+  //
+  // NO CONFIRM, and no optimistic flip. The server is asked first and the
+  // screen follows it (room-settings' `pauseRoom` says why that order and not
+  // delete's), so the state on the row is a state the engine agrees with. One
+  // at a time: `pausingId` is held for the length of the request, because two
+  // menus firing at once on the same zone would land in whichever order the
+  // network chose.
+  const [pausingId, setPausingId] = useState(null);
+
+  const togglePause = async ({ id, name, paused }) => {
+    if (pausingId) return;
+    setPausingId(id);
+    const res = await pauseRoom(id, !paused);
+    setPausingId(null);
+    setRooms(res.rooms);
+    const notices = res.notices || [];
+    // A RESUME can come back "saved, but not guarding yet" -- the pipeline
+    // cannot see the zone for a few seconds -- so the sentence does not claim
+    // it is guarding when the server has just said it is not. It is the only
+    // place the operator could learn that.
+    const done = paused
+      ? (notices.length ? `${name} is switched back on. ${notices.join(' ')}` : `${name} is guarding again.`)
+      : `${name} is paused. It is not guarding until you resume it.`;
+    setFlash(res.error || done);
   };
 
   // ── Stopping a gate ───────────────────────────────────────────────────────
@@ -357,7 +429,15 @@ export default function ZoneSetup() {
   );
 
   const deleteDialog = (
-    <DeleteZoneDialog onCancel={() => setDeleting(null)} onConfirm={runDelete} target={deleting} />
+    <DeleteZoneDialog
+      onCancel={() => setDeleting(null)}
+      onConfirm={runDelete}
+      // The zone is live, or the dialog would not be offering this: pausing
+      // it is the same call the rail's own menu item makes, so there is one
+      // pause in this page and not a second one worded differently.
+      onPause={() => togglePause({ id: deleting.id, name: deleting.name, paused: false })}
+      target={deleting}
+    />
   );
 
   // Rendered in BOTH branches that show the rail -- the zone editor and the
@@ -426,6 +506,7 @@ export default function ZoneSetup() {
               onPick={pickZone}
               onPickGate={pickGate}
               onStopGate={askStopGate}
+              onTogglePause={togglePause}
               pendingId={pending?.id || null}
               ready={ready}
               regionZones={regionZones}
@@ -498,6 +579,7 @@ export default function ZoneSetup() {
         onAskDelete={askDelete}
         onCam={(cam) => go({ cam })}
         onStopGate={askStopGate}
+        onTogglePause={togglePause}
         pendingId={pending?.id || null}
         onCancel={cancel}
         gates={gates}
@@ -561,31 +643,34 @@ function StopGateDialog({ target, onCancel, onConfirm }) {
   );
 }
 
-function DeleteZoneDialog({ target, onCancel, onConfirm }) {
-  const cams = target?.cameraNames || [];
-  const many = cams.length > 1;
-  const where = many
-    ? `its ${cams.length} cameras (${cams.join(', ')})`
-    : cams.length === 1 ? cams[0] : 'its camera';
+function DeleteZoneDialog({ target, onCancel, onConfirm, onPause }) {
+  // The words come from delete-zone-copy.js, which is pure and tested: this
+  // dialog is the one place in Zone Setup where the sentences are the
+  // feature, and they were drifting out of step with what deleting actually
+  // does. Only the NAME is assembled here, because it is bold.
+  const copy = deleteZoneCopy(target);
 
   return (
     <ConfirmDialog
-      confirmLabel={target?.unsaved ? 'Discard zone' : 'Delete zone'}
-      description={!target ? null : target.unsaved ? (
+      // Beside Delete, never in front of it. The destructive button keeps its
+      // label, its colour and its place; this is an alternative on offer, not
+      // a gate to get past. Absent entirely on a draft and on a zone that is
+      // already paused -- a button that would do nothing is worse than none.
+      alternative={copy.offersPause ? {
+        label: 'Pause instead',
+        onSelect: onPause,
+        title: 'Stop this zone guarding, and keep everything it holds',
+      } : null}
+      confirmLabel={copy.confirmLabel}
+      description={!target ? null : (
         <>
-          Discard <b>{target.name}</b>? It has never been saved, so nothing is armed on any camera —
-          but the boundary drawn on {where} is lost, and so is anything typed against it.
-        </>
-      ) : (
-        <>
-          Delete <b>{target.name}</b>? Its boundary, capacity and rules are removed from {where}.
-          {many ? ' The cameras keep counting and are not removed' : ' The camera keeps counting and is not removed'} — only this zone is.
+          {copy.verb} <b>{target.name}</b>? {copy.sentences.join(' ')}
         </>
       )}
       onConfirm={onConfirm}
       onOpenChange={(v) => { if (!v) onCancel(); }}
       open={Boolean(target)}
-      title={target?.unsaved ? 'Discard unsaved zone' : 'Delete zone'}
+      title={copy.title}
     />
   );
 }
@@ -708,7 +793,7 @@ function seedFrom(zone, saved, camByMonitor, kind) {
 
 function ZoneEditorPage({
   zone, saved, regionZones, cameras, camByMonitor, camParam, group, onGroup, gates, onRefreshGates, isNew,
-  pendingId, onPickZone, onPickGate, onStopGate, onAddZone, onAskDelete, onCam, onSaved, onCancel,
+  pendingId, onPickZone, onPickGate, onStopGate, onTogglePause, onAddZone, onAskDelete, onCam, onSaved, onCancel,
   ready, dirtyRef, flash, footfallDown, gatesReady, onRefreshRegistry, kind,
   guardIntent = null, openSection = null,
 }) {
@@ -733,7 +818,7 @@ function ZoneEditorPage({
   const [enablingBody, setEnablingBody] = useState(false);
   const [bodyNote, setBodyNote] = useState('');
   // Whether the operator touched a shape. An empty boundary only clears a
-  // camera's area when they did: the same empty array also means "the camera's
+  // camera's shape when they did: the same empty array also means "the camera's
   // shape had not loaded when this opened", and that must not wipe it.
   const [boundaryEdited, setBoundaryEdited] = useState(false);
   // The cameras on this zone that nothing is watching yet, held while the
@@ -744,6 +829,11 @@ function ZoneEditorPage({
   // can count. A different question from `zoneGate` with a different answer:
   // that one picks a detector, this one only needs a yes.
   const [countingGate, setCountingGate] = useState(null);
+  // The cameras whose FACE RECOGNITION this save would switch on or off,
+  // because of the zone's privacy mode. A third question with a third answer:
+  // the two above are about whether a camera runs AI at all, this one is about
+  // what it does with the people it sees.
+  const [privacyGate, setPrivacyGate] = useState(null);
 
   const dirty = JSON.stringify(draft) !== baseline;
   // An entry line moved but not saved is unsaved work too.
@@ -757,13 +847,25 @@ function ZoneEditorPage({
   // selection and is why a link that meant "open this camera" must not use
   // this parameter: it fails silently, landing on whatever zone was chosen.
   const activeCam = draft.cameras.includes(camParam) ? camParam : draft.cameras[0];
-  const nameOf = (m) => cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name || m;
+  // Same rule as the page's own `nameOfCam`, through the same helper: a camera
+  // the lists cannot find is named from the zone that was saved on it, and
+  // marked as removed rather than printed as a database key.
+  const savedCams = useMemo(() => savedCameraNames(saved), [saved]);
+  const nameOf = (m) => cameraLabel(m, cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name, savedCams[m]);
   const notCounting = cameras.find((c) => c.id === activeCam)?.counting === false;
 
   // The zones as they would be if this draft were saved: every other saved
   // zone, plus this one as it stands. The rail, the bar and the canvas all read
   // this one set, so an unsaved zone already shows up everywhere it will be.
-  const working = useMemo(() => ({ ...saved, [draft.id]: draft }), [saved, draft]);
+  // The pause is the one field taken back off the draft: the rail can pause
+  // THIS zone while it is open here, which writes the store and not the draft,
+  // so a camera-tree row reading the draft would go on saying Live over a zone
+  // that had just been stood down. The save path applies the same rule from
+  // the other end (room-settings' saveRoom).
+  const working = useMemo(
+    () => ({ ...saved, [draft.id]: { ...draft, ...storedPause(saved[draft.id]) } }),
+    [saved, draft],
+  );
   const colors = colorsOnCamera(working, activeCam);
   const zonesHere = zonesOnCamera(working, activeCam).map((z) => ({ id: z.id, name: z.name, color: colors[z.id] }));
   const others = zonesHere
@@ -908,7 +1010,7 @@ function ZoneEditorPage({
     if (res.status === 'turned-on') await onRefreshRegistry?.();
   };
 
-  const save = async ({ detectorChosen = false, carried = [] } = {}) => {
+  const save = async ({ detectorChosen = false, privacyChosen = false, carried = [] } = {}) => {
     // Names, boundaries, and -- for a zone that ALARMS only -- whether a
     // detector could raise a breach on each of its cameras. Both halves live
     // in save-problems.js so they can be tested: a counting zone used to be
@@ -977,6 +1079,34 @@ function ZoneEditorPage({
       const needAi = countingAiGate(draft, camByMonitor);
       if (needAi) {
         setCountingGate(needAi);
+        return;
+      }
+    }
+
+    // THE THIRD QUESTION, and the only one about what a camera does with the
+    // people it already sees. The two above ask whether a camera runs AI at
+    // all; this one asks whether it matches faces.
+    //
+    // It is asked LAST because the other two can switch a camera's master on,
+    // and a camera whose master is off is deliberately not in this gate --
+    // nothing is matching faces there, so there is nothing to stop and
+    // starting it would be a decision this control does not get to take. A
+    // camera switched on by the dialog above arrives face-off (COUNTING_ONLY_AI)
+    // and is asked about on the next save, once the registry has caught up.
+    //
+    // It is asked AT ALL because the privacy mode on a zone stored before this
+    // was wired came from a PROFILE DEFAULT -- three of the five seed
+    // 'anonymous' -- so the value on disk is not evidence anybody chose it.
+    // Applying it silently would switch face recognition off on live cameras
+    // during a save made to rename a zone. Once answered the flags match the
+    // mode and the question does not come back.
+    //
+    // `privacyChosen` and not `detectorChosen`: the dialogs above answer a
+    // different question, so answering one must not be read as answering this.
+    if (!privacyChosen) {
+      const facing = privacyFaceGate({ draft, saved, camByMonitor });
+      if (facing) {
+        setPrivacyGate(facing);
         return;
       }
     }
@@ -1085,6 +1215,7 @@ function ZoneEditorPage({
               lockedOut={lockedOut}
               onPickZone={(id) => onPickZone(id, activeCam)}
               openSection={openSection}
+              privacyNote={privacyEffectNote({ draft, saved, camByMonitor, nameOf })}
               set={set}
               suggestions={suggestions}
               suggestionsNote={suggestionsNote}
@@ -1149,6 +1280,7 @@ function ZoneEditorPage({
               onPick={onPickZone}
               onPickGate={onPickGate}
               onStopGate={onStopGate}
+              onTogglePause={onTogglePause}
               pendingId={pendingId}
               ready={ready}
               regionZones={regionZones}
@@ -1385,6 +1517,79 @@ function ZoneEditorPage({
       onOpenChange={(open) => { if (!open) setCountingGate(null); }}
       open={Boolean(countingGate?.length)}
       title={countingGate ? consentCopy(countingGate).title : ''}
+      tone="warning"
+    />
+
+    {/* Apply the zone's privacy mode to the cameras it is drawn on. The one
+        thing on this page that starts or stops faces being MATCHED, which is
+        why it is asked rather than done: it is a privacy decision in one
+        direction and a licence decision in the other. zone-privacy.js decides
+        what would change and what is said about it. */}
+    <ConfirmDialog
+      cancelLabel="Leave the cameras as they are"
+      confirmLabel={privacyGate ? privacyConsentCopy(privacyGate, nameOf).confirmLabel : 'Apply'}
+      description={privacyGate ? privacyConsentCopy(privacyGate, nameOf).body : null}
+      onConfirm={async () => {
+        // Sequential, like the dialog above and for the same reason: each one
+        // is a licence check and a settings write, and a burst is how a batch
+        // half-lands.
+        const changes = privacyGate || [];
+        const failed = [];
+        const done = [];
+        const notices = [];
+        for (const change of changes) {
+          try {
+            // Through buildEnablePayload, so every other stored choice on the
+            // camera survives: this write is about ONE flag. `enabled: true`
+            // is already true of every camera in this gate -- a master-off
+            // camera is never in it -- so the payload does not switch
+            // anything on that was off.
+            //
+            // `mode` is preserved rather than taking buildEnablePayload's
+            // 'continuous'. This is not a save that is turning AI on, so it
+            // has no business deciding how the camera runs it.
+            const res = await aiService.updateCameraAiLifecycle(change.cameraId, buildEnablePayload(change.row, {
+              faceRecognition: change.to,
+              mode: change.row?.ai?.mode || 'continuous',
+              // Only when the gate said so: an armed zone losing face
+              // recognition has to keep a producer. Never sent as `false` --
+              // buildEnablePayload already carries the camera's own value, so
+              // omitting it leaves body detection exactly as it was.
+              ...(change.body ? { zoneBodyDetection: true } : null),
+            }));
+            // The server says here when it had to force body detection on
+            // itself, for an armed zone this browser did not know about.
+            // Carried into the save's own result rather than dropped.
+            if (Array.isArray(res?.notices)) notices.push(...res.notices.filter(Boolean));
+            done.push(nameOf(change.monitorId));
+          } catch (err) {
+            failed.push(`${nameOf(change.monitorId)}: ${errorText(err)}`);
+          }
+        }
+        // THROWN, which is how ConfirmDialog stays open and shows why -- it
+        // closes itself the moment onConfirm resolves. A camera still matching
+        // faces is a room whose privacy mode is not what the zone claims, so
+        // saving the zone now would store that claim as if it were true. The
+        // likeliest failure here is an exhausted face licence, and that is a
+        // sentence the operator can act on.
+        // NAMES WHAT DID CHANGE, not just what did not. The loop is
+        // sequential, so a licence refused on the third camera leaves the
+        // first two already switched -- and "the cameras were not changed"
+        // would send the operator to look for two cameras that have changed.
+        // There is no undo offered: silently reverting a camera is one more
+        // unasked-for write, and the two that landed are the ones the
+        // operator just said yes to.
+        if (failed.length) {
+          const also = done.length ? ` ${andList(done)} ${done.length === 1 ? 'was' : 'were'} changed.` : '';
+          throw new Error(`${andList(failed.map((f) => f))} — the change was refused.${also} The zone was not saved.`);
+        }
+        await onRefreshRegistry?.();
+        setPrivacyGate(null);
+        await save({ privacyChosen: true, carried: notices });
+      }}
+      onOpenChange={(open) => { if (!open) setPrivacyGate(null); }}
+      open={Boolean(privacyGate?.length)}
+      title={privacyGate ? privacyConsentCopy(privacyGate, nameOf).title : ''}
       tone="warning"
     />
     </>

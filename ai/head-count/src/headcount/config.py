@@ -141,10 +141,18 @@ class ApiConfig(BaseModel):
 
 
 class SourceConfig(BaseModel):
-    """Dynamic camera source — pull the set of headcount-enabled cameras from the
-    VMS backend (``/api/internal/cameras``, filtered by ``settings.headcount.enabled``)
-    and add/remove stream workers as users toggle the feature per camera. When
-    enabled, the static ``streams`` list may be empty.
+    """Dynamic camera source — pull the set of cameras that should be counting
+    from the VMS backend (``/api/internal/headcount/cameras``) and add/remove
+    stream workers as users toggle the feature per camera. When enabled, the
+    static ``streams`` list may be empty.
+
+    ELIGIBILITY IS THE BACKEND'S, not this service's. That endpoint returns a
+    camera only when the feature flag is set, the camera's OWN AI switch is on
+    and the owner's plan includes AI. This service used to poll the whole
+    camera registry and filter on ``settings.headcount.enabled`` alone, which
+    meant a camera whose AI an operator had switched off carried on counting.
+    What stays this service's decision is whether a camera can be DIALLED (the
+    offline check) and how many fit (the caps below).
 
     backend_url / service_token fall back to BACKEND_URL / SERVICE_TOKEN env vars.
     """

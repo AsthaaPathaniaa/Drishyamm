@@ -12,7 +12,7 @@
  * The backend today runs ONE pipeline per camera (person + face). Everything
  * the operator thinks of as a "feature" is that pipeline plus either a flag on
  * it (unknown / watchlist alerts, journey mapping) or something drawn on the
- * camera (a counting line for head count, a zone for restricted areas).
+ * camera (a counting line for head count, a detection area for restricted zones).
  * `cameraFeatures` turns that into a list the UI can show.
  *
  * Pure, with no imports, so it runs under `node --test`.
@@ -60,12 +60,13 @@ export const AI_FEATURES = [
   // "Head count / footfall", whose note had to explain in a single sentence
   // that one half needs face recognition and the other does not -- and whose
   // single setup link could only serve one of them, so an operator who wanted
-  // a counting area was sent to draw a line.
+  // a detection area was sent to draw a line.
   //
   //   footfall    people CROSSING a line. A gate line. Lives in the footfall
   //               service (aiService.footfallPutConfig) and is part of the
   //               FACE pipeline, so it needs face recognition on.
-  //   head count  how many people are INSIDE an area right now. A polygon.
+  //   head count  how many people are INSIDE a detection area right now. A
+  //               polygon on the camera's picture.
   //               Lives in the head-count service (aiService.setHeadcount)
   //               and needs no face recognition at all.
   //
@@ -74,26 +75,26 @@ export const AI_FEATURES = [
   // streams -- so this row was the last place they were conflated.
   {
     key: 'head_count', kind: 'setup', label: 'Head count', short: 'Count',
-    note: 'Counts how many people are inside an area you draw, right now. Does not need face recognition — a camera can count people without identifying them.',
-    setupLabel: 'Draw a counting area', setupPath: '/occupancy/zone-setup', setupParam: 'zone',
+    note: 'Counts how many people are inside a detection area you draw on this camera’s picture, right now. Does not need face recognition — a camera can count people without identifying them.',
+    setupLabel: 'Draw a detection area', setupPath: '/occupancy/zone-setup', setupParam: 'zone',
   },
   {
     key: 'footfall', kind: 'setup', label: 'Footfall', short: 'Footfall',
     note: 'Counts people crossing a line, in and out. Part of the face pipeline, so it needs face recognition on.',
     setupLabel: 'Draw a gate line', setupPath: '/occupancy/zone-setup', setupParam: 'gate',
   },
-  // Restricted zones are created on the counting-areas page, which is the only
-  // writer of /restricted-zones. /ai-feed draws AI DETECTION areas — a
-  // different thing on a near-identical canvas, which saves successfully and
-  // arms nothing.
+  // Restricted zones are created on the Detection areas page, which is the only
+  // writer of /restricted-zones. /ai-feed draws the AI pipeline's own detection
+  // areas — a different thing on a near-identical canvas, which saves
+  // successfully and arms nothing.
   {
     key: 'restricted_zone', kind: 'setup', label: 'Restricted zone', short: 'Zone',
-    note: 'Alerts when someone enters an area you draw.',
-    setupLabel: 'Draw a zone', setupPath: '/occupancy/zone-setup', setupParam: 'zone',
+    note: 'Alerts when someone enters a detection area you draw on this camera’s picture.',
+    setupLabel: 'Draw a no-entry detection area', setupPath: '/occupancy/zone-setup', setupParam: 'zone',
     // THE INTENT, carried separately from the id. This row and the head-count
     // row above both set `setupParam: 'zone'`, so featureSetupPath built the
     // identical URL for two different features -- and the editor, told
-    // nothing, seeded every new zone as a counting area (`defaultAccess()`).
+    // nothing, seeded every new zone as a counting shape (`defaultAccess()`).
     // A no-entry zone drawn through this link raised no intrusion event,
     // because the engine takes its `alertOnEntry === false` exit.
     //
@@ -143,7 +144,7 @@ export function inferPurpose(row) {
   if (text.includes('reception')) return 'Reception';
   if (text.includes('cash')) return 'Cash counter';
   if (text.includes('store')) return 'Store room';
-  return 'Restricted area';
+  return 'Restricted zone';
 }
 
 /**
@@ -152,7 +153,7 @@ export function inferPurpose(row) {
  *
  * `detectionZones` is only sent when the caller passes it: the backend keeps
  * the stored zones when the field is absent, so turning AI on can never wipe
- * an area drawn in AI Feed.
+ * a detection area drawn in AI Feed.
  */
 export function buildEnablePayload(row, overrides = {}) {
   // `faceRecognition` MUST be stated. It used to default to
@@ -333,7 +334,7 @@ export function cameraFeatures(row) {
     // drawer unable to offer counting on a camera with nothing drawn.
     //
     //   `drawn` is there a shape on this camera? It is the row's SETUP state,
-    //           and the drawer shows "Ready" and "Edit areas" from it.
+    //           and the drawer shows "Ready" and "Edit detection areas" from it.
     //   `on`    is the feature doing anything? For head count that is also
     //           true of a camera counting its WHOLE VIEW -- the detector
     //           counts every track when no zone is configured (head-count
@@ -390,7 +391,7 @@ export function cameraFeatures(row) {
  * came to draw, and the restricted-zone row and the head-count row ask for
  * the same URL. Without this the editor guessed, and guessed counting every
  * time -- see AI_FEATURES above and zone-kind.js. A row with no intent is
- * unchanged, so the gate and counting-area links keep the URLs they had.
+ * unchanged, so the gate and detection-area links keep the URLs they had.
  */
 export function featureSetupPath(feature, row) {
   const base = feature?.setupPath || '';

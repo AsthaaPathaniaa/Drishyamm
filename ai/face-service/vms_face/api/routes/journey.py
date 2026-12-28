@@ -34,8 +34,10 @@ from vms_face.journey import body as jbody
 from vms_face.journey import embed as jembed
 from vms_face.journey import fusion as jfusion
 from vms_face.journey import geo as jgeo
+from vms_face.journey import naming as jnaming
 from vms_face.journey import pdf as jpdf
 from vms_face.journey import query_cache
+from vms_face.journey import runs as jruns
 from vms_face.journey import stitch_jobs
 from vms_face.journey.cluster import collapse, collapse_blocks_with_members, thin_by_time
 from vms_face.journey.contracts import (
@@ -89,6 +91,12 @@ _SERVER_GROUPING_ENABLED = bool(getattr(settings, "journey_server_grouping_enabl
 
 _DEFAULT_GAP_SEC = 300
 _DEFAULT_BLOCK_PAGE_SIZE = 200
+# What ends a stop on GET /map. The same 300 as _DEFAULT_GAP_SEC above and as
+# the browser's PRESENCE_GAP_SEC, and settable on its own because the two
+# answers are reached by different routes: a search can be asked for a
+# different gap per request, the map cannot, so the map's number has to live
+# somewhere an operator can reach. The rule itself is in journey/runs.py.
+_MAP_STOP_GAP_SEC = int(getattr(settings, "journey_map_stop_gap_sec", _DEFAULT_GAP_SEC))
 # Burned-in clock labels (time_label / first_seen_label) must be IST regardless
 # of which container renders them — the stitch worker runs UTC, so a bare
 # .astimezone() rendered those labels 5:30 behind. Pin the display zone.
@@ -221,6 +229,45 @@ async def _latest_person_with_events(
     return row.scalars().first()
 
 
+def _event_columns() -> Any:
+    """The one SELECT both journey lookups read, so they cannot drift apart."""
+    return select(
+        DetectionEvent,
+        Camera.id.label("cam_id"),
+        Camera.code,
+        Camera.name,
+        Camera.location,
+        Camera.zone,
+    ).outerjoin(Camera, Camera.id == DetectionEvent.camera_id)
+
+
+def _latest_first(stmt: Any, *, limit: int) -> Any:
+    """Order newest-first, and only THEN cap.
+
+    This used to order oldest-first and cap, so a person with more events than
+    the cap lost their most RECENT ones. The journey page leads with "last
+    seen", so the single fact it states loudest was the fact the cap threw
+    away: the route stopped at whatever the person was doing 400 records ago,
+    and nothing on the screen said so.
+
+    Capping from the newest end keeps "last seen" true. What goes missing
+    instead is the START of the window, which the page says out loud in its
+    truncation banner and gives the operator a shorter window to fix.
+    """
+    return stmt.order_by(desc(DetectionEvent.occurred_at)).limit(limit)
+
+
+def _oldest_first(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows that survived the cap, read forward in time again.
+
+    Which rows survive and which order they are read in are two different
+    questions. Everything downstream — merging events into stops, the chain
+    the browser draws, the gaps it measures between cameras — walks the
+    journey forward, so the cap's newest-first ordering ends here.
+    """
+    return sorted(events, key=lambda event: event["occurred_at"])
+
+
 async def _events_for_person(
     session: AsyncSession,
     *,
@@ -229,20 +276,15 @@ async def _events_for_person(
     limit: int,
 ) -> list[dict[str, Any]]:
     rows = await session.execute(
-        select(
-            DetectionEvent,
-            Camera.id.label("cam_id"),
-            Camera.code,
-            Camera.name,
-            Camera.location,
-            Camera.zone,
+        _latest_first(
+            _event_columns().where(
+                DetectionEvent.person_id == person_id,
+                DetectionEvent.occurred_at >= since,
+            ),
+            limit=limit,
         )
-        .outerjoin(Camera, Camera.id == DetectionEvent.camera_id)
-        .where(DetectionEvent.person_id == person_id, DetectionEvent.occurred_at >= since)
-        .order_by(DetectionEvent.occurred_at.asc())
-        .limit(limit)
     )
-    return [_event_row(row) for row in rows.all()]
+    return _oldest_first([_event_row(row) for row in rows.all()])
 
 
 async def _events_for_members(
@@ -262,24 +304,16 @@ async def _events_for_members(
         ]
     )
     rows = await session.execute(
-        select(
-            DetectionEvent,
-            Camera.id.label("cam_id"),
-            Camera.code,
-            Camera.name,
-            Camera.location,
-            Camera.zone,
+        _latest_first(
+            _event_columns().where(
+                DetectionEvent.tenant_id == tenant_id,
+                DetectionEvent.occurred_at >= since,
+                member_filter,
+            ),
+            limit=limit,
         )
-        .outerjoin(Camera, Camera.id == DetectionEvent.camera_id)
-        .where(
-            DetectionEvent.tenant_id == tenant_id,
-            DetectionEvent.occurred_at >= since,
-            member_filter,
-        )
-        .order_by(DetectionEvent.occurred_at.asc())
-        .limit(limit)
     )
-    return [_event_row(row) for row in rows.all()]
+    return _oldest_first([_event_row(row) for row in rows.all()])
 
 
 async def _subject_from_events(session: AsyncSession, events: list[dict[str, Any]]) -> Person | None:
@@ -312,43 +346,59 @@ def _event_row(row: Any) -> dict[str, Any]:
     }
 
 
-def _events_to_stops(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    stops: list[dict[str, Any]] = []
-    camera_aliases: dict[str, str] = {}
-    for event in events:
-        camera_id = event["camera_id"]
-        if stops and stops[-1]["camera_id"] == camera_id:
-            stops[-1]["last_seen_at"] = _iso(event["occurred_at"])
-            stops[-1]["event_count"] += 1
-            stops[-1]["duration_sec"] = _duration_sec(stops[-1]["first_seen_at"], stops[-1]["last_seen_at"])
-            stops[-1]["latest_event_id"] = event["event_id"]
-            stops[-1]["latest_kind"] = event["kind"]
-            if event.get("snapshot_uri"):
-                stops[-1]["snapshot_uri"] = event["snapshot_uri"]
-            if event["kind"] == EventKind.ALERT.value:
-                stops[-1]["type"] = "alert"
-            stops[-1]["note"] = _stop_note(stops[-1])
-            continue
+def _events_to_stops(
+    events: list[dict[str, Any]],
+    *,
+    gap_sec: int | float = None,
+    break_gap_sec: int | float = None,
+) -> list[dict[str, Any]]:
+    """The route's frames, as the places the person was.
 
-        label = _camera_label(event, camera_aliases)
-        zone = _area_label(event)
+    The grouping rule itself is `journey/runs.py` -- which camera, how long a
+    gap ends a stop, that an alert is never absorbed into one, and which frame
+    of a run is the picture worth showing. This function is what a run is
+    CALLED: the area, the note, the map point, the shape the browser reads.
+
+    Those were one function until the rule needed a clock in it. A rule with a
+    threshold in it has to be testable without a database, and everything in
+    this module needs FastAPI and SQLAlchemy to import at all.
+    """
+    gap = _MAP_STOP_GAP_SEC if gap_sec is None else gap_sec
+    breaks = _BREAK_GAP_SEC if break_gap_sec is None else break_gap_sec
+
+    stops: list[dict[str, Any]] = []
+    for run in jruns.split_runs(events, gap_sec=gap, alert_kind=EventKind.ALERT.value):
+        opening, closing = run[0], run[-1]
+        camera_id = opening["camera_id"]
         point = _map_point(camera_id, len(stops))
-        kind = event["kind"]
+        kind = opening["kind"]
+        first_seen_at = _iso(opening["occurred_at"])
+        last_seen_at = _iso(closing["occurred_at"])
         stop = {
             "camera_id": camera_id,
-            "camera_code": event.get("camera_code"),
-            "camera_name": event.get("camera_name"),
-            "label": label,
-            "zone": zone,
+            # The monitor id: the one key the gateway can join this stop to a
+            # real camera on. It is a KEY and never a label -- nothing here
+            # puts it in a name field.
+            "camera_code": opening.get("camera_code"),
+            "camera_name": _camera_name(opening),
+            "zone": _area_label(opening),
             "type": "alert" if kind == EventKind.ALERT.value else "start" if not stops else "normal",
-            "first_seen_at": _iso(event["occurred_at"]),
-            "last_seen_at": _iso(event["occurred_at"]),
-            "duration_sec": 0,
-            "event_count": 1,
-            "track_id": event.get("track_id"),
-            "latest_event_id": event.get("event_id"),
-            "latest_kind": kind,
-            "snapshot_uri": event.get("snapshot_uri"),
+            "first_seen_at": first_seen_at,
+            "last_seen_at": last_seen_at,
+            "duration_sec": _duration_sec(first_seen_at, last_seen_at),
+            "event_count": len(run),
+            # Quiet stretches INSIDE this stop. Counted here because the
+            # browser never receives the frames behind a stop, and on a capped
+            # journey it could not count them if it did: a stop that reads
+            # "26 min" with four breaks in it is a person coming and going,
+            # which is different evidence from one who stood still.
+            "break_count": jruns.count_breaks(run, break_gap_sec=breaks),
+            "track_id": opening.get("track_id"),
+            "latest_event_id": closing.get("event_id"),
+            "latest_kind": closing["kind"],
+            # The best frame of the run, not its last one -- see runs.cover().
+            # The last frame of a stay is usually the person leaving it.
+            "snapshot_uri": jruns.best_snapshot(run),
             "x": point["x"],
             "y": point["y"],
         }
@@ -362,7 +412,8 @@ def _stops_to_timeline(stops: list[dict[str, Any]]) -> list[dict[str, Any]]:
         {
             "event_id": stop.get("latest_event_id"),
             "camera_id": stop["camera_id"],
-            "camera": stop["label"],
+            "camera_code": stop.get("camera_code"),
+            "camera_name": stop.get("camera_name"),
             "zone": stop["zone"],
             "track_id": stop.get("track_id"),
             "kind": stop.get("latest_kind"),
@@ -374,6 +425,9 @@ def _stops_to_timeline(stops: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "duration_sec": stop.get("duration_sec", 0),
             "duration_label": _duration_label(int(stop.get("duration_sec") or 0)),
             "event_count": stop.get("event_count", 0),
+            # Carried, not recomputed: the timeline row and the stop it came
+            # from must agree, and only the stop ever saw the frames.
+            "break_count": stop.get("break_count", 0),
             "snapshot_uri": stop.get("snapshot_uri"),
             "note": stop["note"],
         }
@@ -424,49 +478,81 @@ def _subject_payload(subject: Person | None) -> dict[str, Any] | None:
     }
 
 
-def _camera_label(event: dict[str, Any], camera_aliases: dict[str, str]) -> str:
-    camera_id = str(event.get("camera_id") or "")
-    for value in (event.get("camera_name"), event.get("camera_code")):
-        if _is_human_camera_label(value):
-            return str(value).strip()
-    if camera_id not in camera_aliases:
-        camera_aliases[camera_id] = f"Camera {len(camera_aliases) + 1:02d}"
-    return camera_aliases[camera_id]
+def _camera_name(event: dict[str, Any]) -> str | None:
+    """This service's name for a camera, or nothing at all.
+
+    The rule itself is in vms_face/journey/naming.py, shared with the map
+    builder and the PDF report so one camera cannot be named on one screen and
+    not on another.
+
+    This service keeps its own camera table and fills it in itself: when AI is
+    switched on for a monitor, the row is created with the monitor id in BOTH
+    the code and the name column, and the update path never touches the name
+    again. So the name column holds a database id for nearly every camera, and
+    this function used to answer with an invented "Camera 01", "Camera 02",
+    numbered in the order the cameras happened to appear in one response --
+    numbers that were not the operator's camera numbers and changed between
+    journeys of the same person.
+
+    The camera's real name belongs to the VMS, not here, and the gateway puts
+    it on the answer on the way out. So the rules are:
+
+      * a name that is plainly an id is not a name -- answer nothing;
+      * a name that merely repeats the monitor id is the auto-created row
+        showing through -- answer nothing;
+      * nothing is NEVER replaced with a placeholder, a number or the id, as
+        each of those reads as a fact and none of them is one.
+
+    Answering nothing is what lets the screen say "Unnamed camera" instead of
+    printing a key, and what makes the gateway's name the only name shown.
+    """
+    return jnaming.human_camera_name(event.get("camera_name"), event.get("camera_code"))
 
 
-def _area_label(event: dict[str, Any]) -> str:
+def _area_label(event: dict[str, Any]) -> str | None:
+    """The area a camera is in, or nothing at all when nobody has set one.
+
+    This used to return the words "Area not mapped" so the screen always had
+    something to print. That made a missing setting look like a value, and the
+    browser groups a journey BY this field: every camera with no area shared
+    one key, so two cameras watching two different doors collapsed into a
+    single stop named after a place that does not exist, and the time at both
+    was added up under it.
+
+    None is the honest answer, and the one the browser is already built for --
+    `clusterKeyOf` falls back to grouping by CAMERA when the area is missing,
+    which it could never reach while this returned a string. A camera with no
+    area now reads as that camera, which is a fact we have.
+    """
     for value in (event.get("zone"), event.get("location")):
         if value is not None and str(value).strip():
             return str(value).strip()
-    return "Area not mapped"
+    return None
 
 
 def _stop_note(stop: dict[str, Any]) -> str:
-    camera = stop.get("label") or "this camera"
-    area = stop.get("zone") or "this area"
+    """One sentence about this stop, naming NO camera.
+
+    It used to read "Seen 3 times at Camera 01", where "Camera 01" was a number
+    this service invented for the length of one response. The sentence is drawn
+    directly under the stop's own heading, which already carries the camera's
+    real name once the gateway has resolved it, so naming it here said it twice
+    -- and said it wrong, because this service does not know the name.
+
+    The area is the camera's own configured zone, which this service does own,
+    so it stays where it is set and the sentence simply drops it where it is
+    not.
+    """
+    area = stop.get("zone")
     count = int(stop.get("event_count") or 0)
     duration = _duration_label(int(stop.get("duration_sec") or 0))
     if stop.get("type") == "alert":
-        return f"Needs review at {camera} in {area}"
+        return f"Needs review in {area}" if area else "Needs review"
     if count <= 1:
-        return f"Seen once at {camera}"
+        return "Seen once"
     if duration == "0 sec":
-        return f"Seen {count} times at {camera}"
-    return f"Seen {count} times at {camera} over {duration}"
-
-
-def _is_human_camera_label(value: Any) -> bool:
-    if value is None:
-        return False
-    text = str(value).strip()
-    if not text:
-        return False
-    compact = text.replace("-", "").replace("_", "")
-    if len(compact) >= 16 and all(ch in "0123456789abcdefABCDEF" for ch in compact):
-        return False
-    if text.lower() in {"unknown", "none", "null"}:
-        return False
-    return True
+        return f"Seen {count} times"
+    return f"Seen {count} times over {duration}"
 
 
 def _map_point(camera_id: str, index: int) -> dict[str, int]:
@@ -504,7 +590,11 @@ def _duration_label(seconds: int) -> str:
 
 def _relative_time(value: str | dt.datetime | None) -> str:
     if value is None:
-        return "No sightings"
+        # Not "No sightings": the journey page counts in stops and camera
+        # records, and a third word for the same idea is what made two true
+        # numbers on that page read as a contradiction. This label stands in
+        # for a TIME, so it says there is no time rather than naming a unit.
+        return "Never seen"
     if isinstance(value, str):
         try:
             parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))

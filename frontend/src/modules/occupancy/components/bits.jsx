@@ -158,7 +158,9 @@ export function GateActivityMatrix({ zones, onConfigure }) {
                   </p>
                   <p className="mt-0.5 flex items-center gap-1.5 break-words pl-5 text-[10px] text-fg-subtle">
                     <GateGlyph className="h-[11px] w-5 shrink-0 text-fg-subtle" direction={z.direction} line={z.line} />
-                    <span className="min-w-0">{z.area} · {describeLine(z.line)} · arrow side is IN</span>
+                    <span className="min-w-0">
+                      {z.site ? `${z.site} · ` : ''}{describeLine(z.line)} · arrow side is IN
+                    </span>
                   </p>
                 </td>
                 {z.status && !z.status.counting ? (
@@ -400,7 +402,19 @@ export function ZoneHeadcountTable({ zones, selectedId, onSelect, onConfigure })
                       <span className="min-w-0 break-words">{z.label}</span>
                     </p>
                     <p className="mt-0.5 flex flex-wrap items-center gap-x-1 break-words pl-5 text-[10px] leading-snug text-fg-subtle">
-                      <span className={`inline-block h-1.5 w-1.5 rounded-full ${z.offline ? 'bg-danger' : 'bg-success'}`} title={z.offline ? 'Camera offline' : 'Camera live'} />
+                      {/* Three states, not two. A room whose feed is between
+                          sessions used to light this dot green beside a chip
+                          reading "Reconnecting", because the dot asked whether
+                          the camera was DARK and the chip asked whether the
+                          number was CURRENT. Amber is that gap, named. */}
+                      <span
+                        className={`inline-block h-1.5 w-1.5 rounded-full ${
+                          z.offline ? 'bg-danger' : z.counting === false ? 'bg-warning' : 'bg-success'}`}
+                        title={
+                          z.offline ? 'Camera offline'
+                            : z.counting === false ? 'Reconnecting — the number is the last one counted'
+                              : 'Camera live'}
+                      />
                       {z.floor || 'Unassigned'}
                       {z.cameras.length && z.cameras.join(', ') !== z.label ? ` · ${z.cameras.join(', ')}` : ''}
                       {z.profile ? ` · ${z.profile}` : ''}

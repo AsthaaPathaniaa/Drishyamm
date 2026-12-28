@@ -104,7 +104,12 @@ const TYPE_LABEL = {
   ai_events:       'AI Event Report',
   face:            'Face Detection Report',
   occupancy:       'Crowd & Occupancy Report',
-  restricted_area: 'Restricted Area Report',
+  // The TITLE printed on the report, kept in step with the hub card
+  // (frontend report-vocabulary.js). The key is the stored type and does not
+  // move; only the words change, because "area" in this product means the
+  // occupancy unit on Camera setup and this report is about no-entry
+  // detection areas drawn on a camera's picture.
+  restricted_area: 'No-entry Report',
   camera_health:   'Camera Health Report',
   recording:       'Recording Report',
   incident:        'Incident Report',

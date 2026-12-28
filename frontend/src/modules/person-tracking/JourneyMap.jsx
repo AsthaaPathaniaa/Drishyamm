@@ -2,18 +2,22 @@
  * Journey Map — one person's route, as a topological flow.
  *
  * The 2D floor plan this page used to draw is gone. It answered "where on the
- * site" at the cost of everything else: a 400-sighting journey put 400 pins on
+ * site" at the cost of everything else: a 400-record journey put 400 pins on
  * one plan, and the two facts an investigator actually reads — the GAPS in
  * coverage and the VIOLATIONS — were invisible under the pile.
  *
- * What replaces it is a chain. Contiguous sightings through one zone collapse
- * into a single card, so 400 sightings become a few dozen; the connector
+ * What replaces it is a chain. Contiguous stops through one zone collapse
+ * into a single card, so hundreds of stops become a few dozen; the connector
  * between two cards goes dashed and carries a duration when the feed had a
  * hole; and a policy violation is never swallowed by a cluster at any zoom.
  *
+ * Every number on this screen counts one of three things, and each has one
+ * word of its own: CAMERA RECORDS (what the service caps), STOPS (what the
+ * page lists) and CLIPS (what the player plays). See `journey-model.js`.
+ *
  * All the derivation lives in `journey/journey-model.js`, which imports no
  * React and is covered by `npm test`. The Route Flow card is `<RoutePlayer>`:
- * it plays the sightings back as footage, clip after clip, and drives the same
+ * it plays the route back as footage, one clip per stop, and drives the same
  * `t` / `node` URL state the timeline and Route History read.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -22,6 +26,7 @@ import {
   AlertTriangle,
   Camera,
   Clock3,
+  CalendarClock,
   Hourglass,
   Download,
   Lock,
@@ -39,18 +44,22 @@ import {
 import { PageIcon } from '@/core/layout/OperationsPage';
 import { FAILURE, aiFailure } from '@/core/services/ai-failure';
 import { aiService } from '@/core/services/ai';
+import { cameraNameFor, playbackHref, resolveCamera } from './camera-ref';
 import RoutePlayer from './journey/RoutePlayer';
 import TimeScrubber from './journey/TimeScrubber';
 import RouteHistoryPanel from './journey/RouteHistoryPanel';
 import {
-  ORDER, buildNodes, buildTimeAxis, filterHistory, isTruncated, terminalNodes,
+  ORDER, buildNodes, buildTimeAxis, describeTruncation, filterHistory, isTruncated, terminalNodes,
 } from './journey/journey-model';
+import {
+  DEFAULT_WINDOW_HOURS, WINDOW_CHOICES, narrowerWindow, parseWindowHours, windowLabel,
+} from './journey/journey-window';
 import { EMPTY_JOURNEY, normalizeJourney } from './journey/journey-payload';
 
-// The event cap we ask /journey/map for, and the one signal that a journey came
-// back incomplete. The service keeps the OLDEST `limit` events, so a response
-// that filled the cap is missing its most RECENT sightings — which is exactly
-// the end this page leads with. See the banner below, and isTruncated().
+// The cap we ask /journey/map for, counted in CAMERA RECORDS — raw detections,
+// not the stops this page lists. The service now orders newest-first before
+// applying it, so a response that filled the cap is missing the START of the
+// window, and "last seen" is true whatever happens. See the banner below.
 const EVENT_LIMIT = 400;
 
 const ORDER_KEY = 'journey-history-order';
@@ -104,6 +113,11 @@ export default function JourneyMap() {
   const [speed, setSpeed] = useState(1);
   const [step, setStep] = useState(null);
 
+  // How far back to look. In the URL beside `t` and `node`, because it
+  // changes WHICH journey is on screen: a link to a 24-hour window must open
+  // that window, not a week of it with the colleague's stop somewhere inside.
+  const windowHours = parseWindowHours(params.get('hours'));
+
   const personId = params.get('person_id') || '';
   const cameraId = params.get('camera_id') || '';
   const trackId = params.get('track_id') || '';
@@ -123,6 +137,17 @@ export default function JourneyMap() {
 
   const setCursor = useCallback((ms) => patchParams({ t: ms == null ? null : Math.round(ms) }), [patchParams]);
   const setSelected = useCallback((id) => patchParams({ node: id }), [patchParams]);
+  // Changing the window changes WHICH journey is on screen, so the cursor and
+  // the selected card are cleared with it: a moment from a week ago points at
+  // a stop that a 24-hour journey does not contain, and a selection the list
+  // cannot show is a dead highlight. The default window stays out of the URL
+  // so an ordinary journey link is still the short one.
+  const setWindow = useCallback((hours) => patchParams({
+    hours: hours === DEFAULT_WINDOW_HOURS ? null : hours,
+    t: null,
+    node: null,
+  }), [patchParams]);
+
   // The player moves the clock and the selection as footage plays. Only the
   // keys it passes are touched, so a cursor write never clears the node.
   const syncPlayback = useCallback(({ t, node } = {}) => {
@@ -158,7 +183,7 @@ export default function JourneyMap() {
             ...(personId ? { person_id: personId } : {}),
             ...(cameraId && trackId ? { camera_id: cameraId, track_id: trackId } : {}),
             ...(!personId && query ? { q: query } : {}),
-            since_hours: 168,
+            since_hours: windowHours,
             limit: EVENT_LIMIT,
           },
           { signal: controller.signal },
@@ -178,7 +203,7 @@ export default function JourneyMap() {
     }
     loadJourney();
     return () => controller.abort();
-  }, [personId, cameraId, trackId, query]);
+  }, [personId, cameraId, trackId, query, windowHours]);
 
   const subject = payload.subject;
   const stops = useMemo(() => payload.stops || [], [payload.stops]);
@@ -198,7 +223,7 @@ export default function JourneyMap() {
 
   // Derived, never stored. Clustering runs on the filtered stops so a floor
   // filter re-clusters rather than punching holes in cards drawn from all of
-  // them -- a card that says "12 sightings" must contain twelve visible ones.
+  // them -- a card that says "12 stops" must contain twelve visible ones.
   const nodes = useMemo(() => buildNodes(visibleStops), [visibleStops]);
   const axis = useMemo(() => buildTimeAxis(nodes), [nodes]);
 
@@ -222,16 +247,27 @@ export default function JourneyMap() {
     patchParams({ t: Math.round(node.firstSeenMs), node: node.id });
   }, [historyFilter, patchParams]);
 
-  // The service filled the event cap, so the newest sightings were dropped and
-  // the top card is not necessarily the latest one. Say so, rather than letting
-  // a newest-first list present a partial route as a whole one.
+  // The service filled the record cap, so the journey on screen is part of a
+  // longer one. Which part is missing follows the service's ordering, so the
+  // wording comes from the model rather than being typed here — see
+  // describeTruncation(). `narrower` is the control the banner offers: the
+  // next shorter window, or nothing at all when there is no shorter one.
   const truncated = isTruncated(payload, EVENT_LIMIT);
+  const truncation = describeTruncation(EVENT_LIMIT);
+  const narrower = narrowerWindow(windowHours);
 
   const latestStop = stops[stops.length - 1] || null;
   const hasJourney = stops.length > 0;
-  const liveMonitor = latestStop?.camera_code || latestStop?.monitor_id || '';
-  const playbackMonitor = liveMonitor;
+  // Both header buttons open the LAST stop's camera, so both read one resolved
+  // reference rather than reaching for a key of their own — see
+  // `camera-ref.js`. The last stop of a journey can be on a camera that was
+  // since deleted, or can carry two disagreeing keys; either way there is no
+  // camera this page can name AND open, and the buttons render in their
+  // disabled state, which the page already draws and labels.
+  const latestRef = resolveCamera(latestStop);
+  const liveMonitor = latestRef.monitorId || '';
   const playbackTime = latestStop?.first_seen_at || latestStop?.last_seen_at || '';
+  const playbackTo = playbackHref(latestRef, playbackTime);
 
   // Derived from the same stops the chain renders, so the headline range can
   // never disagree with the first and last card.
@@ -305,8 +341,8 @@ export default function JourneyMap() {
                 )}
               </div>
               <p className="mt-1 hidden max-w-[68ch] text-small text-fg-muted lg:block">
-                Replay where one person went, camera by camera. Sightings through one zone collapse
-                into a single stop; a dashed link means the cameras lost them.
+                Replay where one person went, camera by camera. Stops through one zone collapse
+                into a single card; a dashed link means the cameras lost them.
               </p>
             </div>
           </div>
@@ -321,6 +357,23 @@ export default function JourneyMap() {
                 value={search}
               />
             </form>
+            {/* How far back the journey looks. A real control rather than a
+                constant, because it is the only lever that changes how many
+                camera records the service has to return — which is what the
+                truncation banner below is about. */}
+            <label className="relative inline-flex h-9 shrink-0 items-center" title="How far back this journey looks">
+              <CalendarClock className="pointer-events-none absolute left-2.5 h-4 w-4 text-fg-subtle" />
+              <select
+                aria-label="Time window"
+                className="h-9 appearance-none rounded-lg border border-line bg-surface pl-8 pr-2.5 text-control font-medium leading-normal text-fg-secondary outline-none transition hover:bg-surface-sunken focus:border-brand-line focus:ring-4 focus:ring-brand-line"
+                onChange={(event) => setWindow(Number(event.target.value))}
+                value={windowHours}
+              >
+                {WINDOW_CHOICES.map((choice) => (
+                  <option key={choice.hours} value={choice.hours}>{choice.label}</option>
+                ))}
+              </select>
+            </label>
             <button className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-control font-medium leading-normal text-fg-secondary transition hover:bg-surface-sunken sm:px-3" title="Share" type="button">
               <Share2 className="h-4 w-4" />
               <span className="hidden sm:inline">Share</span>
@@ -332,7 +385,7 @@ export default function JourneyMap() {
             {liveMonitor ? (
               <Link
                 className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-brand px-2.5 text-control font-medium leading-normal text-white shadow-sm transition hover:bg-brand-hover sm:px-3"
-                title="Open the last seen camera in Live View"
+                title={`Open ${cameraNameFor(latestRef)} in Live View`}
                 to={`/live?monitor=${encodeURIComponent(liveMonitor)}`}
               >
                 <Radio className="h-4 w-4" />
@@ -377,18 +430,23 @@ export default function JourneyMap() {
             </div>
             <div className="flex shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface-muted px-2.5 py-1 text-xs font-medium leading-normal text-fg-secondary">
               <Camera className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-              <span className="whitespace-nowrap">{stops.length} sighting{stops.length === 1 ? '' : 's'}</span>
+              {/* STOPS — camera visits, after the service merged consecutive
+                  records on one camera. The banner below counts the records
+                  themselves, which is a bigger number of a different thing;
+                  calling both "sightings" is what made the two read as a
+                  contradiction. */}
+              <span className="whitespace-nowrap">{stops.length} stop{stops.length === 1 ? '' : 's'}</span>
             </div>
             <div className="flex shrink-0 items-center gap-1.5 rounded-md border border-brand-line bg-brand-soft px-2.5 py-1 text-xs font-medium leading-normal text-brand-ink">
               <Hourglass className="h-3.5 w-3.5 shrink-0 text-brand" />
               <span className="whitespace-nowrap tabular-nums">{totalLabel} total</span>
             </div>
 
-            {playbackMonitor ? (
+            {playbackTo ? (
               <Link
                 className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface px-3 text-control font-medium leading-normal text-fg-secondary transition hover:bg-surface-sunken"
-                title="Open recorded video around this time"
-                to={`/playback?monitor=${encodeURIComponent(playbackMonitor)}${playbackTime ? `&t=${encodeURIComponent(playbackTime)}` : ''}`}
+                title={`Open recorded video from ${cameraNameFor(latestRef)} around this time`}
+                to={playbackTo}
               >
                 <Play className="h-4 w-4" />
                 Playback
@@ -403,12 +461,13 @@ export default function JourneyMap() {
         </section>
 
         {/* ── Truncation notice ──────────────────────────────────────────
-             The service caps at EVENT_LIMIT events and keeps the OLDEST ones,
-             so a journey that filled the cap is missing its most recent
-             sightings. That matters more now the list leads with the newest
-             card: without this line, a partial route reads as a complete one
-             and "last seen" reads as the truth. Remove once /journey/map
-             orders newest-first before applying the limit. */}
+             The service caps at EVENT_LIMIT CAMERA RECORDS and keeps the
+             newest, so a journey that filled the cap starts later than the
+             person did. Without this line a partial route reads as a complete
+             one. The sentence comes from describeTruncation() so it cannot
+             drift from the service's ordering, and the button beside it is
+             the only thing that changes the outcome: fewer records in the
+             window means a window that fits. */}
         {error ? (
           <div
             className={`flex shrink-0 items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-snug ${
@@ -432,15 +491,25 @@ export default function JourneyMap() {
 
         {truncated ? (
           <div
-            className="flex shrink-0 items-start gap-2 rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-xs leading-snug text-warning-ink"
+            className="flex shrink-0 flex-wrap items-start gap-2 rounded-lg border border-warning-line bg-warning-soft px-3 py-2 text-xs leading-snug text-warning-ink"
             role="status"
           >
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>
-              <strong className="font-semibold">Showing the earliest {EVENT_LIMIT} sightings.</strong>{' '}
-              This journey reached the service limit, which keeps the oldest events — later
-              sightings were not loaded, so the most recent stop below may not be the latest one.
+            <span className="min-w-0 flex-1">
+              <strong className="font-semibold">{truncation.headline}</strong>{' '}
+              {truncation.detail}{' '}
+              {narrower ? truncation.advice : 'This is already the shortest window, so the cap cannot be cleared from this page.'}
             </span>
+            {narrower ? (
+              <button
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning-line bg-surface px-2.5 text-[11px] font-semibold text-warning-ink transition hover:bg-warning-soft"
+                onClick={() => setWindow(narrower.hours)}
+                type="button"
+              >
+                <CalendarClock className="h-3.5 w-3.5" />
+                Narrow to {narrower.short}
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -456,6 +525,13 @@ export default function JourneyMap() {
                 starts the player clean instead of mid-clip on a stale list. */}
             <RoutePlayer
               cursorMs={cursorMs}
+              /* A control that can empty the page has to say so. Narrowed to
+                 an hour, a person with nothing in that hour gets a blank
+                 route, and "no stops" alone reads as "never seen" rather than
+                 "not in the window you just chose". */
+              emptyNote={windowHours === DEFAULT_WINDOW_HOURS
+                ? null
+                : `Nothing was seen in the ${windowLabel(windowHours).replace('Last ', 'last ')}. Widen the window to look further back.`}
               floor={floor}
               floors={floors}
               key={`${floor}:${nodes.length}:${nodes[0]?.id || ''}:${nodes[nodes.length - 1]?.id || ''}`}

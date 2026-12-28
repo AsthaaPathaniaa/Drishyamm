@@ -36,7 +36,7 @@ const ORANGE = '#F7983A';
 //
 // What earns a slot is a VERB, not a feature area: watch now, watch the wall,
 // go back in time, find someone. Feature areas — Known people, People count,
-// No-entry areas, Number plates, Staff activity, Reports — stay in the sidebar
+// No-entry alerts, Number plates, Staff activity, Reports — stay in the sidebar
 // where they are browsed, not launched.
 //
 // Nothing here duplicates the metric cards below, which are already links:

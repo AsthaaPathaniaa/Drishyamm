@@ -53,7 +53,27 @@ Dashboard: **http://localhost:8000/**
 | `GET /count` | `{counts: {id: {heads: n}}, totals, streams_online, streams_total}` |
 | `GET /streams` · `GET /count/{id}` | per-stream snapshot |
 | `GET /video/{id}` · `GET /snapshot/{id}` | live MJPEG · single JPEG |
-| `GET /health` | status, device, uptime |
+| `GET /health` | status, device, uptime, the stream caps, and `deferred` |
+
+`GET /health` is also the service's answer to **"why is a camera I switched on
+not counting?"**. Besides `max_streams` and `max_streams_per_host` it carries
+`deferred`: one entry per enabled camera a cap is holding back.
+
+```json
+"deferred": [
+  {"monitorId": "cam_9", "name": "Gate", "reason": "recorder-cap",
+   "cap": "max_streams_per_host", "capValue": 4, "host": "10.0.0.5"}
+]
+```
+
+`reason` is `service-cap` (our own `max_streams`) or `recorder-cap` (that
+NVR's `max_streams_per_host`). The VMS turns each into a sentence on the Head
+Count page. **An empty list and a missing field mean different things**: empty
+is "nothing is held back", missing is an older service with no opinion, and
+the page falls back to guessing from the counts only for the second.
+
+Only a *successful* camera poll rewrites it, so a backend outage leaves the
+last answer standing — exactly as it leaves the running workers standing.
 
 ## Test / deploy
 ```bash

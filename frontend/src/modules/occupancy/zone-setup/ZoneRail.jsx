@@ -36,6 +36,26 @@
  *            thing has one. Rare, destructive, and it should not sit under
  *            the pointer on every row of a list.
  *
+ * PAUSING is in the same menu as deleting, and is the reason that menu stopped
+ * holding one item. A restricted zone could be live or deleted and nothing in
+ * between, so operators deleted a zone to stop it alarming and drew it again
+ * afterwards -- boundary, capacity, allow-list and schedule retyped, and the
+ * breaches of the zone they removed attached to nothing. The pause existed on
+ * every layer but this one. It sits above a separator from Delete, because a
+ * reversible action and an irreversible one should not be adjacent targets.
+ *
+ * A PAUSED ZONE SAYS SO ON ITS ROW, in both groupings, and does not keep its
+ * green tick. The menu is where the state is changed; the row is where it is
+ * read, and a zone that is not guarding must not look like one that is.
+ *
+ * It says it TWICE here and not three times. The subtitle carries the word
+ * (zone-rows' `subtitle`, ahead of the mode) and the diagnosis line carries
+ * the sentence and the control. A third copy as an eyebrow beside the name --
+ * which this rail briefly had, next to "No entry" -- was dropped: the two
+ * that remain are at different distances and do different work, and a badge
+ * saying the same word two lines above the sentence is noise on the row that
+ * can least afford it.
+ *
  * The two remove menus say different words on purpose. A zone is deleted; a
  * gate is only STOPPED, because the footfall service stores a gate as
  * `enabled` on a camera and has no delete. Switching it off does remove it
@@ -81,8 +101,8 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Camera, CameraOff, CheckCircle2, ChevronRight, Circle, DoorOpen, Ellipsis, Layers, Lock, MapPin,
-  Plus, Search, TriangleAlert, Trash2, Video, Wrench,
+  Camera, CameraOff, CheckCircle2, ChevronRight, Circle, CirclePause, DoorOpen, Ellipsis, Layers,
+  Lock, MapPin, Pause, Play, Plus, Search, TriangleAlert, Trash2, Video, Wrench,
 } from 'lucide-react';
 import { Button } from '@/core/ui/button';
 import { EmptyState, LoadingState } from '@/core/ui/states';
@@ -96,6 +116,9 @@ import { useAuthStore } from '@/core/store/authStore';
 import { nfmt } from '../occupancy-data';
 import { colorsOnCamera, zonesOnCamera } from '../zone-model';
 import { accessStepPath, zoneRows } from './zone-rows';
+// Live or paused. The same function the save path and the "By zone" rows ask,
+// so a row cannot say Paused over a menu offering Pause.
+import { isPaused, pauseApplies } from './zone-pause';
 
 const MODES = [
   { id: 'camera', label: 'By camera', Icon: Video },
@@ -114,6 +137,11 @@ const MENU_BTN = 'absolute rounded-md p-1 text-fg-muted transition hover:bg-surf
 export default function ZoneRail({
   mode, onMode, cameras, zones, saved, regionZones, gates = {}, pendingId = null,
   activeZoneId, activeCam, activeGate, onPick, onAddZone, onDeleteZone, onPickGate, onStopGate, ready,
+  // Pause or resume one STORED zone: `({ id, name, paused })`, where `paused`
+  // is what it is now, not what it should become. The page owns the call,
+  // because it is the page that holds the zones and has somewhere to print
+  // what the server said about it.
+  onTogglePause,
   // monitorId -> `GET /ai/cameras` row. Optional, and null means "diagnose
   // nothing": a rail rendered before the registry loads must not claim a zone
   // is broken, so every row's `blocked` stays null until this arrives.
@@ -208,6 +236,7 @@ export default function ZoneRail({
             onPick={onPick}
             onPickGate={onPickGate}
             onStopGate={onStopGate}
+            onTogglePause={onTogglePause}
             pendingId={pendingId}
             query={q}
             saved={saved}
@@ -222,6 +251,7 @@ export default function ZoneRail({
               onDeleteZone={onDeleteZone}
               onMode={onMode}
               onPick={onPick}
+              onTogglePause={onTogglePause}
               pendingId={pendingId}
               query={q}
               regionZones={regionZones}
@@ -250,7 +280,7 @@ export default function ZoneRail({
 
 function CameraTree({
   cameras, zones, saved, gates, activeZoneId, activeCam, activeGate, pendingId,
-  onPick, onAddZone, onDeleteZone, onPickGate, onStopGate, query,
+  onPick, onAddZone, onDeleteZone, onPickGate, onStopGate, onTogglePause, query,
 }) {
   // Folded by default: the camera being edited is opened for the operator,
   // and whatever else they open stays open while they work.
@@ -347,6 +377,15 @@ function CameraTree({
                   // delete on it would appear to do nothing -- the row would
                   // still be there on the next render.
                   const removable = isSaved || z.id === pendingId;
+                  // Only a STORED zone that ALARMS can be paused: pausing is
+                  // a write to a server row, and a zone that has never been
+                  // saved has none -- while on a counting area the flag
+                  // changes nothing anyone can see (zone-pause.js
+                  // `pauseApplies`). The same two conditions decide the word
+                  // on the row and the item in its menu, so they cannot
+                  // disagree.
+                  const canPause = isSaved && pauseApplies(z);
+                  const paused = canPause && isPaused(z);
                   return (
                     <li key={z.id}>
                       <div className="relative flex items-start">
@@ -362,6 +401,11 @@ function CameraTree({
                               {label}
                             </span>
                             <span className="block text-small text-fg-subtle">
+                              {/* FIRST, before the capacity. It is the fact
+                                  that changes what every other fact on this
+                                  row means: a limit on a zone nothing is
+                                  guarding is a number in waiting. */}
+                              {paused ? <span className="font-semibold text-warning-ink">Paused · </span> : null}
                               {isSaved ? (Number(z.maxCapacity) > 0 ? `cap ${nfmt(z.maxCapacity)}` : 'no limit') : 'not saved yet'}
                               {z.cameras.length > 1 ? ` · spans ${z.cameras.length} cams` : ''}
                             </span>
@@ -372,6 +416,10 @@ function CameraTree({
                             className="right-0.5 top-1"
                             name={label}
                             onDelete={() => onDeleteZone({ id: z.id, name: z.name, cameras: z.cameras })}
+                            onTogglePause={canPause && onTogglePause
+                              ? () => onTogglePause({ id: z.id, name: label, paused })
+                              : null}
+                            paused={paused}
                             unsaved={!isSaved}
                           />
                         ) : null}
@@ -456,16 +504,30 @@ function CameraTree({
 }
 
 /**
- * The per-row ... menu. One destructive item today, but a menu rather than a
- * bare bin icon: a bin sitting on every row of a list is a mis-click waiting
- * to happen, and the menu is where "rename" and "duplicate" will go without
- * the row growing a second icon each time.
+ * The per-row ... menu: stop this zone, or remove it. A menu rather than two
+ * bare icons -- icons sitting on every row of a list are mis-clicks waiting to
+ * happen -- and it is where "rename" and "duplicate" will go without the row
+ * growing an icon each time.
  *
  * `unsaved` changes the word, not the action -- discarding a draft and
  * deleting a stored zone go through the same call, and the confirm spells out
  * which one is happening.
+ *
+ * THE PAUSE ITEM IS ABSENT, NOT DISABLED, when there is nothing to pause: a
+ * draft has no row on the server to switch off, and a disabled item that never
+ * explains itself is the dead control this page has spent the branch removing.
+ * A separator sits between it and Delete so the reversible action and the
+ * irreversible one are not neighbouring targets.
+ *
+ * NO CONFIRM on the pause, and that is the one asymmetry here worth saying out
+ * loud. Delete and Stop counting ask first because neither can be taken back
+ * from this menu; pause is undone by the item that replaces it, in the same
+ * place, with one click. What a confirm would have bought -- that the operator
+ * knows the room is no longer watched -- is bought instead by the row saying
+ * Paused for as long as it is true, which a dialog they clicked through would
+ * not have done.
  */
-function ZoneRowMenu({ name, onDelete, unsaved, className }) {
+function ZoneRowMenu({ name, onDelete, onTogglePause, paused, unsaved, className }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -483,6 +545,20 @@ function ZoneRowMenu({ name, onDelete, unsaved, className }) {
           {name}
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
+        {onTogglePause ? (
+          <>
+            {/* The operator's words for it, not the column's. `enabled` is
+                what the row is called in the database; what they are doing is
+                standing a guard down and putting it back. */}
+            <DropdownMenuItem onSelect={onTogglePause}>
+              {paused
+                ? <Play className="h-3.5 w-3.5" strokeWidth={2.25} />
+                : <Pause className="h-3.5 w-3.5" strokeWidth={2.25} />}
+              <span className="text-body">{paused ? 'Resume' : 'Pause this zone'}</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
         <DropdownMenuItem onSelect={onDelete} variant="destructive">
           <Trash2 className="h-3.5 w-3.5" strokeWidth={2.25} />
           <span className="text-body">{unsaved ? 'Discard zone' : 'Delete zone'}</span>
@@ -547,8 +623,8 @@ function CreateAction({ icon: Icon, onClick, children }) {
 // ── By zone ─────────────────────────────────────────────────────────────────
 
 function ZoneList({
-  regionZones, zones, saved, activeZoneId, pendingId, onPick, onDeleteZone, onMode, query,
-  camByMonitor, guardIntent = null,
+  regionZones, zones, saved, activeZoneId, pendingId, onPick, onDeleteZone, onTogglePause, onMode,
+  query, camByMonitor, guardIntent = null,
 }) {
   // The plan is read HERE rather than threaded down from the page, because
   // this list is the only thing in the rail that asks about it -- and `has`
@@ -632,13 +708,22 @@ function ZoneList({
                     is wrong with the zone, the account simply does not
                     include the feature, and a fault marker would blame the
                     operator for something no setup step fixes. */}
+                {/* PAUSED sits between the faults and the tick, and takes
+                    the tick away. A paused zone is not broken -- nobody needs
+                    to fix it -- but it is not done either: it is set up and
+                    switched off, and a green tick over a room nothing is
+                    watching is the same lie as leaving the row out. It ranks
+                    BELOW the two faults because a zone whose camera has no
+                    detector has a problem that outlives the pause. */}
                 {z.broken
                   ? <TriangleAlert className="mt-px h-3.5 w-3.5 shrink-0 text-warning-ink" strokeWidth={2.25} />
                   : fixable
                     ? <Wrench className="mt-px h-3.5 w-3.5 shrink-0 text-warning-ink" strokeWidth={2.25} />
-                    : z.configured
-                      ? <CheckCircle2 className="mt-px h-3.5 w-3.5 shrink-0 text-success" strokeWidth={2.25} />
-                      : <Circle className="mt-px h-3.5 w-3.5 shrink-0 text-fg-disabled" strokeWidth={2} />}
+                    : z.paused
+                      ? <CirclePause className="mt-px h-3.5 w-3.5 shrink-0 text-warning-ink" strokeWidth={2.25} />
+                      : z.configured
+                        ? <CheckCircle2 className="mt-px h-3.5 w-3.5 shrink-0 text-success" strokeWidth={2.25} />
+                        : <Circle className="mt-px h-3.5 w-3.5 shrink-0 text-fg-disabled" strokeWidth={2} />}
                 <span className="min-w-0 flex-1">
                   <span className={`block break-words text-heading font-semibold leading-snug ${on ? 'text-brand-ink' : 'text-fg'}`}>
                     {z.label}
@@ -691,6 +776,28 @@ function ZoneList({
                     >
                       Fix
                     </Link>
+                  ) : z.blocked.code === 'paused' ? (
+                    /* THE ONE REASON WHOSE FIX IS NOT A LINK. No page resumes
+                       a zone -- Camera Setup holds detectors and the rules
+                       drawer holds the access mode -- so the control itself
+                       goes here, in the place the link would have been. That
+                       is c6e41d4's rule at its strongest: not a link to the
+                       switch, the switch.
+
+                       It carries the same weight as a Fix link on purpose.
+                       The sentence beside it says the zone is not guarding,
+                       and the thing that ends that should not be quieter than
+                       the thing that opens a settings page. */
+                    onTogglePause ? (
+                      <button
+                        className="font-semibold text-brand hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                        onClick={() => onTogglePause({ id: z.id, name: z.label || 'Unnamed zone', paused: true })}
+                        title="Start guarding this zone again"
+                        type="button"
+                      >
+                        Resume
+                      </button>
+                    ) : null
                   ) : z.blocked.zoneId ? (
                     <Link
                       className="font-semibold text-brand hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
@@ -707,6 +814,10 @@ function ZoneList({
                   className="right-1 top-1.5"
                   name={z.label || 'Unnamed zone'}
                   onDelete={() => onDeleteZone({ id: z.id, name: z.label, cameras: z.cameras })}
+                  onTogglePause={saved[z.id] && onTogglePause && pauseApplies(saved[z.id])
+                    ? () => onTogglePause({ id: z.id, name: z.label || 'Unnamed zone', paused: z.paused })
+                    : null}
+                  paused={z.paused}
                   unsaved={!saved[z.id]}
                 />
               ) : null}

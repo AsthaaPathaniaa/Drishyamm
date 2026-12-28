@@ -355,7 +355,7 @@ export default function App() {
           Occupancy redirects that slug (and the older ?tab=analytics) here. */}
       <Route path="/occupancy/usage-trends" element={<ProtectedRoute>{wrap(<UsageTrends />)}</ProtectedRoute>} />
       <Route path="/occupancy/zone-setup" element={<ProtectedRoute>{wrap(<ZoneSetup />)}</ProtectedRoute>} />
-      {/* No-entry areas. The Event Log IS this page: one table, in a mode that
+      {/* No-entry alerts. The Event Log IS this page: one table, in a mode that
           shows restricted-zone entries only (see EventLog's `mode`). The old
           ZoneBreaches page read the same 200-row feed and mixed unrecognised
           faces in with real intrusions. The path and its restricted_zone gate

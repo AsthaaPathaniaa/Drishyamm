@@ -96,6 +96,19 @@ export function StepTitle({ n, text }) {
   );
 }
 
+/**
+ * The page header.
+ *
+ * The heading an operator arrives at has to be the row they clicked. The nav
+ * row is "Detection areas" -- a shape on a camera's PICTURE, which is what
+ * this page draws -- and it used to land on "Zone Setup & Behavior
+ * Configuration", a different noun in a different register, with nothing on
+ * the page saying the two were the same thing.
+ *
+ * The description introduces the word the rest of this page still uses for
+ * one named shape, "zone", rather than leaving the operator to work out that
+ * the rail is listing the thing they came here to draw.
+ */
 export function SetupHeader({ onCancel, right }) {
   return (
     <PageHeader
@@ -110,13 +123,13 @@ export function SetupHeader({ onCancel, right }) {
       }
       breadcrumb={[
         { label: 'Footfall & Occupancy', to: '/occupancy', icon: Users },
-        { label: 'Zone Setup' },
+        { label: 'Detection areas' },
       ]}
-      description="Pick a camera on the left. Draw zones over its view -- a camera can hold several zones, and a zone can span several cameras -- and give each a capacity, with more rules if needed. A camera can also be a gate: place a line across its view, and everyone who crosses it is counted IN or OUT."
+      description="Pick a camera on the left and draw a detection area over its picture -- the shape is part of the picture, not a place in your building. Each one is a named zone below: a camera can hold several, and one zone can span several cameras. Give each a capacity, with more rules if needed. A camera can also be a gate: place a line across its picture, and everyone who crosses it is counted IN or OUT."
       descriptionAs="tooltip"
       icon={MapPin}
-      tagline="Cameras, zones, gates and rules — one screen."
-      title="Zone Setup & Behavior Configuration"
+      tagline="Cameras, detection areas, gates and rules — one screen."
+      title="Detection areas"
     />
   );
 }

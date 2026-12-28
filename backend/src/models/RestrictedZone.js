@@ -12,6 +12,19 @@ module.exports = (sequelize) => {
       id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
       userId: { type: DataTypes.UUID, allowNull: false },
       monitorId: { type: DataTypes.STRING(64), allowNull: false },
+      // A COPY OF THE CAMERA'S NAME, AND A FALLBACK -- NOT THE TRUTH.
+      //
+      // Written when the zone is saved and refreshed on every later save, from
+      // the `cameras` row itself. It is served to a client only when that row
+      // has gone: rename a camera and its zones are named from the camera
+      // (restrictedZone.controller.js serveZone), delete it and this is the
+      // only name anybody has left for it, served with `cameraPresent: false`
+      // so a screen can mark it rather than imply the camera is still there.
+      //
+      // DO NOT BACKFILL THIS COLUMN. A zone whose camera was deleted is exactly
+      // the row a bulk rewrite would destroy, and it is the only row the column
+      // exists for. The copy is refreshed one zone at a time, when that zone is
+      // saved and while its camera is still there to be asked.
       cameraName: { type: DataTypes.STRING(120), allowNull: true },
       name: { type: DataTypes.STRING(120), allowNull: false },
       shape: { type: DataTypes.STRING(16), defaultValue: 'polygon' }, // polygon | rectangle

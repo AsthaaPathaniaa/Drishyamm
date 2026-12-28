@@ -10,9 +10,13 @@
  *    caller asks for nothing (live mode polls this route and must keep getting
  *    the flat response).
  *
- * 2. Camera names are attached from MySQL, which is authoritative. A grouped
- *    response carries blocks AND the page's raw records; naming only the
- *    records would leave every block card showing a raw monitor_id.
+ * 2. Camera names are attached from MySQL, which is authoritative — scoped to
+ *    the caller, because monitor_id is unique per USER and not globally. A
+ *    grouped response carries blocks AND the page's raw records; naming only
+ *    the records would leave every block card showing a raw monitor_id. A
+ *    camera this account does not have gets NO name, so the page says
+ *    "Unnamed camera" rather than printing the id as though it answered the
+ *    question.
  */
 const mockPost = jest.fn();
 jest.mock('axios', () => ({
@@ -107,7 +111,7 @@ describe('journey search passthrough', () => {
     expect(sent).not.toHaveProperty('gap_sec');
   });
 
-  test('names the cameras on blocks as well as on raw records', async () => {
+  test('names the cameras on blocks as well as on raw records, in one query', async () => {
     Camera.findAll.mockResolvedValue([{ monitorId: 'GATE-01', name: 'Main Gate' }]);
     const { res } = await run(
       { group: 'true' },
@@ -121,15 +125,29 @@ describe('journey search passthrough', () => {
     const sent = res.json.mock.calls[0][0];
     expect(sent.blocks[0].camera_name).toBe('Main Gate');
     expect(sent.candidates[0].camera_name).toBe('Main Gate');
+    // Blocks and records are named together: two arrays, ONE naming query.
+    // (The other call this route makes is the camera scoping BEFORE the search
+    // — it picks which cameras to search, not what they are called.)
+    const naming = Camera.findAll.mock.calls.filter(([a]) => a.where?.monitorId);
+    expect(naming).toHaveLength(1);
+    // Scoped to the caller. monitor_id is unique per user, not globally, so an
+    // unscoped lookup can answer with another account's camera name.
+    expect(naming[0][0].where).toMatchObject({ userId: 7 });
   });
 
-  test('an unknown camera shows its raw code, never a stale upstream name', async () => {
+  test('an unknown camera gets NO name — not its raw code, not a stale upstream one', async () => {
+    // Was: the raw code. A monitor id is a database key; printed where a name
+    // belongs it reads as an answer to "which camera was that" and travels
+    // into exported reports. Absent is what makes the page say "Unnamed
+    // camera", which is the truth about a camera we cannot find.
     Camera.findAll.mockResolvedValue([]);
     const { res } = await run(
       { group: 'true' },
       { upstream: { blocks: [{ camera_code: 'GONE-09', camera_name: 'office 13 - Camera 03' }] } },
     );
-    expect(res.json.mock.calls[0][0].blocks[0].camera_name).toBe('GONE-09');
+    const block = res.json.mock.calls[0][0].blocks[0];
+    expect(block).not.toHaveProperty('camera_name');
+    expect(block.camera_code).toBe('GONE-09');
   });
 
   test('forwards a query_id and sends no file with it', async () => {
