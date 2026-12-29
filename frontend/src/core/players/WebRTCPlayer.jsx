@@ -10,6 +10,16 @@ import PlayerFrame from './PlayerFrame';
 // so 3 gives a genuinely slow camera ~12 s while still bailing on a dead one.
 const WEBRTC_FALLBACK_AFTER = 3;
 
+// A connection that establishes and then STARVES. onFallback used to fire only
+// when WebRTC could not be established, so a link that degraded after
+// connecting left a frozen frame on screen with nothing reported and nowhere to
+// hand over to: the player believed it was playing, so no page above it could
+// tell either. The relay has had this rule from the start (RelayPlayer's
+// MAIN_STALL_MS); this is the same rule on the rung below it. Checked against
+// the video's own clock, which advances only while frames decode.
+const STARVE_MS = 3000;
+const STARVE_CHECK_MS = 1000;
+
 /**
  * WebRTCPlayer — WebRTC (WHEP) only, sub-500ms latency.
  *
@@ -78,6 +88,38 @@ export default function WebRTCPlayer({
     firedFallbackRef.current = true;
     onFallback?.();
   };
+
+  // The starve watchdog. Only while we believe we are playing: before that the
+  // registry's own retries are the right mechanism, and after a hand-off there
+  // is nothing left to watch.
+  useEffect(() => {
+    if (state !== 'playing') return undefined;
+    const v = videoRef.current;
+    if (!v) return undefined;
+    let lastTime = v.currentTime;
+    let movedAt = Date.now();
+    const timer = setInterval(() => {
+      // A hidden tab stops decoding, and a paused element is the operator's
+      // choice: neither is the link starving, and handing those off to HLS
+      // would be a hand-off nobody asked for on every tab switch.
+      if (document.visibilityState !== 'visible' || v.paused) {
+        lastTime = v.currentTime;
+        movedAt = Date.now();
+        return;
+      }
+      if (v.currentTime !== lastTime) {
+        lastTime = v.currentTime;
+        movedAt = Date.now();
+        return;
+      }
+      if (Date.now() - movedAt >= STARVE_MS) {
+        clearInterval(timer);
+        fallback();   // once, and the parent latches to HLS for this camera
+      }
+    }, STARVE_CHECK_MS);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state, monitorId]);
 
   useEffect(() => {
     if (!monitorId || !videoRef.current) return;
