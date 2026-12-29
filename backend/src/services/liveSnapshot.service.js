@@ -57,7 +57,17 @@ const MAX_AGE_MS = int(process.env.SNAPSHOT_MAX_AGE_DAYS, 14) * 24 * 3600 * 1000
 const MANUAL_MIN_MS = int(process.env.SNAPSHOT_MANUAL_MIN, 5) * 60 * 1000;
 const NVR_VIEW_BUDGET = int(process.env.NVR_VIEW_BUDGET, 9);
 const FLAP_MIN_MS = int(process.env.SNAPSHOT_FLAP_MIN, 60) * 60 * 1000;
-const SWEEP_MAX = int(process.env.SNAPSHOT_SWEEP_MAX, 200);
+// How many expired pictures one hourly pass handles. 0 (the default) means
+// "scale it to this installation": the old flat 200 was written for a handful
+// of cameras, and on a site where every camera was added in the same week the
+// pictures expire in the same week too -- 1,000 of them at 200 an hour is five
+// hours of a queue that is already paced, which is fine, but 5,000 is a day
+// and a half and the sweep never gets ahead of the next wave. Setting the env
+// var pins the old fixed behaviour exactly.
+const SWEEP_MAX = int(process.env.SNAPSHOT_SWEEP_MAX, 0);
+const SWEEP_FLOOR = 200;                // never less than the old fixed cap
+const SWEEP_CEILING = 2000;             // and never a pass that runs for ever
+const SWEEP_SHARE = 0.25;               // a quarter of the cameras in one pass
 const ONLINE_DELAY_MS = 30 * 1000;      // let the path become ready, so the frame is Stream Service's
 const RETRY_MS = 10 * 60 * 1000;        // a deferred grab waits this long for the NVR to free up
 // How long a direct grab will wait for its recorder's turn before giving up and
@@ -652,17 +662,31 @@ async function expire(camera) {
 }
 
 /**
+ * How many pictures this pass may handle. Only ever MORE than the old fixed
+ * 200, never fewer, and what it lets through is queued work that the recorder
+ * budget and the one-grab-per-recorder rule pace downstream -- so a bigger
+ * number here means the sweep keeps up, not that an NVR gets hit harder.
+ */
+async function sweepLimit() {
+  if (SWEEP_MAX > 0) return SWEEP_MAX;
+  const cameras = await Camera.count().catch(() => 0);
+  return Math.min(SWEEP_CEILING, Math.max(SWEEP_FLOOR, Math.ceil(cameras * SWEEP_SHARE)));
+}
+
+/**
  * Hourly: replace (online) or delete (offline) every saved picture older than
- * SNAPSHOT_MAX_AGE_DAYS, oldest first, at most SNAPSHOT_SWEEP_MAX a run.
+ * SNAPSHOT_MAX_AGE_DAYS, oldest first, at most SNAPSHOT_SWEEP_MAX a run (or,
+ * unset, a share of the cameras on the installation).
  */
 async function sweep() {
+  const limit = await sweepLimit();
   const cutoff = new Date(Date.now() - MAX_AGE_MS).toISOString();
   const rows = await sequelize.query(
     `SELECT id FROM cameras
       WHERE JSON_UNQUOTE(JSON_EXTRACT(settings, '$.lastSnapshot.capturedAt')) < :cutoff
       ORDER BY JSON_UNQUOTE(JSON_EXTRACT(settings, '$.lastSnapshot.capturedAt'))
       LIMIT :limit`,
-    { replacements: { cutoff, limit: SWEEP_MAX }, type: QueryTypes.SELECT },
+    { replacements: { cutoff, limit }, type: QueryTypes.SELECT },
   );
   const stats = { expired: rows.length, queued: 0, deleted: 0 };
   if (!rows.length) return stats;
@@ -712,5 +736,5 @@ module.exports = {
   sweep,
   startSweep,
   stopSweep,
-  _internals: { pickSource, scrub, jpegSize, runJob, expire, cache, saved, queued, readyCounts, FRESH_MS, STALE_MS, MAX_AGE_MS, MANUAL_MIN_MS, NVR_VIEW_BUDGET, FLAP_MIN_MS, RETRY_MS, MAX_TRIES, FRESHEN_MS },
+  _internals: { pickSource, scrub, jpegSize, runJob, expire, sweepLimit, cache, saved, queued, readyCounts, FRESH_MS, STALE_MS, MAX_AGE_MS, MANUAL_MIN_MS, NVR_VIEW_BUDGET, FLAP_MIN_MS, RETRY_MS, MAX_TRIES, FRESHEN_MS },
 };

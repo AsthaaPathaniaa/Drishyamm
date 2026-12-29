@@ -45,11 +45,13 @@ jest.mock('../src/services/localRecordings.service', () => ({
 }));
 
 let mockNvrCams = [];
+let mockCameraCount = 0;
 const mockRows = new Map();    // camera id → row, as the DB has it
 jest.mock('../src/models', () => ({
   Camera: {
     findAll: jest.fn(async ({ where }) => (where.host ? mockNvrCams : where.id.map((id) => mockRows.get(id)).filter(Boolean))),
     findByPk: jest.fn(async (id) => mockRows.get(id) || null),
+    count: jest.fn(async () => mockCameraCount),
   },
   sequelize: {
     query: jest.fn(async (sql, { replacements } = {}) => {
@@ -105,7 +107,7 @@ beforeEach(() => {
   cache.clear(); saved.clear(); readyCounts.clear();
   for (const job of queued.values()) clearTimeout(job.timer);
   queued.clear();
-  mockSegment = null; mockNvrCams = [];
+  mockSegment = null; mockNvrCams = []; mockCameraCount = 0;
 });
 afterEach(() => jest.useRealTimers());
 
@@ -641,6 +643,27 @@ describe('coming online', () => {
     expect(mockSpawned).toHaveLength(3);
     mockSpawned.slice(1).forEach((p) => finish(p));
     await flush();
+  });
+});
+
+describe('how much one sweep pass takes on', () => {
+  const { sweepLimit } = snapshots._internals;
+
+  test('a small installation keeps the old fixed cap', async () => {
+    mockCameraCount = 12;
+    expect(await sweepLimit()).toBe(200);
+  });
+
+  test('a big installation is swept in a few passes, not a few days', async () => {
+    // 5,000 cameras at the old flat 200 an hour is a day and a half, and the
+    // next week's wave of expiries starts before the last one is done.
+    mockCameraCount = 5000;
+    expect(await sweepLimit()).toBe(1250);
+  });
+
+  test('one pass is still bounded', async () => {
+    mockCameraCount = 100000;
+    expect(await sweepLimit()).toBe(2000);
   });
 });
 
