@@ -1,5 +1,6 @@
 import api from './api';
 import { API_BASE } from '@/core/config/endpoints';
+import { noteSavedPictures } from '@/core/services/saved-pictures';
 
 // LEGACY: drisyam no longer uses Shinobi — MediaMTX is the canonical
 // RTSP/HLS/WebRTC layer (see WHEP_BASE in @/core/config/endpoints). This
@@ -52,6 +53,10 @@ class ShinobiService {
     const response = await api.get(`/shinobi/cameras`, {
       params: { groupKey },
     });
+    // The list says which cameras have a reference picture, so the pages do not
+    // have to find out one failed still at a time. Noted here rather than in
+    // each page: every camera list in the app comes through this call.
+    noteSavedPictures(response.data);
     return response.data;
   }
 
