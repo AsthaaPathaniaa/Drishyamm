@@ -22,6 +22,12 @@
  *
  * WHAT THIS COMPONENT DELIBERATELY DOES NOT DO
  *
+ * `faded` is for the Live mode (ZoneFeed), which mounts this UNDER its
+ * player: the picture stands in until live paints a frame, then fades out
+ * over it and stops saying anything, so live's own chip is the only one on
+ * screen. Everything else about the picture -- one request, never replaced,
+ * dated -- is identical on both surfaces, which is the point of sharing it.
+ *
  * It never replaces the picture on screen. The decision -- what to ask for
  * next -- is in zone-picture.js, pure and tested; everything here is rendering.
  * It also asks the server to freshen the saved picture once, AFTER the picture
@@ -39,6 +45,7 @@ import { useAuthStore } from '@/core/store/authStore';
 import { MediaChrome } from '@/core/players/MediaChrome';
 import { MediaAspectContext, ratioOf } from '@/core/players/media-aspect';
 import { chromeHit } from '@/core/players/media-chrome';
+import ZoneChip from './ZoneChip';
 import { nextAsk, noPicture, pictureChip } from './zone-picture';
 
 const chromeButton =
@@ -50,7 +57,7 @@ export default function ZonePicture(props) {
   return <CameraPicture key={props.monitorId} {...props} />;
 }
 
-function CameraPicture({ monitorId, online, chromeAt = 'top' }) {
+function CameraPicture({ monitorId, online, chromeAt = 'top', faded = false }) {
   // The shared camera list: the status when the caller has none, and the
   // registered width/height that shape the drawing box before any picture
   // arrives, so the canvas does not jump when one does.
@@ -83,8 +90,8 @@ function CameraPicture({ monitorId, online, chromeAt = 'top' }) {
   const aspect = stillAspect || ratioOf(listed?.width, listed?.height);
   useEffect(() => { if (aspect) reportAspect?.(aspect); }, [aspect, reportAspect]);
 
-  const chip = pictureChip({ snap: shown, offline });
-  const none = noPicture(snap);
+  const chip = faded ? null : pictureChip({ snap: shown, offline });
+  const none = faded ? null : noPicture(snap);
   const edge = chromeAt === 'bottom' ? 'bottom-2' : 'top-2';
 
   return (
@@ -92,7 +99,7 @@ function CameraPicture({ monitorId, online, chromeAt = 'top' }) {
       {shown ? (
         <img
           alt=""
-          className="pointer-events-none absolute inset-0 h-full w-full select-none bg-neutral-950 object-contain"
+          className={`pointer-events-none absolute inset-0 h-full w-full select-none bg-neutral-950 object-contain transition-opacity duration-500 ease-out ${faded ? 'opacity-0' : 'opacity-100'}`}
           draggable={false}
           onLoad={(e) => setStillAspect(ratioOf(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight))}
           src={shown.url}
@@ -110,13 +117,11 @@ function CameraPicture({ monitorId, online, chromeAt = 'top' }) {
       <MediaChrome>
         {chip ? (
           <div className={`absolute left-2 ${edge}`}>
-            <span
-              className="inline-flex items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-small font-semibold text-white ring-1 ring-white/15 backdrop-blur-sm"
+            <ZoneChip
+              label={`${chip.label} · ${fmtPictureTime(chip.at)}`}
               title={chip.title}
-            >
-              <span className={`h-1.5 w-1.5 rounded-full ${chip.stale ? 'bg-warning' : 'bg-white/50'}`} />
-              {chip.label} · {fmtPictureTime(chip.at)}
-            </span>
+              tone={chip.stale ? 'wait' : 'ok'}
+            />
           </div>
         ) : null}
 

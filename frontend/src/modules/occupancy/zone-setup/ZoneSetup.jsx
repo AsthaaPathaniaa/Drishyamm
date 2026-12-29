@@ -91,6 +91,7 @@ import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/core/ui/dialog';
 import ZoneCanvas from '@/modules/headcount/ZoneCanvas';
+import { useCameras } from '@/core/hooks/useQueries';
 import { aiService } from '@/core/services/ai';
 import { buildEnablePayload } from '@/core/services/aiCamera';
 // The one reading of a refused write on the front end. Used here so a face
@@ -124,6 +125,7 @@ import RulesDrawer from './RulesDrawer';
 import DetectionOverlay from './DetectionOverlay';
 import CleanFeed from './CleanFeed';
 import GateEditor from './GateEditor';
+import { clearIntent, warmOnIntent, warmOnPick } from './warm-stream';
 import GateLineEditor from './GateLineEditor';
 import {
   CanvasFrame, CanvasLoading, CountingLeftOnNote, ResultNote, SetupGrid, SetupHeader, StepTitle,
@@ -155,6 +157,14 @@ import { FAILURE, aiFailure } from '@/core/services/ai-failure';
 import {
   GUARD, KINDS, accessForKind, kindFromParam, needsKindChoice,
 } from './zone-kind';
+
+// Warming a picked camera's sub path is behind a flag until the backend can
+// take a `warm` open (chapter 13, prompt D step 7). Today a prefetch arrives in
+// the recorder's queue at the same priority as a camera somebody is looking at,
+// which is the one thing about it that is wrong: the mechanism to demote it
+// (ticket.bump) exists and only needs a flag on /stream/start. Turn this off
+// here if a busy site ever shows it.
+const WARM_ON_PICK = true;
 
 // What the canvas shows. The zone's shape and the camera's entry line are
 // drawn on the same picture, so they are two tools on one canvas, not two pages.
@@ -854,6 +864,29 @@ function ZoneEditorPage({
   const nameOf = (m) => cameraLabel(m, cameras.find((c) => c.id === m)?.label || camByMonitor[m]?.name, savedCams[m]);
   const notCounting = cameras.find((c) => c.id === activeCam)?.counting === false;
 
+  // WARM THE CHEAP PATH WHEN A CAMERA IS PICKED, before the Live tab is
+  // touched. This sits on `activeCam` rather than on the rail's onCam, because
+  // a camera is also picked by the URL on first render (`?cam=`) and by a zone
+  // opening on its primary view -- hooking only the click would have warmed the
+  // second camera an operator looked at and never the first.
+  //
+  // The status comes from the SHARED camera list, not from this page's
+  // `cameras`: that one reports `offline` only for cameras already counting
+  // (it is built from head-count streams), so it would read a camera nobody is
+  // counting as online whatever the VMS says.
+  const { data: allCameras } = useCameras();
+  const camOnline = Array.isArray(allCameras)
+    ? allCameras.find((c) => c.mid === activeCam)?.status === 'online'
+    : undefined;
+  useEffect(() => {
+    if (!WARM_ON_PICK) return;
+    warmOnPick({ monitorId: activeCam, online: camOnline });
+  }, [activeCam, camOnline]);
+  // Leaving the Live mode lets the next approach to the button warm again.
+  useEffect(() => {
+    if (canvasMode !== 'live') clearIntent(activeCam);
+  }, [canvasMode, activeCam]);
+
   // The zones as they would be if this draft were saved: every other saved
   // zone, plus this one as it stands. The rail, the bar and the canvas all read
   // this one set, so an unsaved zone already shows up everywhere it will be.
@@ -1303,6 +1336,13 @@ function ZoneEditorPage({
                       }`}
                       key={id}
                       onClick={() => setCanvasMode(id)}
+                      // Intent, not arrival: the pointer reaching the Live
+                      // button is a few hundred milliseconds of start-up the
+                      // operator never sees. Only this button -- the other two
+                      // mount no player at all -- and only when it is not
+                      // already the mode, so re-entering costs nothing extra.
+                      onFocus={id === 'live' && canvasMode !== 'live' ? () => warmOnIntent(activeCam) : undefined}
+                      onMouseEnter={id === 'live' && canvasMode !== 'live' ? () => warmOnIntent(activeCam) : undefined}
                       title={tip}
                       type="button"
                     >
