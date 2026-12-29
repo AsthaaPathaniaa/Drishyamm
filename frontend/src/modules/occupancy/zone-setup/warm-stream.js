@@ -46,7 +46,11 @@ const intended = new Set();
 export function warmOnPick({ monitorId, online } = {}) {
   if (!shouldWarmPick({ monitorId, online, warmed })) return false;
   warmed.add(monitorId);
-  api.get(`/stream/start/${encodeURIComponent(monitorId)}`, { params: { quality: 'low' } })
+  // `warm: 1` is what gives this open the recorder's lowest queue priority, so
+  // it cannot sit in front of a camera somebody is actually looking at. The
+  // backend promotes it to a viewer's priority if a real start for the same
+  // camera arrives while it is still waiting (services/warmOpen.js).
+  api.get(`/stream/start/${encodeURIComponent(monitorId)}`, { params: { quality: 'low', warm: 1 } })
     .catch(() => { /* a warm-up nobody asked for never reports a failure */ });
   return true;
 }

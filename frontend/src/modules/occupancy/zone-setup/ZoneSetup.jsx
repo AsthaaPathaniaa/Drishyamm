@@ -158,12 +158,11 @@ import {
   GUARD, KINDS, accessForKind, kindFromParam, needsKindChoice,
 } from './zone-kind';
 
-// Warming a picked camera's sub path is behind a flag until the backend can
-// take a `warm` open (chapter 13, prompt D step 7). Today a prefetch arrives in
-// the recorder's queue at the same priority as a camera somebody is looking at,
-// which is the one thing about it that is wrong: the mechanism to demote it
-// (ticket.bump) exists and only needs a flag on /stream/start. Turn this off
-// here if a busy site ever shows it.
+// Warming a picked camera's sub path, behind a flag so a busy site can switch
+// it off in one line. The open now goes out as `?warm=1`, which gives it the
+// recorder's lowest queue priority and lets the backend promote it the moment a
+// real viewer arrives for the same camera (services/warmOpen.js), so it can no
+// longer sit in front of somebody who is actually watching.
 const WARM_ON_PICK = true;
 
 // What the canvas shows. The zone's shape and the camera's entry line are

@@ -147,9 +147,10 @@ export function liveChip({ chip, reduced = false } = {}) {
  * there is nothing here to read. What protects the recorder today is in the
  * backend and applies to every start: one new session per 300 ms per recorder,
  * highest priority first, and nothing opened at all while it is unreachable.
- * Giving a warm open its proper low priority needs the `warm` flag on the
- * route, which is prompt D's step 7 -- until that exists, WARM_ON_PICK in
- * ZoneSetup turns this off in one line.
+ * This warm-up now takes the lowest of those priorities, because the open goes
+ * out as `?warm=1` (services/warmOpen.js), and a real start for the same camera
+ * promotes it rather than queueing behind it. WARM_ON_PICK in ZoneSetup still
+ * turns the whole thing off in one line if a busy site ever wants it gone.
  */
 export function shouldWarmPick({ monitorId, online, warmed } = {}) {
   if (!monitorId || online !== true) return false;

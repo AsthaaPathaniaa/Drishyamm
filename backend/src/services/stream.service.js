@@ -13,6 +13,7 @@ const axios            = require('axios');
 const logger           = require('../config/logger');
 const streamingService  = require('./drishyamStreaming.service');
 const transcoderService = require('./transcoder.service');
+const warmOpen = require('./warmOpen');
 const config           = require('../config/env');
 
 const LOW_TRANSCODE_MAX_ACTIVE = parseInt(process.env.GRID_LOW_TRANSCODE_MAX || '2', 10);
@@ -187,9 +188,19 @@ class StreamService {
    *                                   (MediaSource.isTypeSupported('…hvc1…')).
    *                                   When true we serve H.265 natively instead
    *                                   of burning an encoder on it.
+   * @param {boolean} opts.warm        Nobody is watching yet: this is a
+   *                                   prefetch, so it waits behind viewers for
+   *                                   its turn on the recorder. Changes the
+   *                                   ORDER of opens and nothing else -- see
+   *                                   services/warmOpen.js.
    */
-  async startStream(camera, { quality = 'auto', clientHevc = false } = {}) {
+  async startStream(camera, { quality = 'auto', clientHevc = false, warm = false } = {}) {
     const { monitorId } = camera;
+
+    // A real start for a camera whose prefetch is still queued promotes that
+    // prefetch to `view`. Done FIRST, before any await, so the promotion cannot
+    // land after the queue has already served somebody else.
+    if (!warm) warmOpen.promoteWarmTurn(monitorId);
 
     const camConfig = {
       userId:   camera.userId,   // drives per-account recording (RECORD_USER_IDS)
@@ -219,6 +230,12 @@ class StreamService {
     const sourceHlsUrl = streamingService.getHlsUrl(monitorId);
     let hlsSubUrl   = null;
     let preferSub   = false;
+
+    // A prefetch takes its turn before touching a path. Everything above this
+    // line is Stream Service bookkeeping (registering the camera and its sub
+    // path); the first thing that can make the RECORDER open a session is the
+    // warmup below, so this is the last moment at which waiting is honest.
+    if (warm) await warmOpen.takeWarmTurn(monitorId);
 
     // Wake the source HLS muxer first — it gives us a chance to detect the
     // codec from the live track info.
