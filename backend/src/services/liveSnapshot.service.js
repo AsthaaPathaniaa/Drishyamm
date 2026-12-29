@@ -68,6 +68,8 @@ const RETRY_MS = 10 * 60 * 1000;        // a deferred grab waits this long for t
 // picture sat in S3. Waiting longer than this buys a slightly newer picture at
 // the cost of a request nobody can cancel.
 const LOCK_WAIT_MS = int(process.env.SNAPSHOT_LOCK_WAIT_MS, 1500);
+const READY_COUNT_MS = 5000;            // how long one recorder's ready-path count is reused
+const readyCounts = new Map();          // host -> { count, at }
 const MAX_TRIES = 6;
 const SWEEP_MS = 60 * 60 * 1000;
 const GRAB_TIMEOUT_MS = 9000;
@@ -118,11 +120,37 @@ async function isPathReady(name) {
 // Paths on Stream Service that are pulling from this NVR right now (main and
 // sub of every camera on the host; an _h264 sidecar reads Stream Service, not
 // the NVR). Unreachable Stream Service counts as 0 — today's behaviour.
-async function readyPathsOnNvr(host) {
+async function countReadyPaths(host) {
   const cams = await Camera.findAll({ where: { host }, attributes: ['monitorId'], raw: true });
   const names = new Set(cams.flatMap((c) => [streamingService.pathName(c.monitorId), streamingService.subPathName(c.monitorId)]));
   const items = (await streamingService.listPaths?.()) || [];
   return items.filter((it) => it.ready && names.has(it.name)).length;
+}
+
+/**
+ * The same count, asked once per recorder instead of once per camera.
+ *
+ * The answer is a property of the HOST, not of the camera being grabbed, yet
+ * the nightly sweep asked for it per camera: a 32-camera NVR meant 32 database
+ * reads and 32 Stream Service path listings for one number, all within a few
+ * seconds of each other, and the listing walks every path on the server.
+ *
+ * A cached count can be out of date, and the only place that matters is the
+ * edge where the decision flips. So a cached count is reused only while it is
+ * at least two under the budget; within one of it, the count is taken again.
+ * Being wrong by one path in that band is the difference between leaving the
+ * people watching alone and competing with them.
+ */
+async function readyPathsOnNvr(host) {
+  const hit = readyCounts.get(host);
+  if (hit && Date.now() - hit.at < READY_COUNT_MS && hit.count < NVR_VIEW_BUDGET - 1) return hit.count;
+  const count = await countReadyPaths(host);
+  readyCounts.set(host, { count, at: Date.now() });
+  if (readyCounts.size > 64) {
+    const cutoff = Date.now() - READY_COUNT_MS;
+    for (const [h, v] of readyCounts) if (v.at < cutoff) readyCounts.delete(h);
+  }
+  return count;
 }
 
 async function pickSource(camera, { persist = false, skipRecording = false, liveOnly = false } = {}) {
@@ -663,5 +691,5 @@ module.exports = {
   sweep,
   startSweep,
   stopSweep,
-  _internals: { pickSource, scrub, jpegSize, runJob, expire, cache, saved, queued, FRESH_MS, STALE_MS, MAX_AGE_MS, MANUAL_MIN_MS, NVR_VIEW_BUDGET, FLAP_MIN_MS, RETRY_MS, MAX_TRIES, FRESHEN_MS },
+  _internals: { pickSource, scrub, jpegSize, runJob, expire, cache, saved, queued, readyCounts, FRESH_MS, STALE_MS, MAX_AGE_MS, MANUAL_MIN_MS, NVR_VIEW_BUDGET, FLAP_MIN_MS, RETRY_MS, MAX_TRIES, FRESHEN_MS },
 };
