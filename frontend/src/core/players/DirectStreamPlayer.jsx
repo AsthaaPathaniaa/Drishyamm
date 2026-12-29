@@ -3,6 +3,7 @@ import WebRTCPlayer from './WebRTCPlayer';
 import HLSPlayer from './HLSPlayer';
 import RelayPlayer from './RelayPlayer';
 import { relaySupported, forcedDecoder } from '@/core/services/liveRelay';
+import { hlsRungQuality } from './ladder';
 
 // Live relay (camera's own stream over WebSocket, GOP cache, no transcode
 // where the device can decode it) is the default for WebRTC-mode surfaces.
@@ -84,7 +85,13 @@ export default function DirectStreamPlayer({
   }
 
   if (useHls) {
-    return <HLSPlayer {...common} qualityControl={qualityControl} />;
+    // The rung we only reach because something faster gave up is the one that
+    // must survive a bad link, so it is mounted at 'auto' when we arrived by
+    // hand-off: that is what gets it the master playlist and therefore bitrate
+    // adaptation between the main and sub variants. See ladder.js -- asking for
+    // 'auto' from the start would make the relay play the sub-stream and never
+    // reveal main.
+    return <HLSPlayer {...common} quality={hlsRungQuality(quality, fellBack)} qualityControl={qualityControl} />;
   }
 
   return <WebRTCPlayer {...common} onFallback={() => setFellBack(true)} />;
