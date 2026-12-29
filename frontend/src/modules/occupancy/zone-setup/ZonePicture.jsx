@@ -1,0 +1,144 @@
+/**
+ * The camera's saved picture, with nothing else: no player, no stream, no
+ * timers.
+ *
+ * WHY A DRAWING SURFACE SHOWS A PICTURE AND NOT LIVE VIDEO
+ *
+ * Placing a boundary or an entry line is work on a FIXED scene. The camera
+ * does not move, the operator is putting a shape on the view, and the saved
+ * main-stream picture is the right thing to put it on. Live video adds nothing
+ * to that -- and it is the only thing on the page that costs a recorder
+ * session, two of them in fact, because `quality="auto"` starts the main and
+ * sub paths so the HLS master playlist has both variants to offer.
+ *
+ * So a drawing surface now opens with ZERO stream requests where it used to
+ * make two, and with one snapshot request instead of two. What the operator
+ * sees is one picture, dated, in one round trip -- instead of a four-second
+ * spinner, a picture, and then a blurrier picture replacing it.
+ *
+ * Live is not gone: it lives in the page's Live mode (DetectionOverlay), where
+ * somebody has asked to watch detections against a finished zone. That is the
+ * one surface that passes `live` to CleanFeed.
+ *
+ * WHAT THIS COMPONENT DELIBERATELY DOES NOT DO
+ *
+ * It never replaces the picture on screen. The decision -- what to ask for
+ * next -- is in zone-picture.js, pure and tested; everything here is rendering.
+ * It also asks the server to freshen the saved picture once, AFTER the picture
+ * is on screen, for the NEXT opening: that call is `liveOnly` on the server, so
+ * it can never touch the recorder, and its result is never swapped in.
+ */
+import { useContext, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { CameraOff } from 'lucide-react';
+import { useCameras } from '@/core/hooks/useQueries';
+import { freshenSavedPicture, useSnapshot } from '@/core/hooks/useSnapshot';
+import { fmtPictureTime } from '@/core/hooks/useUpdateSavedPicture';
+import { makeEntitlement } from '@/core/nav/entitlements';
+import { useAuthStore } from '@/core/store/authStore';
+import { MediaChrome } from '@/core/players/MediaChrome';
+import { MediaAspectContext, ratioOf } from '@/core/players/media-aspect';
+import { chromeHit } from '@/core/players/media-chrome';
+import { nextAsk, noPicture, pictureChip } from './zone-picture';
+
+const chromeButton =
+  'pointer-events-auto inline-flex items-center gap-1.5 rounded-md bg-black/70 px-2.5 py-1 text-small font-semibold text-white ring-1 ring-white/15 backdrop-blur-sm transition hover:bg-black/85';
+
+// One mount per camera, as the feed it replaces did: switching view starts from
+// a clean slate rather than resetting each piece by hand.
+export default function ZonePicture(props) {
+  return <CameraPicture key={props.monitorId} {...props} />;
+}
+
+function CameraPicture({ monitorId, online, chromeAt = 'top' }) {
+  // The shared camera list: the status when the caller has none, and the
+  // registered width/height that shape the drawing box before any picture
+  // arrives, so the canvas does not jump when one does.
+  const { data: cameras } = useCameras();
+  const listed = Array.isArray(cameras) ? cameras.find((c) => c.mid === monitorId) : null;
+  const isOnline = online ?? (listed ? listed.status === 'online' : undefined);
+  const offline = isOnline === false;
+
+  const user = useAuthStore((s) => s.user);
+  const canSeeHealth = makeEntitlement(user).has('camera_health');
+
+  // `cached` first; `grab` only when the server turns out to hold nothing, and
+  // then at once -- there is no four-second wait any more, because waiting
+  // only delays the one picture this surface has to show.
+  const [snap, setSnap] = useState(null);
+  const ask = nextAsk(snap);
+  const answer = useSnapshot(ask ? monitorId : null, Boolean(ask), { cachedOnly: ask === 'cached' });
+  if (answer && answer !== snap) setSnap(answer);
+
+  // The picture is on screen: let the server re-save it from the live stream if
+  // the saved one is hours old, so the NEXT opening shows today's scene. Never
+  // swapped in here -- that would be the second picture all over again.
+  const shown = snap?.url ? snap : null;
+  useEffect(() => { if (shown) freshenSavedPicture(monitorId); }, [shown, monitorId]);
+
+  // The shape of what is on screen: the picture, else what the camera was
+  // registered with. The canvas sizes its box from this.
+  const [stillAspect, setStillAspect] = useState(null);
+  const reportAspect = useContext(MediaAspectContext);
+  const aspect = stillAspect || ratioOf(listed?.width, listed?.height);
+  useEffect(() => { if (aspect) reportAspect?.(aspect); }, [aspect, reportAspect]);
+
+  const chip = pictureChip({ snap: shown, offline });
+  const none = noPicture(snap);
+  const edge = chromeAt === 'bottom' ? 'bottom-2' : 'top-2';
+
+  return (
+    <div className="relative h-full w-full">
+      {shown ? (
+        <img
+          alt=""
+          className="pointer-events-none absolute inset-0 h-full w-full select-none bg-neutral-950 object-contain"
+          draggable={false}
+          onLoad={(e) => setStillAspect(ratioOf(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight))}
+          src={shown.url}
+        />
+      ) : null}
+
+      {none ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-neutral-950 p-6 text-center">
+          <CameraOff className="h-8 w-8 text-white/40" />
+          <p className="text-body font-semibold text-white">{none.title}</p>
+          <p className="text-small text-white/60">{none.detail}</p>
+        </div>
+      ) : null}
+
+      <MediaChrome>
+        {chip ? (
+          <div className={`absolute left-2 ${edge}`}>
+            <span
+              className="inline-flex items-center gap-1.5 rounded-md bg-black/70 px-2 py-1 text-small font-semibold text-white ring-1 ring-white/15 backdrop-blur-sm"
+              title={chip.title}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${chip.stale ? 'bg-warning' : 'bg-white/50'}`} />
+              {chip.label} · {fmtPictureTime(chip.at)}
+            </span>
+          </div>
+        ) : null}
+
+        {none?.health ? (
+          <div className={`absolute inset-x-0 ${chromeAt === 'bottom' ? 'bottom-14' : 'bottom-4'} flex justify-center`}>
+            {canSeeHealth ? (
+              <Link
+                className={chromeButton}
+                onClick={(e) => e.stopPropagation()}
+                to={`/health?q=${encodeURIComponent(monitorId)}`}
+                {...chromeHit}
+              >
+                Check in Camera health
+              </Link>
+            ) : (
+              <span className="rounded-md bg-black/70 px-2.5 py-1 text-small text-white/70 ring-1 ring-white/15">
+                Ask an admin to check this camera
+              </span>
+            )}
+          </div>
+        ) : null}
+      </MediaChrome>
+    </div>
+  );
+}
