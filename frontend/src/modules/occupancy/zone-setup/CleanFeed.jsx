@@ -1,5 +1,13 @@
 /**
- * A camera's own live picture, with nothing drawn on it.
+ * What a zone surface shows for a camera: its saved picture, or live video.
+ *
+ * `live` is FALSE by default, and that default is the decision. A surface for
+ * DRAWING -- the zone boundary, a gate line -- gets the camera's saved picture
+ * and makes no stream request at all. The camera is fixed, the operator is
+ * placing a shape on a scene that does not move, and live video there cost two
+ * recorder sessions and a four-second wait to tell them nothing new. Only the
+ * page's Live mode (DetectionOverlay), where somebody has asked to watch
+ * detections against a finished zone, passes `live`.
  *
  * Zone Setup used to show the head-count detector's `/video` stream. That
  * stream only exists for cameras already counting, and arrives with the
@@ -14,8 +22,11 @@
  */
 import FallbackFeed from '@/core/players/FallbackFeed';
 import HLSPlayer from '@/core/players/HLSPlayer';
+import ZonePicture from './ZonePicture';
 
-export default function CleanFeed({ monitorId, online }) {
+export default function CleanFeed({ monitorId, online, live = false }) {
+  if (!live) return <ZonePicture monitorId={monitorId} online={online} />;
+
   return (
     <FallbackFeed
       monitorId={monitorId}

@@ -18,11 +18,13 @@
 import {
   ChevronRight, Ellipsis, Plus, RefreshCw, Star, Video, X,
 } from 'lucide-react';
-import { useUpdateSavedPicture } from '@/core/hooks/useUpdateSavedPicture';
+import { useSnapshot } from '@/core/hooks/useSnapshot';
+import { fmtPictureTime, useUpdateSavedPicture } from '@/core/hooks/useUpdateSavedPicture';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
   DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/core/ui/dropdown-menu';
+import { savedPictureNote } from './zone-picture';
 
 const status = (c) => (!c ? '' : !c.counting ? 'not counting yet' : c.offline ? 'offline' : '');
 
@@ -36,6 +38,12 @@ export default function CanvasBar({
   const spans = zoneCameras.length > 1;
   const note = status(cam(activeCam));
   const picture = useUpdateSavedPicture(activeCam);
+  // Read-only: `enabled: false` reads the still this page already fetched and
+  // makes no request of its own. The date matters because the drawing surface
+  // shows a saved PICTURE, not live video -- "Update saved picture" is the one
+  // control that changes the scene a zone is drawn on, so it has to say what it
+  // would be replacing.
+  const taken = savedPictureNote(useSnapshot(activeCam, false));
 
   return (
     <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -139,7 +147,14 @@ export default function CanvasBar({
                   {addable.length || spans ? <DropdownMenuSeparator /> : null}
                   <DropdownMenuItem disabled={picture.busy} onSelect={() => picture.run()}>
                     <RefreshCw className={`h-3.5 w-3.5 ${picture.busy ? 'animate-spin' : ''}`} strokeWidth={2.25} />
-                    <span className="min-w-0 flex-1 text-body">Update saved picture</span>
+                    <span className="min-w-0 flex-1 text-body">
+                      Update saved picture
+                      {taken ? (
+                        <span className="mt-0.5 block text-small font-normal leading-relaxed text-fg-subtle">
+                          {taken.kind === 'taken' ? `On screen now: ${fmtPictureTime(taken.at)}` : 'No picture saved yet'}
+                        </span>
+                      ) : null}
+                    </span>
                   </DropdownMenuItem>
                 </>
               ) : null}
