@@ -26,8 +26,15 @@ const startStream = asyncHandler(async (req, res) => {
   // Absent/anything-else ⇒ false, so an old client keeps the transcoded path.
   const clientHevc = req.query.hevc === '1' || req.query.hevc === 'true';
 
+  // `?warm=1` — a prefetch for a camera nobody is watching yet (the
+  // counting-areas editor starts one when an operator picks a camera). It gets
+  // the recorder's `warm` queue priority and is promoted to `view` if a real
+  // start for the same camera arrives while it is still waiting. It changes
+  // nothing about which paths open or what comes back; see services/warmOpen.js.
+  const warm = req.query.warm === '1' || req.query.warm === 'true';
+
   const { webrtcUrl, hlsUrl, hlsSubUrl, provider, codec, transcoded, mainOpen } =
-    await streamService.startStream(camera, { quality, clientHevc });
+    await streamService.startStream(camera, { quality, clientHevc, warm });
 
   // Media-plane authorization (audit H9): only the owner reaches this point
   // (Camera.findOne scoped by userId above), so mint a short-lived per-camera
