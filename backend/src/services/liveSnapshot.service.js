@@ -261,6 +261,26 @@ function savedMeta(camera) {
   return meta?.key && meta?.capturedAt ? meta : null;
 }
 
+/**
+ * What a camera's saved picture is, for a page that has not asked for the
+ * picture itself: when it was taken and how big it is, and null when there is
+ * none worth fetching.
+ *
+ * This is what lets a page STOP asking. Every surface that shows a camera used
+ * to request a still and find out there was none -- a 404 per camera per visit,
+ * on a list that already knew the answer. The S3 key is deliberately not in
+ * here: the browser never addresses storage directly.
+ */
+function savedPictureInfo(camera) {
+  const meta = usableSaved(camera);
+  if (!meta) return null;
+  return {
+    capturedAt: meta.capturedAt,
+    width: meta.width ?? null,
+    height: meta.height ?? null,
+  };
+}
+
 function usableSaved(camera) {
   const meta = savedMeta(camera);
   return meta && Date.now() - Date.parse(meta.capturedAt) <= MAX_AGE_MS ? meta : null;
@@ -683,6 +703,7 @@ function stopSweep() {
 
 module.exports = {
   getSnapshot,
+  savedPictureInfo,
   refresh,
   refreshByHand,
   freshen,
