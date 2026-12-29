@@ -17,29 +17,39 @@
  *
  * Every player control is off: this sits under a drawing surface, and a
  * zoom, a menu or an overlay of its own would fight the pointer. When live
- * does not play, the camera's dated still stands in (see FallbackFeed), so an
+ * does not play, the camera's dated picture stands in (see ZoneFeed), so an
  * offline camera can still have its zones drawn.
  */
-import FallbackFeed from '@/core/players/FallbackFeed';
-import HLSPlayer from '@/core/players/HLSPlayer';
+import DirectStreamPlayer from '@/core/players/DirectStreamPlayer';
+import ZoneFeed from './ZoneFeed';
 import ZonePicture from './ZonePicture';
 
 export default function CleanFeed({ monitorId, online, live = false }) {
   if (!live) return <ZonePicture monitorId={monitorId} online={online} />;
 
   return (
-    <FallbackFeed
+    <ZoneFeed
       monitorId={monitorId}
       online={online}
       renderLive={(onState) => (
-        <HLSPlayer
+        <DirectStreamPlayer
           aiOverlay={false}
           className="h-full w-full"
           controls={false}
           digitalZoom={false}
+          // webrtc + high is what the AI Feed area editor has always used, and
+          // both halves are load-bearing. `webrtc` takes the live relay, which
+          // plays the camera's sub-stream almost at once instead of waiting for
+          // two HLS playlists and a three-segment cushion. `high` is what
+          // RelayPlayer reads as wantMain, so the session climbs to the full
+          // main stream once main's own picture advances -- anything lower
+          // would play the sub-stream and never main, and a zone would be
+          // watched on a rough picture for ever.
+          mode="webrtc"
           monitorId={monitorId}
           onState={onState}
           protocolBadge={false}
+          quality="high"
           qualityControl={false}
         />
       )}
