@@ -60,6 +60,14 @@ const FLAP_MIN_MS = int(process.env.SNAPSHOT_FLAP_MIN, 60) * 60 * 1000;
 const SWEEP_MAX = int(process.env.SNAPSHOT_SWEEP_MAX, 200);
 const ONLINE_DELAY_MS = 30 * 1000;      // let the path become ready, so the frame is Stream Service's
 const RETRY_MS = 10 * 60 * 1000;        // a deferred grab waits this long for the NVR to free up
+// How long a direct grab will wait for its recorder's turn before giving up and
+// serving the picture already in hand. One grab per recorder at a time is the
+// rule that keeps a burst off an NVR, but the wait for it used to be unbounded:
+// ten cold cameras on one recorder serialised at up to GRAB_TIMEOUT_MS each, so
+// the tenth caller waited about 90 s for a JPEG while a perfectly good saved
+// picture sat in S3. Waiting longer than this buys a slightly newer picture at
+// the cost of a request nobody can cancel.
+const LOCK_WAIT_MS = int(process.env.SNAPSHOT_LOCK_WAIT_MS, 1500);
 const MAX_TRIES = 6;
 const SWEEP_MS = 60 * 60 * 1000;
 const GRAB_TIMEOUT_MS = 9000;
@@ -280,7 +288,18 @@ async function loadSaved(camera) {
 
 async function runGrab(source, { sharp = false } = {}) {
   const lock = source.kind === 'direct' ? hostLock(source.host) : null;
-  if (lock) await lock.acquire();
+  if (lock && !await lock.acquire({ timeoutMs: LOCK_WAIT_MS })) {
+    // Another camera on this recorder is mid-grab and we are not prepared to
+    // queue behind it. Say so and let the caller serve what it already has:
+    // getSnapshot turns any throw from here into the memory copy, the saved
+    // picture or a recording frame, marked stale.
+    logger.info('snapshot lock busy', {
+      host: source.host, waitedMs: LOCK_WAIT_MS, queued: lock.queued, active: lock.active,
+    });
+    const err = new Error('the recorder is already taking a picture for another camera');
+    err.code = 'LOCK_BUSY';
+    throw err;
+  }
   await ffmpegSlots.acquire();
   try {
     return await (source.kind === 'recording'
@@ -323,6 +342,13 @@ async function refresh(camera, { reason, fromQueue = false } = {}) {
       jpeg = await runGrab(source, { sharp: persistIt });
     } catch (err) {
       logger.warn('live snapshot failed', { monitorId: camera.monitorId, source: source.kind, error: scrub(err.message) });
+      // The recorder was busy with another camera. A camera that has no saved
+      // picture at all still needs one, so hand it to the queue exactly as a
+      // deferred grab is handed over -- otherwise "busy right now" would mean
+      // "no picture until somebody opens this camera again".
+      if (err.code === 'LOCK_BUSY' && persistIt && !fromQueue) {
+        enqueue({ cameraId: camera.id, monitorId: camera.monitorId, reason: trigger, onlyIfMissing: !reason, tries: 1 }, RETRY_MS);
+      }
       // An in-progress segment can have no fragment yet; move on down the order.
       if (source.kind !== 'recording') throw err;
       skipRecording = true;
