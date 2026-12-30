@@ -36,6 +36,14 @@ module.exports = (sequelize) => {
         type: DataTypes.STRING(255),
         allowNull: true,
       },
+      // The checkout we sent the customer to (Stripe Checkout Session id, or
+      // Razorpay subscription id), stored before they pay. It is how the server
+      // works out which gateway a /payment/verify call belongs to, instead of
+      // believing a gateway name sent by the browser.
+      gatewaySessionId: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+      },
       status: {
         type: DataTypes.ENUM(Object.values(PAYMENT_STATUS)),
         defaultValue: PAYMENT_STATUS.PENDING,
@@ -47,6 +55,7 @@ module.exports = (sequelize) => {
       indexes: [
         { fields: ['user_id'] },
         { fields: ['gateway_payment_id'] },
+        { fields: ['gateway_session_id'] },
       ],
     }
   );

@@ -29,12 +29,17 @@ const paymentService = {
       cancelUrl,
     });
 
-    // Create pending payment record
+    // Create pending payment record. gatewaySessionId records which checkout this
+    // row belongs to, so that a later verify call can be matched to it and the
+    // webhook settles this checkout rather than any pending row of this user's.
+    // Stripe returns sessionId, Razorpay a subscriptionId; either identifies the
+    // checkout at its own gateway.
     await Payment.create({
       userId: user.id,
       amount: plan.price,
       currency: gateway === GATEWAY.STRIPE ? 'USD' : 'INR',
       gateway,
+      gatewaySessionId: result.sessionId || result.subscriptionId || null,
       status: PAYMENT_STATUS.PENDING,
     });
 
@@ -113,19 +118,62 @@ const paymentService = {
   },
 
   /**
-   * Verify a checkout session
+   * Verify a checkout session: did this customer's checkout actually get paid?
+   *
+   * Read-only on purpose. It answers the browser so the success page can show the
+   * right thing; the money record and the subscription are written only by the
+   * gateway's own signed webhook, so a wrong answer here cannot grant access.
+   *
+   * The gateway is read from the payment row this checkout created, never from
+   * the request body: the browser is the one thing we are checking up on.
    */
-  async verifySession(sessionId, gateway = GATEWAY.STRIPE) {
-    if (gateway === GATEWAY.STRIPE) {
+  async verifySession(sessionId, user, { razorpayPaymentId, razorpaySignature } = {}) {
+    const payment = await Payment.findOne({
+      where: { gatewaySessionId: sessionId, userId: user.id },
+      order: [['createdAt', 'DESC']],
+    });
+
+    // No checkout of this user's by that id: either made up, or someone else's.
+    // Same answer for both, so this cannot be used to probe for valid ids.
+    if (!payment) {
+      throw new AppError('Payment session not found.', 404);
+    }
+
+    if (payment.gateway === GATEWAY.STRIPE) {
       const session = await stripeService.getSession(sessionId);
       return {
         success: session.payment_status === 'paid',
+        gateway: payment.gateway,
         subscriptionId: session.subscription,
       };
     }
 
-    // Razorpay verification
-    return { success: true, subscriptionId: sessionId };
+    // Razorpay has no server-side "is it paid" lookup here: the browser SDK hands
+    // back a payment id and a signature made with our own key secret, which only
+    // Razorpay could have produced for that pair. No signature, no claim.
+    if (!razorpayPaymentId || !razorpaySignature) {
+      return { success: false, gateway: payment.gateway, reason: 'signature_required' };
+    }
+
+    const signatureValid = razorpayService.verifyPaymentSignature({
+      razorpay_payment_id: razorpayPaymentId,
+      razorpay_subscription_id: sessionId,
+      razorpay_signature: razorpaySignature,
+    });
+
+    if (!signatureValid) {
+      logger.warn('Razorpay payment signature rejected', {
+        userId: user.id,
+        sessionId,
+      });
+      return { success: false, gateway: payment.gateway, reason: 'signature_invalid' };
+    }
+
+    return {
+      success: true,
+      gateway: payment.gateway,
+      subscriptionId: sessionId,
+    };
   },
 
   // --- Internal methods ---
@@ -188,18 +236,31 @@ const paymentService = {
 
     const subscription = await Subscription.create(subData);
 
-    // Update payment record
-    await Payment.update(
-      {
-        subscriptionId: subscription.id,
-        gatewayPaymentId,
-        status: PAYMENT_STATUS.COMPLETED,
+    // Update payment record. Settle the row for THIS checkout where we have its
+    // id, so two checkouts open at once do not settle each other. Rows created
+    // before gatewaySessionId existed have none, so fall back to the old
+    // any-pending-row match for them; without the fallback a checkout already in
+    // flight at deploy time would never be marked completed.
+    const paymentUpdate = {
+      subscriptionId: subscription.id,
+      gatewayPaymentId,
+      status: PAYMENT_STATUS.COMPLETED,
+    };
+    const [settled] = await Payment.update(paymentUpdate, {
+      where: {
+        userId,
+        status: PAYMENT_STATUS.PENDING,
+        gateway,
+        gatewaySessionId: gatewayPaymentId,
       },
-      {
+      limit: 1,
+    });
+    if (!settled) {
+      await Payment.update(paymentUpdate, {
         where: { userId, status: PAYMENT_STATUS.PENDING, gateway },
         limit: 1,
-      }
-    );
+      });
+    }
 
     // Provision Shinobi account if first payment
     if (!user.groupKey) {
