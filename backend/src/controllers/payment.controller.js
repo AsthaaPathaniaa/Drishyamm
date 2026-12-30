@@ -1,7 +1,6 @@
 const asyncHandler = require('../middleware/asyncHandler');
 const { User } = require('../models');
 const paymentService = require('../services/payment.service');
-const { GATEWAY } = require('../utils/constants');
 
 const createCheckout = asyncHandler(async (req, res) => {
   const { planId, successUrl, cancelUrl, gateway } = req.body;
@@ -12,11 +11,20 @@ const createCheckout = asyncHandler(async (req, res) => {
   res.json({ success: true, ...result });
 });
 
+/**
+ * Verify a checkout the signed-in user started. The gateway is not taken from the
+ * body: it is read from the payment row that the checkout created, so the browser
+ * cannot pick which gateway checks its own claim.
+ */
 const verify = asyncHandler(async (req, res) => {
-  const { sessionId, gateway } = req.body;
+  const { sessionId, razorpayPaymentId, razorpaySignature } = req.body;
 
-  const result = await paymentService.verifySession(sessionId, gateway);
-  res.json({ success: true, ...result });
+  const result = await paymentService.verifySession(sessionId, req.user, {
+    razorpayPaymentId,
+    razorpaySignature,
+  });
+  // success comes from the result, not from "the request worked".
+  res.json(result);
 });
 
 /**
