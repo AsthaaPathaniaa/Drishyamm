@@ -57,9 +57,29 @@ const MAX_AGE_MS = int(process.env.SNAPSHOT_MAX_AGE_DAYS, 14) * 24 * 3600 * 1000
 const MANUAL_MIN_MS = int(process.env.SNAPSHOT_MANUAL_MIN, 5) * 60 * 1000;
 const NVR_VIEW_BUDGET = int(process.env.NVR_VIEW_BUDGET, 9);
 const FLAP_MIN_MS = int(process.env.SNAPSHOT_FLAP_MIN, 60) * 60 * 1000;
-const SWEEP_MAX = int(process.env.SNAPSHOT_SWEEP_MAX, 200);
+// How many expired pictures one hourly pass handles. 0 (the default) means
+// "scale it to this installation": the old flat 200 was written for a handful
+// of cameras, and on a site where every camera was added in the same week the
+// pictures expire in the same week too -- 1,000 of them at 200 an hour is five
+// hours of a queue that is already paced, which is fine, but 5,000 is a day
+// and a half and the sweep never gets ahead of the next wave. Setting the env
+// var pins the old fixed behaviour exactly.
+const SWEEP_MAX = int(process.env.SNAPSHOT_SWEEP_MAX, 0);
+const SWEEP_FLOOR = 200;                // never less than the old fixed cap
+const SWEEP_CEILING = 2000;             // and never a pass that runs for ever
+const SWEEP_SHARE = 0.25;               // a quarter of the cameras in one pass
 const ONLINE_DELAY_MS = 30 * 1000;      // let the path become ready, so the frame is Stream Service's
 const RETRY_MS = 10 * 60 * 1000;        // a deferred grab waits this long for the NVR to free up
+// How long a direct grab will wait for its recorder's turn before giving up and
+// serving the picture already in hand. One grab per recorder at a time is the
+// rule that keeps a burst off an NVR, but the wait for it used to be unbounded:
+// ten cold cameras on one recorder serialised at up to GRAB_TIMEOUT_MS each, so
+// the tenth caller waited about 90 s for a JPEG while a perfectly good saved
+// picture sat in S3. Waiting longer than this buys a slightly newer picture at
+// the cost of a request nobody can cancel.
+const LOCK_WAIT_MS = int(process.env.SNAPSHOT_LOCK_WAIT_MS, 1500);
+const READY_COUNT_MS = 5000;            // how long one recorder's ready-path count is reused
+const readyCounts = new Map();          // host -> { count, at }
 const MAX_TRIES = 6;
 const SWEEP_MS = 60 * 60 * 1000;
 const GRAB_TIMEOUT_MS = 9000;
@@ -110,11 +130,37 @@ async function isPathReady(name) {
 // Paths on Stream Service that are pulling from this NVR right now (main and
 // sub of every camera on the host; an _h264 sidecar reads Stream Service, not
 // the NVR). Unreachable Stream Service counts as 0 — today's behaviour.
-async function readyPathsOnNvr(host) {
+async function countReadyPaths(host) {
   const cams = await Camera.findAll({ where: { host }, attributes: ['monitorId'], raw: true });
   const names = new Set(cams.flatMap((c) => [streamingService.pathName(c.monitorId), streamingService.subPathName(c.monitorId)]));
   const items = (await streamingService.listPaths?.()) || [];
   return items.filter((it) => it.ready && names.has(it.name)).length;
+}
+
+/**
+ * The same count, asked once per recorder instead of once per camera.
+ *
+ * The answer is a property of the HOST, not of the camera being grabbed, yet
+ * the nightly sweep asked for it per camera: a 32-camera NVR meant 32 database
+ * reads and 32 Stream Service path listings for one number, all within a few
+ * seconds of each other, and the listing walks every path on the server.
+ *
+ * A cached count can be out of date, and the only place that matters is the
+ * edge where the decision flips. So a cached count is reused only while it is
+ * at least two under the budget; within one of it, the count is taken again.
+ * Being wrong by one path in that band is the difference between leaving the
+ * people watching alone and competing with them.
+ */
+async function readyPathsOnNvr(host) {
+  const hit = readyCounts.get(host);
+  if (hit && Date.now() - hit.at < READY_COUNT_MS && hit.count < NVR_VIEW_BUDGET - 1) return hit.count;
+  const count = await countReadyPaths(host);
+  readyCounts.set(host, { count, at: Date.now() });
+  if (readyCounts.size > 64) {
+    const cutoff = Date.now() - READY_COUNT_MS;
+    for (const [h, v] of readyCounts) if (v.at < cutoff) readyCounts.delete(h);
+  }
+  return count;
 }
 
 async function pickSource(camera, { persist = false, skipRecording = false, liveOnly = false } = {}) {
@@ -225,6 +271,26 @@ function savedMeta(camera) {
   return meta?.key && meta?.capturedAt ? meta : null;
 }
 
+/**
+ * What a camera's saved picture is, for a page that has not asked for the
+ * picture itself: when it was taken and how big it is, and null when there is
+ * none worth fetching.
+ *
+ * This is what lets a page STOP asking. Every surface that shows a camera used
+ * to request a still and find out there was none -- a 404 per camera per visit,
+ * on a list that already knew the answer. The S3 key is deliberately not in
+ * here: the browser never addresses storage directly.
+ */
+function savedPictureInfo(camera) {
+  const meta = usableSaved(camera);
+  if (!meta) return null;
+  return {
+    capturedAt: meta.capturedAt,
+    width: meta.width ?? null,
+    height: meta.height ?? null,
+  };
+}
+
 function usableSaved(camera) {
   const meta = savedMeta(camera);
   return meta && Date.now() - Date.parse(meta.capturedAt) <= MAX_AGE_MS ? meta : null;
@@ -280,7 +346,18 @@ async function loadSaved(camera) {
 
 async function runGrab(source, { sharp = false } = {}) {
   const lock = source.kind === 'direct' ? hostLock(source.host) : null;
-  if (lock) await lock.acquire();
+  if (lock && !await lock.acquire({ timeoutMs: LOCK_WAIT_MS })) {
+    // Another camera on this recorder is mid-grab and we are not prepared to
+    // queue behind it. Say so and let the caller serve what it already has:
+    // getSnapshot turns any throw from here into the memory copy, the saved
+    // picture or a recording frame, marked stale.
+    logger.info('snapshot lock busy', {
+      host: source.host, waitedMs: LOCK_WAIT_MS, queued: lock.queued, active: lock.active,
+    });
+    const err = new Error('the recorder is already taking a picture for another camera');
+    err.code = 'LOCK_BUSY';
+    throw err;
+  }
   await ffmpegSlots.acquire();
   try {
     return await (source.kind === 'recording'
@@ -323,6 +400,13 @@ async function refresh(camera, { reason, fromQueue = false } = {}) {
       jpeg = await runGrab(source, { sharp: persistIt });
     } catch (err) {
       logger.warn('live snapshot failed', { monitorId: camera.monitorId, source: source.kind, error: scrub(err.message) });
+      // The recorder was busy with another camera. A camera that has no saved
+      // picture at all still needs one, so hand it to the queue exactly as a
+      // deferred grab is handed over -- otherwise "busy right now" would mean
+      // "no picture until somebody opens this camera again".
+      if (err.code === 'LOCK_BUSY' && persistIt && !fromQueue) {
+        enqueue({ cameraId: camera.id, monitorId: camera.monitorId, reason: trigger, onlyIfMissing: !reason, tries: 1 }, RETRY_MS);
+      }
       // An in-progress segment can have no fragment yet; move on down the order.
       if (source.kind !== 'recording') throw err;
       skipRecording = true;
@@ -578,17 +662,31 @@ async function expire(camera) {
 }
 
 /**
+ * How many pictures this pass may handle. Only ever MORE than the old fixed
+ * 200, never fewer, and what it lets through is queued work that the recorder
+ * budget and the one-grab-per-recorder rule pace downstream -- so a bigger
+ * number here means the sweep keeps up, not that an NVR gets hit harder.
+ */
+async function sweepLimit() {
+  if (SWEEP_MAX > 0) return SWEEP_MAX;
+  const cameras = await Camera.count().catch(() => 0);
+  return Math.min(SWEEP_CEILING, Math.max(SWEEP_FLOOR, Math.ceil(cameras * SWEEP_SHARE)));
+}
+
+/**
  * Hourly: replace (online) or delete (offline) every saved picture older than
- * SNAPSHOT_MAX_AGE_DAYS, oldest first, at most SNAPSHOT_SWEEP_MAX a run.
+ * SNAPSHOT_MAX_AGE_DAYS, oldest first, at most SNAPSHOT_SWEEP_MAX a run (or,
+ * unset, a share of the cameras on the installation).
  */
 async function sweep() {
+  const limit = await sweepLimit();
   const cutoff = new Date(Date.now() - MAX_AGE_MS).toISOString();
   const rows = await sequelize.query(
     `SELECT id FROM cameras
       WHERE JSON_UNQUOTE(JSON_EXTRACT(settings, '$.lastSnapshot.capturedAt')) < :cutoff
       ORDER BY JSON_UNQUOTE(JSON_EXTRACT(settings, '$.lastSnapshot.capturedAt'))
       LIMIT :limit`,
-    { replacements: { cutoff, limit: SWEEP_MAX }, type: QueryTypes.SELECT },
+    { replacements: { cutoff, limit }, type: QueryTypes.SELECT },
   );
   const stats = { expired: rows.length, queued: 0, deleted: 0 };
   if (!rows.length) return stats;
@@ -629,6 +727,7 @@ function stopSweep() {
 
 module.exports = {
   getSnapshot,
+  savedPictureInfo,
   refresh,
   refreshByHand,
   freshen,
@@ -637,5 +736,5 @@ module.exports = {
   sweep,
   startSweep,
   stopSweep,
-  _internals: { pickSource, scrub, jpegSize, runJob, expire, cache, saved, queued, FRESH_MS, STALE_MS, MAX_AGE_MS, MANUAL_MIN_MS, NVR_VIEW_BUDGET, FLAP_MIN_MS, RETRY_MS, MAX_TRIES, FRESHEN_MS },
+  _internals: { pickSource, scrub, jpegSize, runJob, expire, sweepLimit, cache, saved, queued, readyCounts, FRESH_MS, STALE_MS, MAX_AGE_MS, MANUAL_MIN_MS, NVR_VIEW_BUDGET, FLAP_MIN_MS, RETRY_MS, MAX_TRIES, FRESHEN_MS },
 };

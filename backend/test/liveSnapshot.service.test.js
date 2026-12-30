@@ -45,11 +45,13 @@ jest.mock('../src/services/localRecordings.service', () => ({
 }));
 
 let mockNvrCams = [];
+let mockCameraCount = 0;
 const mockRows = new Map();    // camera id → row, as the DB has it
 jest.mock('../src/models', () => ({
   Camera: {
     findAll: jest.fn(async ({ where }) => (where.host ? mockNvrCams : where.id.map((id) => mockRows.get(id)).filter(Boolean))),
     findByPk: jest.fn(async (id) => mockRows.get(id) || null),
+    count: jest.fn(async () => mockCameraCount),
   },
   sequelize: {
     query: jest.fn(async (sql, { replacements } = {}) => {
@@ -77,7 +79,7 @@ const { sequelize } = require('../src/models');
 const logger = require('../src/config/logger');
 const snapshots = require('../src/services/liveSnapshot.service');
 const { Camera } = require('../src/models');
-const { pickSource, scrub, jpegSize, cache, saved, queued } = snapshots._internals;
+const { pickSource, scrub, jpegSize, cache, saved, queued, readyCounts } = snapshots._internals;
 
 const DAY = 24 * 3600 * 1000;
 const MIN = 60 * 1000;
@@ -102,10 +104,10 @@ const cam = (id, extra = {}) => ({
 
 beforeEach(() => {
   mockSpawned.length = 0; mockReady.clear(); mockS3.clear(); mockRows.clear();
-  cache.clear(); saved.clear();
+  cache.clear(); saved.clear(); readyCounts.clear();
   for (const job of queued.values()) clearTimeout(job.timer);
   queued.clear();
-  mockSegment = null; mockNvrCams = [];
+  mockSegment = null; mockNvrCams = []; mockCameraCount = 0;
 });
 afterEach(() => jest.useRealTimers());
 
@@ -156,6 +158,46 @@ describe('pickSource', () => {
     expect(await pickSource(cam('a'), { persist: true })).toEqual({ kind: 'deferred', readyPaths: 9 });
 
     mockReady.delete('cam_j');
+    expect((await pickSource(cam('a'), { persist: true })).kind).toBe('direct');
+  });
+
+  test('one recorder is counted once for every camera on it', async () => {
+    // The count is a property of the NVR, not of the camera being grabbed. The
+    // sweep used to ask per camera: 32 cameras on one recorder meant 32 database
+    // reads and 32 path listings, seconds apart, for one number.
+    mockNvrCams = 'bc'.split('').map((id) => ({ monitorId: id }));
+    mockReady.add('cam_b');
+    const listPaths = require('../src/services/drishyamStreaming.service').listPaths;
+    listPaths.mockClear();
+
+    expect((await pickSource(cam('a'), { persist: true })).kind).toBe('direct');
+    expect((await pickSource(cam('d'), { persist: true })).kind).toBe('direct');
+    expect(listPaths).toHaveBeenCalledTimes(1);
+  });
+
+  test('a count within one of the budget is taken again, never reused', async () => {
+    // The edge is the only place a stale count can do harm: one path either way
+    // is the difference between leaving the viewers alone and competing with them.
+    mockNvrCams = 'bcdefghij'.split('').map((id) => ({ monitorId: id }));
+    mockNvrCams.forEach(({ monitorId }) => mockReady.add(`cam_${monitorId}`));
+    expect(await pickSource(cam('a'), { persist: true })).toEqual({ kind: 'deferred', readyPaths: 9 });
+
+    // One viewer leaves. 8 is within one of the budget, so the cached 9 is not
+    // trusted: the count is taken again and this grab goes ahead.
+    mockReady.delete('cam_j');
+    expect((await pickSource(cam('a'), { persist: true })).kind).toBe('direct');
+
+    // 8 is still inside the band, so a viewer coming straight back is seen.
+    mockReady.add('cam_j');
+    expect(await pickSource(cam('a'), { persist: true })).toEqual({ kind: 'deferred', readyPaths: 9 });
+
+    // Well under the budget, the count IS reused for five seconds: a viewer who
+    // arrives in that window is missed, and one path's worth of competition
+    // five cameras below the limit is the price of not listing every path on
+    // the server once per camera.
+    mockReady.clear();
+    expect((await pickSource(cam('a'), { persist: true })).kind).toBe('direct');
+    mockNvrCams.forEach(({ monitorId }) => mockReady.add(`cam_${monitorId}`));
     expect((await pickSource(cam('a'), { persist: true })).kind).toBe('direct');
   });
 
@@ -601,6 +643,27 @@ describe('coming online', () => {
     expect(mockSpawned).toHaveLength(3);
     mockSpawned.slice(1).forEach((p) => finish(p));
     await flush();
+  });
+});
+
+describe('how much one sweep pass takes on', () => {
+  const { sweepLimit } = snapshots._internals;
+
+  test('a small installation keeps the old fixed cap', async () => {
+    mockCameraCount = 12;
+    expect(await sweepLimit()).toBe(200);
+  });
+
+  test('a big installation is swept in a few passes, not a few days', async () => {
+    // 5,000 cameras at the old flat 200 an hour is a day and a half, and the
+    // next week's wave of expiries starts before the last one is done.
+    mockCameraCount = 5000;
+    expect(await sweepLimit()).toBe(1250);
+  });
+
+  test('one pass is still bounded', async () => {
+    mockCameraCount = 100000;
+    expect(await sweepLimit()).toBe(2000);
   });
 });
 

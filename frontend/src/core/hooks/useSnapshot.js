@@ -14,6 +14,7 @@
 
 import { useEffect, useSyncExternalStore } from 'react';
 import api from '@/core/services/api';
+import { hasNoSavedPicture, noteSavedPicture } from '@/core/services/saved-pictures';
 
 const REFRESH_MS = 120_000;
 const MAX_IN_FLIGHT = 3;
@@ -95,6 +96,17 @@ export function requestSnapshot(monitorId, { force = false, cachedOnly = false }
   const hit = cache.get(monitorId);
   const recent = hit && Date.now() - hit.fetchedAt < REFRESH_MS && (cachedOnly || !hit.fromCache);
   if (!force && recent) return;
+  // The camera list already said this camera has no saved picture, so asking
+  // for one it is holding can only come back "nothing held". Answer from here
+  // and skip the round trip -- it is one request per camera per visit on a
+  // page that may show sixteen of them. Shaped like the server's own answer so
+  // nothing downstream can tell the difference: no url, fromCache set, which
+  // is what makes a page that needs a picture escalate to a real grab.
+  if (cachedOnly && !hit?.url && hasNoSavedPicture(monitorId)) {
+    cache.set(monitorId, { ...(hit || {}), fetchedAt: Date.now(), fromCache: true, error: 404, reason: null });
+    emit();
+    return;
+  }
   pending.add(key);
   queue.push({ id: monitorId, cachedOnly });
   pump();
@@ -112,6 +124,9 @@ export async function updateSavedPicture(monitorId) {
     // express.json() (strict) rejects with 400 before the route runs.
     const res = await api.post(`/stream/snapshot/${encodeURIComponent(monitorId)}/refresh`, {}, { timeout: 30_000 });
     if (res.status === 202) return { status: 'queued' };
+    // It has one now: a later cached-only request must not be answered from
+    // the list's old "none".
+    noteSavedPicture(monitorId, { capturedAt: res.data?.capturedAt || null });
     requestSnapshot(monitorId, { force: true });
     return { status: 'updated', capturedAt: res.data?.capturedAt || null };
   } catch (err) {

@@ -2,6 +2,7 @@ const asyncHandler = require('../middleware/asyncHandler');
 const { User, Camera, Subscription, Plan } = require('../models');
 const shinobiService = require('../services/shinobi.service');
 const streamingService = require('../services/drishyamStreaming.service');
+const liveSnapshot = require('../services/liveSnapshot.service');
 const { bus, EVENTS } = require('../events/bus');
 const logger = require('../config/logger');
 const AppError = require('../utils/AppError');
@@ -97,6 +98,11 @@ const getCameras = asyncHandler(async (req, res) => {
     fps: c.fps,
     status: c.status,
     mode: c.status === 'online' ? 'start' : 'stop',
+    // When the camera's reference picture was taken, and how big it is -- null
+    // when there is none. A page that shows a camera can now tell BEFORE asking
+    // whether there is a picture to ask for; it used to request a still per
+    // camera per visit and learn the answer from a 404.
+    lastSnapshot: liveSnapshot.savedPictureInfo(c),
   })));
 });
 
@@ -125,6 +131,7 @@ const getCamera = asyncHandler(async (req, res) => {
     fps: camera.fps,
     status: camera.status,
     mode: camera.status === 'online' ? 'start' : 'stop',
+    lastSnapshot: liveSnapshot.savedPictureInfo(camera),
   });
 });
 
