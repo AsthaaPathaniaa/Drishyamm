@@ -91,6 +91,16 @@ export function pictureChip({ snap, offline } = {}) {
  * its way to becoming a grab (see `nextAsk`) -- saying "no picture" then would
  * be wrong a second later.
  *
+ * NONE OF THESE STOP THE WORK, and the copy must not pretend they do. The
+ * drawing surface sits ABOVE the picture and is independent of it (ZoneCanvas
+ * renders the media `pointer-events-none`), so a zone can be placed on an
+ * empty surface and saved exactly as it would be over a picture. This text
+ * used to end "so there is nothing to draw on", which read as a dead end and
+ * sent operators away from a page that was still working -- on testing, for
+ * every camera at once, the day the surface stopped falling back to live
+ * video. What IS worth saying is that the scene is not visible, and -- when
+ * the camera's size is unknown too -- that the surface's shape is a guess.
+ *
  * @returns {{ title: string, detail: string, health: boolean }|null}
  */
 export function noPicture(snap) {
@@ -98,14 +108,19 @@ export function noPicture(snap) {
   if (snap.reason === 'never_connected') {
     return {
       title: 'Never connected',
-      detail: 'This camera has not sent a picture yet, so there is nothing to draw on.',
+      detail: 'This camera has not sent a picture yet. The zone can still be drawn and saved, on an empty surface.',
       health: true,
     };
   }
   if (snap.reason === 'expired') {
+    // Was 'No recent picture', from when an overdue picture was refused and
+    // this was the only word for it. An overdue picture is now served (see the
+    // service's loadSaved), so reaching here means there is no saved picture
+    // at all -- "no recent" would have the operator hunting for an old one
+    // that does not exist.
     return {
-      title: 'No recent picture',
-      detail: 'No recent picture of this camera is saved, so there is nothing to draw on.',
+      title: 'No picture saved',
+      detail: 'No picture of this camera is saved. The zone can still be drawn and saved, on an empty surface.',
       health: true,
     };
   }

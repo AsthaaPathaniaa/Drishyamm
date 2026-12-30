@@ -33,10 +33,17 @@
  * watching. A deferred grab goes back on the queue for RETRY_MS, MAX_TRIES
  * times at most.
  *
- * Expiry. An hourly sweep replaces (online camera) or deletes (offline, or
- * the grab fails) every saved picture older than SNAPSHOT_MAX_AGE_DAYS; a
- * bucket lifecycle rule on snapshots/ is the backstop if the sweep stops
- * (scripts/s3-snapshot-lifecycle.js).
+ * Expiry. An hourly sweep REPLACES every saved picture older than
+ * SNAPSHOT_MAX_AGE_DAYS on a camera that is online. It no longer deletes the
+ * ones it cannot replace. A camera that is offline, or whose grab keeps
+ * failing, holds on to its last picture, and that picture is still served --
+ * flagged stale, showing its real date -- because it is the only view of that
+ * camera anyone has, and deleting it is what left a zone editor with nothing
+ * to draw on for exactly the cameras that can never produce a new one. The
+ * replacement overwrites in place (one key per camera), so a picture leaves
+ * only when a newer one takes its slot. The bucket lifecycle rule on
+ * snapshots/ (scripts/s3-snapshot-lifecycle.js, SNAPSHOT_KEEP_DAYS) is the
+ * long-stop that bounds how long an unreplaceable picture is held.
  */
 
 const { spawn } = require('child_process');
@@ -282,7 +289,12 @@ function savedMeta(camera) {
  * here: the browser never addresses storage directly.
  */
 function savedPictureInfo(camera) {
-  const meta = usableSaved(camera);
+  // ANY age, because a picture of any age is now served (see loadSaved).
+  // Reporting only a fresh one here told the browser "no picture" for one it
+  // would in fact be handed -- and the list is what lets a page SKIP the
+  // instant `?cached=1` ask, so an overdue picture arrived a round trip late
+  // or, on an offline camera, looked like no picture at all.
+  const meta = savedMeta(camera);
   if (!meta) return null;
   return {
     capturedAt: meta.capturedAt,
@@ -322,8 +334,14 @@ async function persist(camera, jpeg, { at = Date.now(), source, reason } = {}) {
   return meta;
 }
 
-async function loadSaved(camera) {
-  const meta = usableSaved(camera);
+async function loadSaved(camera, { anyAge = false } = {}) {
+  // `anyAge` is the last-resort read. A picture past SNAPSHOT_MAX_AGE_DAYS is
+  // still the only view of this camera anybody has: served dated and stale it
+  // lets a zone be drawn, where refusing it stops the operator dead with no
+  // way back. Only `lastKnown` passes it -- an ONLINE camera still answers
+  // "nothing held" to a cached-only ask, so it goes and grabs a fresh one
+  // rather than settling for the old picture.
+  const meta = anyAge ? savedMeta(camera) : usableSaved(camera);
   if (!meta) return null;
   const at = Date.parse(meta.capturedAt);
   const memo = saved.get(camera.monitorId);
@@ -463,7 +481,8 @@ function offlineError(camera) {
 // Saved picture, then a recording frame, then nothing. `cause` is the failed
 // grab of an online camera, rethrown so it isn't reported as offline.
 async function lastKnown(camera, cause) {
-  const shot = (await loadSaved(camera)) || (await once(`${camera.monitorId}#rec`, () => fromLatestRecording(camera)));
+  const shot = (await loadSaved(camera, { anyAge: true }))
+    || (await once(`${camera.monitorId}#rec`, () => fromLatestRecording(camera)));
   if (shot) return { ...shot, stale: true };
   throw cause || offlineError(camera);
 }
@@ -609,7 +628,7 @@ async function runJob(job) {
     camera = await Camera.findByPk(job.cameraId);
     if (!camera) return 'gone';
     if (camera.status !== 'online') {
-      if (job.reason === 'expired') await expire(camera);
+      if (job.reason === 'expired') keepOverdue(camera);
       return 'offline';
     }
     const meta = usableSaved(camera);
@@ -623,7 +642,7 @@ async function runJob(job) {
     if (!result.deferred) return 'saved';
     if (job.tries >= MAX_TRIES) {
       logger.info('snapshot gave up', { monitorId: camera.monitorId, reason: job.reason, tries: job.tries });
-      if (job.reason === 'expired') await expire(camera);
+      if (job.reason === 'expired') keepOverdue(camera);
       return 'gave_up';
     }
     const { timer: _t, ...again } = job;
@@ -631,7 +650,7 @@ async function runJob(job) {
     return 'retry';
   } catch (err) {
     logger.warn('queued snapshot failed', { monitorId: job.monitorId, reason: job.reason, error: scrub(err.message) });
-    if (job.reason === 'expired' && camera) await expire(camera).catch(() => {});
+    if (job.reason === 'expired' && camera) keepOverdue(camera);
     return 'failed';
   } finally {
     queueSlots.release();
@@ -641,23 +660,19 @@ async function runJob(job) {
 // ── Expiry ───────────────────────────────────────────────────────────────────
 
 /**
- * Drop a camera's saved picture if it is past SNAPSHOT_MAX_AGE_DAYS. The row
- * is cleared only while it still points at that same picture, so one an
- * operator saved a moment ago is never removed.
- * @returns {Promise<boolean>} true when it was removed
+ * A picture is past SNAPSHOT_MAX_AGE_DAYS and could NOT be replaced -- the
+ * camera is offline, or its grab failed for good. Nothing is deleted: the
+ * picture stays as the camera's last known view and is still served, stale and
+ * dated. Deleting it here is the defect this replaced; it took the only thing a
+ * zone could be drawn on away from precisely the cameras that cannot produce a
+ * new one, and left no control anywhere in the product to get it back.
  */
-async function expire(camera) {
+function keepOverdue(camera) {
   const meta = savedMeta(camera);
-  if (!meta || Date.now() - Date.parse(meta.capturedAt) <= MAX_AGE_MS) return false;
-  const [, affected] = await sequelize.query(
-    `UPDATE cameras SET settings = JSON_REMOVE(settings, '$.lastSnapshot')
-      WHERE id = :id AND JSON_UNQUOTE(JSON_EXTRACT(settings, '$.lastSnapshot.capturedAt')) = :capturedAt`,
-    { replacements: { id: camera.id, capturedAt: meta.capturedAt }, type: QueryTypes.UPDATE },
-  );
-  if (!affected) return false;
-  saved.delete(camera.monitorId);
-  await s3Service.deleteRecording(meta.key).catch(() => {}); // logged there; the lifecycle rule is the backstop
-  logger.info('snapshot expired', { monitorId: camera.monitorId, capturedAt: meta.capturedAt });
+  if (!meta) return false;
+  logger.info('snapshot overdue, kept', {
+    monitorId: camera.monitorId, capturedAt: meta.capturedAt, reason: 'no replacement available',
+  });
   return true;
 }
 
@@ -674,9 +689,14 @@ async function sweepLimit() {
 }
 
 /**
- * Hourly: replace (online) or delete (offline) every saved picture older than
- * SNAPSHOT_MAX_AGE_DAYS, oldest first, at most SNAPSHOT_SWEEP_MAX a run (or,
+ * Hourly: replace every saved picture older than SNAPSHOT_MAX_AGE_DAYS on a
+ * camera that is ONLINE, oldest first, at most SNAPSHOT_SWEEP_MAX a run (or,
  * unset, a share of the cameras on the installation).
+ *
+ * An offline camera's overdue picture is KEPT, not deleted. There is nothing to
+ * put in its place, and the picture is the only view of that camera the product
+ * has; it is served stale and dated instead (see loadSaved). `kept` counts
+ * those, so the log still shows the sweep found them.
  */
 async function sweep() {
   const limit = await sweepLimit();
@@ -688,14 +708,14 @@ async function sweep() {
       LIMIT :limit`,
     { replacements: { cutoff, limit }, type: QueryTypes.SELECT },
   );
-  const stats = { expired: rows.length, queued: 0, deleted: 0 };
+  const stats = { expired: rows.length, queued: 0, kept: 0 };
   if (!rows.length) return stats;
   const cameras = await Camera.findAll({ where: { id: rows.map((r) => r.id) } });
   for (const camera of cameras) {
     if (camera.status === 'online') {
       if (enqueue({ cameraId: camera.id, monitorId: camera.monitorId, reason: 'expired' }, 0)) stats.queued += 1;
-    } else if (await expire(camera).catch(() => false)) {
-      stats.deleted += 1;
+    } else if (keepOverdue(camera)) {
+      stats.kept += 1;
     }
   }
   logger.info('snapshot sweep', stats);
@@ -736,5 +756,5 @@ module.exports = {
   sweep,
   startSweep,
   stopSweep,
-  _internals: { pickSource, scrub, jpegSize, runJob, expire, sweepLimit, cache, saved, queued, readyCounts, FRESH_MS, STALE_MS, MAX_AGE_MS, MANUAL_MIN_MS, NVR_VIEW_BUDGET, FLAP_MIN_MS, RETRY_MS, MAX_TRIES, FRESHEN_MS },
+  _internals: { pickSource, scrub, jpegSize, runJob, keepOverdue, sweepLimit, cache, saved, queued, readyCounts, FRESH_MS, STALE_MS, MAX_AGE_MS, MANUAL_MIN_MS, NVR_VIEW_BUDGET, FLAP_MIN_MS, RETRY_MS, MAX_TRIES, FRESHEN_MS },
 };

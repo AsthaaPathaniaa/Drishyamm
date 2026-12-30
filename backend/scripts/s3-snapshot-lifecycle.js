@@ -1,8 +1,17 @@
 /**
- * Safety net for saved camera reference pictures: a bucket lifecycle rule that
- * deletes snapshots/ objects SNAPSHOT_MAX_AGE_DAYS + 1 days (default 15) after
- * they were last written. The hourly sweep in liveSnapshot.service normally
- * replaces or deletes them at 14 days; this only matters if the sweep stops.
+ * Long-stop for saved camera reference pictures: a bucket lifecycle rule that
+ * deletes snapshots/ objects SNAPSHOT_KEEP_DAYS days (default 365) after they
+ * were last written.
+ *
+ * This is NOT the expiry rule any more, and the difference matters. The sweep
+ * in liveSnapshot.service replaces a picture older than SNAPSHOT_MAX_AGE_DAYS
+ * (14) while the camera is online, and KEEPS it when it cannot be replaced --
+ * an offline camera's last picture is the only view of it the product has, and
+ * a zone editor with no picture cannot be drawn on. A rule set at 15 days would
+ * delete exactly those pictures a day after the sweep decided to keep them,
+ * quietly undoing that. So this bounds how long an unreplaceable picture is
+ * held, and nothing else; set SNAPSHOT_KEEP_DAYS to whatever the installation's
+ * retention policy says.
  *
  * A bucket has ONE lifecycle configuration and PUT replaces all of it, so this
  * reads the current rules, swaps in only the rule with our ID, and writes the
@@ -13,7 +22,8 @@
  *
  * Uses the app's S3_* settings (same bucket and credentials as the backend).
  * If the bucket is managed by the provider's console instead, create the rule
- * there: prefix "snapshots/", expire current versions after 15 days.
+ * there: prefix "snapshots/", expire current versions after SNAPSHOT_KEEP_DAYS
+ * days -- NOT 15, which would delete the pictures the sweep deliberately kept.
  */
 
 const crypto = require('crypto');
@@ -24,7 +34,9 @@ const {
 const s3 = require('../src/services/s3.service');
 
 const RULE_ID = 'drishyam-snapshots-expiry';
-const days = (parseInt(process.env.SNAPSHOT_MAX_AGE_DAYS, 10) || 14) + 1;
+// Deliberately NOT derived from SNAPSHOT_MAX_AGE_DAYS: that is when a picture
+// wants replacing, not when it stops being worth keeping.
+const days = parseInt(process.env.SNAPSHOT_KEEP_DAYS, 10) || 365;
 const apply = process.argv.includes('--apply');
 
 async function currentRules() {
