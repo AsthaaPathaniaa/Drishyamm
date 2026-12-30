@@ -30,4 +30,11 @@ const bulkQuality = Joi.object({
   streamQuality: Joi.any().optional(),
 });
 
-module.exports = { createGroup, bulkRetention, bulkQuality };
+const noiseLevel = Joi.string().valid('off', 'light', 'strong').required();
+const noiseSuppression = Joi.object({ noiseSuppression: noiseLevel });
+const bulkNoiseSuppression = Joi.object({
+  monitorIds:       Joi.array().items(Joi.string().max(64)).min(1).required(),
+  noiseSuppression: noiseLevel,
+});
+
+module.exports = { createGroup, bulkRetention, bulkQuality, noiseSuppression, bulkNoiseSuppression };

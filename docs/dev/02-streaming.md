@@ -850,16 +850,26 @@ RTSP reconnects produce many short fragments instead of clean 10-minute segments
 3. **Probe** each with `ffprobe` for real duration; unreadable files are deleted (a corrupt header
    is not recoverable and would jam the batch forever). The probe has a 15 s kill timer so a stalled
    NFS read can't leak a zombie holding an FD.
+   Then, if the camera's `noiseSuppression` is `light` or `strong`, **denoise** it in place
+   (`denoiseSegment`): video copied, audio track 1 = clean voice (default), track 2 = the original
+   sound. The file is tagged (`comment=drishyam-denoised`) so a retry never filters it twice, and on
+   any failure the segment stays as recorded.
 4. **Plan batches** (`planBatches`): a segment ≥ `STITCH_BELOW_SEC` (default 120 s, env
    `RECORDING_STITCH_BELOW_SEC`) is a batch of one. Short segments merge with adjacent short
    segments while the inter-segment gap ≤ `STITCH_MAX_GAP_SEC` (5 s) and the cumulative duration
-   ≤ `STITCH_MAX_BATCH_SEC` (15 min).
+   ≤ `STITCH_MAX_BATCH_SEC` (15 min). Denoised and untouched segments are never joined: their track
+   counts differ.
 5. **Materialise** (`ffmpegConcat`): `-f concat -c:v copy -c:a aac -movflags +faststart -fflags +genpts`.
    Video is stream-copied (lossless, fast). Audio is **re-encoded to AAC** because MP4 cannot hold
    `pcm_s16be`, which some cameras emit — with `-c copy` the whole stitch failed and the recording
    was lost. `+faststart` puts the moov atom first so the stored MP4 is seekable in a browser
    without a full download.
 6. **Upload** with a human-readable name: `14-23-45_to_14-33-45_10m.mp4`.
+
+**Noise suppression elsewhere.** The filter is defined once, in `utils/nvrAudio.js` (`noiseFilter`).
+Live sound and NVR replay sound use it in `liveAudio.service.js`; the level travels in the audio
+ticket. Evidence packs, NVR exports and speech search deliberately get the unfiltered sound. The
+WebRTC/HLS fallback players read MediaMTX directly, so they are unfiltered too.
 
 ### 9.4 S3 tiering
 

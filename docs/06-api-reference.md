@@ -145,6 +145,8 @@ Every route is JWT-authenticated and takes a `groupKey` (which is `null` in Stre
 | POST | `/groups/:groupId/quality` | JWT | Group default stream quality (`auto`/`main`/`sub`). |
 | POST | `/groups/:groupId/cameras/quality` | JWT + Joi `bulkQuality` | Bulk per-camera quality. Body `{ monitorIds: [...], streamQuality }`. |
 | POST | `/groups/:groupId/cameras/:monitorId/quality` | JWT | Per-camera quality override. |
+| POST | `/groups/:groupId/cameras/noise-suppression` | JWT + Joi `bulkNoiseSuppression` | Bulk noise suppression. Body `{ monitorIds: [...], noiseSuppression }`. |
+| POST | `/groups/:groupId/cameras/:monitorId/noise-suppression` | JWT + Joi `noiseSuppression` | Noise suppression of a camera's sound: `off`, `light` or `strong`. Restarts its live sound. |
 | GET | `/groups/:groupId/recordings` | JWT | Recording list for every camera in the group (object storage). |
 | GET | `/groups/:groupId/cameras/:monitorId/recordings` | JWT | Recording list for one camera. |
 | GET | `/groups/:groupId/recordings/play?key=` | JWT | Fresh presigned playback URL for one object (TTL from `RECORDING_PLAY_URL_TTL_SEC`, default 4 h). |

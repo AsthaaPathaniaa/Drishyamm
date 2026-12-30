@@ -29,6 +29,7 @@
 //   joiner: it gets the init and the next fragment.
 const { spawn } = require('node:child_process');
 const logger = require('../config/logger');
+const { noiseFilter } = require('../utils/nvrAudio');
 
 const IDLE_MS      = parseInt(process.env.AUDIO_IDLE_MS || '5000', 10);
 const STALL_MS     = parseInt(process.env.AUDIO_STALL_MS || '10000', 10);
@@ -52,7 +53,8 @@ function sendInit(s, ws) {
   send(ws, s.init);
 }
 
-function ffmpegArgs(input) {
+function ffmpegArgs(input, noiseLevel = null) {
+  const denoise = noiseFilter(noiseLevel);
   return [
     '-hide_banner', '-loglevel', 'error', '-nostdin',
     '-rtsp_transport', 'tcp',
@@ -66,7 +68,9 @@ function ffmpegArgs(input) {
     // async: fill gaps in the camera's timestamps with silence (and drop
     // overlaps), so the browser gets one continuous track, not holes it
     // would stop at.
-    '-af', 'aresample=async=1000:first_pts=0',
+    // Noise suppression, when the camera has it on, runs first: at the camera's
+    // own sample rate, before the upsample to 48 kHz.
+    '-af', `${denoise ? `${denoise},` : ''}aresample=async=1000:first_pts=0`,
     '-c:a', 'aac', '-ar', '48000', '-ac', '1', '-b:a', '64k',
     '-f', 'mp4', '-movflags', 'empty_moov+default_base_moof',
     '-frag_duration', '100000',
@@ -100,7 +104,7 @@ async function spawnAudio(s) {
   if (s.stopped) return;
   const input = await resolveInput(s);
   if (s.stopped) return;
-  const proc = spawn('ffmpeg', ffmpegArgs(input), { stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn('ffmpeg', ffmpegArgs(input, s.noiseLevel), { stdio: ['ignore', 'pipe', 'pipe'] });
   s.proc = proc;
   s.startedAt = Date.now();
   s.lastFragAt = 0;
@@ -203,8 +207,9 @@ function touchIdle(s) {
  * nvrUrl; for a recording replay also direct (read nvrUrl, never Stream
  * Service), priority (NVR open queue) and noAudioKey (a camera without sound
  * is remembered per camera, not per replay URL, which changes on every seek).
+ * noiseLevel: the camera's noise suppression ('off' | 'light' | 'strong').
  */
-function addListener(ws, { path, monitorId, nvrUrl = null, direct = false, priority, noAudioKey = null }) {
+function addListener(ws, { path, monitorId, nvrUrl = null, direct = false, priority, noAudioKey = null, noiseLevel = null }) {
   const key = nvrUrl || path;
   if ((_noAudio.get(noAudioKey || key) || 0) > Date.now()) {
     send(ws, JSON.stringify({ type: 'noaudio' }));
@@ -213,7 +218,7 @@ function addListener(ws, { path, monitorId, nvrUrl = null, direct = false, prior
   }
   let s = _streams.get(key);
   if (!s) {
-    s = { key, path, monitorId, nvrUrl, direct, priority, noAudioKey, listeners: new Set(), init: null, proc: null, stopped: false, restarts: 0, idleTimer: null };
+    s = { key, path, monitorId, nvrUrl, direct, priority, noAudioKey, noiseLevel, listeners: new Set(), init: null, proc: null, stopped: false, restarts: 0, idleTimer: null };
     _streams.set(key, s);
     spawnAudio(s).catch((e) => logger.error('liveAudio: spawn failed', { path, error: e.message }));
   }
@@ -224,6 +229,17 @@ function addListener(ws, { path, monitorId, nvrUrl = null, direct = false, prior
     s.listeners.delete(ws);
     touchIdle(s);
   });
+}
+
+/**
+ * Stop a camera's LIVE sound after its noise setting changed. Browsers that are
+ * listening reconnect by themselves with a new ticket, which carries the new
+ * level. Replays (`direct`) are left alone; they use it when next opened.
+ */
+function restartCameraAudio(monitorId) {
+  for (const s of [..._streams.values()]) {
+    if (s.monitorId === monitorId && !s.direct) stopAudio(s.key);
+  }
 }
 
 /** Kill audio streams that went silent; the exit handler restarts them. */
@@ -250,4 +266,4 @@ function stats() {
   }));
 }
 
-module.exports = { addListener, stopAudio, stats, MIME, _internals: { ffmpegArgs, sweepStalled, streams: _streams, noAudio: _noAudio } };
+module.exports = { addListener, stopAudio, restartCameraAudio, stats, MIME, _internals: { ffmpegArgs, sweepStalled, streams: _streams, noAudio: _noAudio } };

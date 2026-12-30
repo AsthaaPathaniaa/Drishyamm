@@ -78,6 +78,12 @@ module.exports = (sequelize) => {
         type: DataTypes.ENUM('auto', 'main', 'sub'),
         allowNull: true,
       },
+      // Fan / air / hiss filtering of this camera's sound (utils/nvrAudio
+      // noiseFilter): live, NVR replay and newly stored recordings. NULL = off.
+      noiseSuppression: {
+        type: DataTypes.ENUM('off', 'light', 'strong'),
+        allowNull: true,
+      },
       status: {
         type: DataTypes.ENUM('online', 'offline'),
         defaultValue: 'offline',

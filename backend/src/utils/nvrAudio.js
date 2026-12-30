@@ -20,4 +20,26 @@ const AAC_AUDIO_ARGS = Object.freeze([
   '-af', 'aresample=async=1',
 ]);
 
-module.exports = { AAC_AUDIO_ARGS };
+// Noise suppression, per camera (Camera.noiseSuppression).
+//   • highpass  removes the rumble below speech: wind, air blast, motor hum.
+//   • afftdn    lowers steady noise (fan, AC, hiss) by up to `nr` dB; sound
+//               below about `nf` dB counts as noise. Do NOT add tn=1 (track
+//               the noise floor): measured on speech with fan noise, it left
+//               2-3 dB of reduction where the fixed floor gives 7-20 dB.
+// Chosen over a speech-only AI filter on purpose: that would also remove
+// breaking glass, bangs and footsteps, which a security recording must keep.
+//
+// Not part of AAC_AUDIO_ARGS: evidence packs, NVR exports and speech search
+// use those args and must get the sound as the camera sent it.
+const NOISE_LEVELS = Object.freeze(['off', 'light', 'strong']);
+const NOISE_FILTERS = Object.freeze({
+  light:  'highpass=f=120,afftdn=nr=12:nf=-30',
+  strong: 'highpass=f=150,afftdn=nr=20:nf=-25',
+});
+
+/** ffmpeg audio filter for a level, or null for off / unset / unknown. */
+function noiseFilter(level) {
+  return Object.hasOwn(NOISE_FILTERS, level ?? '') ? NOISE_FILTERS[level] : null;
+}
+
+module.exports = { AAC_AUDIO_ARGS, NOISE_LEVELS, noiseFilter };

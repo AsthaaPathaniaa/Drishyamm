@@ -66,6 +66,10 @@ router.post('/:groupId/quality', ctrl.setGroupQuality);
 router.post('/:groupId/cameras/quality', validate(groupSchema.bulkQuality), ctrl.setCamerasQualityBulk);       // bulk
 router.post('/:groupId/cameras/:monitorId/quality', ctrl.setCameraQuality);
 
+// ── Noise suppression (off/light/strong) — live sound and new recordings ─────
+router.post('/:groupId/cameras/noise-suppression', validate(groupSchema.bulkNoiseSuppression), ctrl.setCamerasNoiseSuppressionBulk); // bulk
+router.post('/:groupId/cameras/:monitorId/noise-suppression', validate(groupSchema.noiseSuppression), ctrl.setCameraNoiseSuppression);
+
 // ── S3 Recordings ────────────────────────────────────────────
 // GET /api/groups/:groupId/recordings              → all cameras in group
 // GET /api/groups/:groupId/cameras/:monitorId/recordings  → single camera

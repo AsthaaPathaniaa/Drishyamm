@@ -186,6 +186,24 @@ export function useSetCamerasQualityBulk() {
   });
 }
 
+// ─── Noise suppression ──────────────────────────────────────────────────────
+export function useSetCameraNoiseSuppression() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, monitorId, noiseSuppression }) =>
+      cameraGroupService.setCameraNoiseSuppression(groupId, monitorId, noiseSuppression),
+    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.groups }),
+  });
+}
+export function useSetCamerasNoiseSuppressionBulk() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, monitorIds, noiseSuppression }) =>
+      cameraGroupService.setCamerasNoiseSuppressionBulk(groupId, monitorIds, noiseSuppression),
+    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.groups }),
+  });
+}
+
 // ─── Recordings ─────────────────────────────────────────────────────────────
 export function useGroupRecordings(groupId, date, options = {}) {
   return useQuery({

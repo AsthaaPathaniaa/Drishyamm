@@ -569,9 +569,9 @@ function issueTicket({ userId, monitorId, path, variant, nvrUrl = null, once = f
  * Ticket for the audio-only socket (liveAudio.service). Starts nothing: the
  * audio stream starts when the socket connects and stops when it leaves.
  */
-function issueAudioTicket({ userId, monitorId, path, nvrUrl = null, direct = false, priority, noAudioKey = null }) {
+function issueAudioTicket({ userId, monitorId, path, nvrUrl = null, direct = false, priority, noAudioKey = null, noiseLevel = null }) {
   const ticket = crypto.randomBytes(18).toString('base64url');
-  _tickets.set(ticket, { audio: true, userId, monitorId, path, nvrUrl, direct, priority, noAudioKey, expires: Date.now() + TICKET_MS });
+  _tickets.set(ticket, { audio: true, userId, monitorId, path, nvrUrl, direct, priority, noAudioKey, noiseLevel, expires: Date.now() + TICKET_MS });
   return ticket;
 }
 

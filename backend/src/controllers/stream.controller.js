@@ -360,7 +360,7 @@ const liveTicket = asyncHandler(async (req, res) => {
   if (req.query.audio === '1') {
     const path = await streamService.ensureLivePath(camera, { variant });
     const nvrUrl = streamService.liveNvrUrl(camera, variant);
-    const ticket = relay.issueAudioTicket({ userId: req.user.id, monitorId, path, nvrUrl });
+    const ticket = relay.issueAudioTicket({ userId: req.user.id, monitorId, path, nvrUrl, noiseLevel: camera.noiseSuppression });
     return res.json({ ticket, path, variant, audio: true });
   }
   let transcode = req.query.transcode === '1';

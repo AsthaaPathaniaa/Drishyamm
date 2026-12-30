@@ -31,6 +31,42 @@ describe('liveAudio ffmpeg args', () => {
   });
 });
 
+describe('liveAudio noise suppression', () => {
+  const af = (level) => {
+    const args = audio._internals.ffmpegArgs('rtsp://example/cam', level);
+    return args[args.indexOf('-af') + 1];
+  };
+
+  test('off, unset and unknown levels leave the sound as it was', () => {
+    for (const level of ['off', null, undefined, 'loud', 'constructor']) {
+      expect(af(level)).toBe('aresample=async=1000:first_pts=0');
+    }
+  });
+
+  test('light and strong filter before the resample, and differ', () => {
+    for (const level of ['light', 'strong']) {
+      expect(af(level)).toMatch(/^highpass=.*,afftdn=.*,aresample=async=1000:first_pts=0$/);
+    }
+    expect(af('light')).not.toBe(af('strong'));
+  });
+
+  test('a changed setting restarts that camera\'s live sound only, not replays', () => {
+    const { streams } = audio._internals;
+    const add = (key, monitorId, direct) => {
+      const s = { key, path: key, monitorId, direct, listeners: new Set([fakeWs()]), proc: null };
+      streams.set(key, s);
+      return [...s.listeners][0];
+    };
+    const live = add('live-a', 'a', false);
+    add('replay-a', 'a', true);
+    add('live-b', 'b', false);
+    audio.restartCameraAudio('a');
+    expect(live.closed).toBe(true);
+    expect([...streams.keys()]).toEqual(['replay-a', 'live-b']);
+    streams.clear();
+  });
+});
+
 describe('liveAudio listeners', () => {
   afterEach(() => {
     audio._internals.noAudio.clear();
