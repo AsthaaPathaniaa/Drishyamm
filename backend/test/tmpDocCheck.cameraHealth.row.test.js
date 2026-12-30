@@ -15,5 +15,5 @@ test('health rows carry lastSeenAt', async () => {
   Camera.findAll.mockResolvedValue([{ id: 'c1', monitorId: 'abc', name: 'Gate 1', status: 'online', lastSeenAt: seen }]);
   const { cameras } = await computeHealth('user-1');
   expect(cameras[0].status).toEqual('standby');
-  expect(cameras[0].lastSeenAt).toEqual(seen);
+  expect(cameras[0].lastSeenAt).toBe(seen.toISOString());   // the API sends ISO text
 });

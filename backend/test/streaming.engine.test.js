@@ -1,8 +1,8 @@
-const MediaMTXEngine = require('../src/services/streaming/MediaMTXEngine');
+const StreamServiceEngine = require('../src/services/streaming/StreamServiceEngine');
 
 /** Fresh engine per test with real backoff stubbed out (no waiting). */
 function engine() {
-  const e = new MediaMTXEngine();
+  const e = new StreamServiceEngine();
   e._sleep = () => Promise.resolve();
   return e;
 }
