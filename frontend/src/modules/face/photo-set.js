@@ -57,12 +57,13 @@ export const PHOTO_HINT = 'Add front, left and right views';
  * what happened to the rest. Each rejection names the file, because the
  * operator picked these out of a folder and knows them by name.
  *
- * `photos` entries are `{ file, key }`. The key is what React draws by and
+ * `photos` entries are `{ file, key }`, plus `origin` when the photo came from
+ * somewhere other than the operator's own file picker. The key is what React draws by and
  * what a remove button removes by -- a name is not unique (two folders can
  * each hold `photo.jpg`) and an index shifts under every removal, so neither
  * can identify a row that is about to be deleted.
  */
-export function addPhotos(current, incoming, { max = MAX_PHOTOS } = {}) {
+export function addPhotos(current, incoming, { max = MAX_PHOTOS, origin = null } = {}) {
   const photos = [...(current || [])];
   const rejected = [];
   for (const file of Array.from(incoming || [])) {
@@ -97,7 +98,12 @@ export function addPhotos(current, incoming, { max = MAX_PHOTOS } = {}) {
       rejected.push({ name: file.name || 'file', reason: 'limit', message: `Only ${max} photos can be added at once — ${file.name || 'this photo'} was not added.` });
       continue;
     }
-    photos.push({ file, key: photoKey(file, photos.length) });
+    // `origin` marks a photo the operator did not choose -- today, the live
+    // detection they clicked on. The strip labels those, because a picture
+    // that simply appeared on the form, with nothing saying where it came
+    // from, is a picture nobody can check before it becomes somebody's
+    // identity. Absent on a photo picked from disk: its own file name says.
+    photos.push({ file, key: photoKey(file, photos.length), ...(origin ? { origin } : {}) });
   }
   return { photos, rejected };
 }

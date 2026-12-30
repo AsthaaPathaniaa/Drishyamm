@@ -48,7 +48,7 @@ function Action({ icon, children, onClick, primary = false }) {
  * and the weight of everything stay the same so the drawer reads as one
  * component whatever opened it.
  */
-export default function EventDetailDrawer({ event, open, onOpenChange, onViewCamera, onAddToWatchlist, demo = false }) {
+export default function EventDetailDrawer({ event, open, onOpenChange, onViewCamera, onAddToWatchlist, canWatchlist = true, demo = false }) {
   const navigate = useNavigate();
   const [acked, setAcked] = useState(false);
   const [acking, setAcking] = useState(false);
@@ -77,7 +77,14 @@ export default function EventDetailDrawer({ event, open, onOpenChange, onViewCam
     actions = (
       <>
         {event.isUnknown
-          ? <Action icon={UserPlus} primary onClick={() => onAddToWatchlist?.(event)}>Add to Watchlist</Action>
+          // "Add to Watchlist" only where the account can actually reach the
+          // watchlist. Where it cannot, the same button enrols the face and
+          // sets no level -- which is what it has always done, and calling
+          // that a watchlist is the promise that made an operator believe
+          // they were being alerted about somebody when they were not.
+          ? <Action icon={UserPlus} primary onClick={() => onAddToWatchlist?.(event)}>
+              {canWatchlist ? 'Add to Watchlist' : 'Register this face'}
+            </Action>
           : <Action icon={UserSearch} primary onClick={goTrackPerson}>View Person</Action>}
         <Action icon={Footprints} onClick={goTrackPerson}>Track</Action>
         <Action icon={Cctv} onClick={goLive}>View Live</Action>

@@ -23,7 +23,7 @@
  * layout can be reviewed on an empty account — flagged in the header.
  */
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Brain, ChevronDown, Cctv, LayoutGrid, List, MapPinned, MoreHorizontal, Map as MapIcon,
@@ -37,6 +37,9 @@ import AiSetupDrawer from '@/core/components/AiSetupDrawer';
 import { on as onSocket, connectSocket } from '@/core/services/socket';
 import { AI_BASE, AI_WS } from '@/core/config/endpoints';
 import { cn } from '@/core/lib/utils';
+import { useAuthStore } from '@/core/store/authStore';
+import { makeEntitlement } from '@/core/nav/entitlements';
+import { seedFromEvent } from '@/modules/face/detection-seed';
 import { toneClass } from '@/core/ui/tone';
 import { EmptyState } from '@/core/ui/states';
 import { Button } from '@/core/ui/button';
@@ -579,6 +582,11 @@ export default function AiFeed() {
   const [savingZones, setSavingZones] = useState(false);
   const [registerOpen, setRegisterOpen] = useState(false);
   const [registerName, setRegisterName] = useState('');
+  const navigate = useNavigate();
+  // Whether this account has Known people at all. Not the boundary -- the
+  // /watchlist route refuses the same accounts -- but an operator must not be
+  // offered an action that lands them on a page they cannot open.
+  const canWatchlist = makeEntitlement(useAuthStore((st) => st.user)).has('face_watchlist');
   const cardRefs = useRef(new Map());
   const timersRef = useRef({});
 
@@ -659,6 +667,36 @@ export default function AiFeed() {
   const openRegister = (name = '') => {
     setRegisterName(name);
     setRegisterOpen(true);
+  };
+
+  /**
+   * Add the person in THIS detection to the watchlist.
+   *
+   * Two defects are answered here, and the second is the dangerous one.
+   *
+   * It used to open the little "Register a face" dialog on this page, which
+   * (a) asked for a photo from disk while the detected face was on screen a
+   * few pixels away, and (b) posted no watch level at all -- the face service
+   * defaults a missing level to NONE, so a button labelled "Add to Watchlist"
+   * enrolled an ordinary known person and raised no alert when that face came
+   * back. Nothing on screen said so; the operator believed they were being
+   * watched for and they were not.
+   *
+   * So the action now goes to the real add-a-person form on Known people,
+   * carrying the clicked detection's picture and arriving with the watch level
+   * already set to Watchlist. That form is the only one that can take all five
+   * photos, ask for the level and reason, and report the service's verdict on
+   * each photo -- the three things a cut-down copy on this page would have had
+   * to grow, and drift from, one at a time.
+   *
+   * An account without the Known people feature cannot be sent there, so it
+   * keeps the old dialog, and the drawer calls the action "Register a face"
+   * for them rather than promising a watchlist nobody can reach.
+   */
+  const addToWatchlist = (event) => {
+    setOpenEvent(null);
+    if (!canWatchlist || demo) { openRegister(''); return; }
+    navigate('/watchlist', { state: { seedDetection: seedFromEvent(event), seedWatchLevel: 'watchlist' } });
   };
 
   const enterDemo = () => setSearchParams((p) => { const n = new URLSearchParams(p); n.set('demo', '1'); return n; });
@@ -937,7 +975,8 @@ export default function AiFeed() {
           const cam = cameras.find((c) => c.monitorId === monitorId);
           if (cam) openCamera(cam);
         }}
-        onAddToWatchlist={() => { setOpenEvent(null); openRegister(''); }}
+        onAddToWatchlist={addToWatchlist}
+        canWatchlist={canWatchlist && !demo}
         demo={demo}
       />
 
