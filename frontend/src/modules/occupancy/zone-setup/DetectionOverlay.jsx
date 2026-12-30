@@ -36,7 +36,7 @@ export default function DetectionOverlay({ monitorId, polygon, frame, running, e
           // one: the boxes below are this page's own judgement, and the
           // detector's would be drawn on top of them.
           <div className="absolute inset-0">
-            <MediaAspectContext.Provider value={setMediaAspect}><CleanFeed monitorId={monitorId} /></MediaAspectContext.Provider>
+            <MediaAspectContext.Provider value={setMediaAspect}><CleanFeed live monitorId={monitorId} /></MediaAspectContext.Provider>
           </div>
         ) : (
           <div className="absolute inset-0 grid place-items-center text-body text-white/40">
