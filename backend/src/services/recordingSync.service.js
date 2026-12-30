@@ -27,6 +27,7 @@ const axios         = require('axios');
 const logger          = require('../config/logger');
 const config          = require('../config/env');
 const s3Service       = require('./s3.service');
+const { noiseFilter } = require('../utils/nvrAudio');
 const streamingService = require('./drishyamStreaming.service');
 
 // Lazy-loaded to avoid circular dependency with models/index.js
@@ -207,7 +208,8 @@ async function sweepStaleTempFiles(dir, matcher) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Probe a media file for its duration in seconds.
+ * Probe a segment: { durationSec, hasAudio, denoised }. `denoised` means
+ * denoiseSegment has already been over it.
  * Returns null on probe failure (corrupt header etc.) so callers can skip the file.
  */
 // A hung ffprobe/ffmpeg (corrupt file, stalled disk/NFS) would otherwise never
@@ -220,6 +222,11 @@ const CONCAT_TIMEOUT_MS = 10 * 60_000;    // -c copy is fast; only kills true ha
 // stitch runs longer than CONCAT_TIMEOUT_MS). Swept each sync pass.
 const STALE_TEMP_MS = 2 * CONCAT_TIMEOUT_MS;
 
+// Container comment that marks a segment denoiseSegment has rewritten. It lives
+// in the file, so it survives a restart: a segment whose upload failed comes
+// round again next pass and must not be filtered twice.
+const DENOISED_TAG = 'drishyam-denoised';
+
 /** Kill a spawned child (TERM then KILL) and swallow errors. */
 function killChild(child) {
   try { child.kill('SIGTERM'); } catch (_) {}
@@ -227,12 +234,12 @@ function killChild(child) {
   setTimeout(() => { try { child.kill('SIGKILL'); } catch (_) {} }, 2000).unref?.();
 }
 
-function probeDurationSec(filePath) {
+function probeSegment(filePath) {
   return new Promise((resolve) => {
     const ff = spawn('ffprobe', [
       '-v', 'error',
-      '-show_entries', 'format=duration',
-      '-of', 'default=noprint_wrappers=1:nokey=1',
+      '-show_entries', 'format=duration:format_tags=comment:stream=codec_type',
+      '-of', 'json',
       filePath,
     ]);
     let out = '';
@@ -253,8 +260,46 @@ function probeDurationSec(filePath) {
         logger.debug('ffprobe non-zero exit', { filePath, code, err: err.slice(-200) });
         return done(null);
       }
-      const sec = parseFloat(out.trim());
-      done(Number.isFinite(sec) ? sec : null);
+      try {
+        const info = JSON.parse(out);
+        const sec = parseFloat(info.format?.duration);
+        if (!Number.isFinite(sec)) return done(null);
+        return done({
+          durationSec: sec,
+          hasAudio:    (info.streams || []).some((x) => x.codec_type === 'audio'),
+          denoised:    info.format?.tags?.comment === DENOISED_TAG,
+        });
+      } catch { return done(null); }
+    });
+  });
+}
+
+/** Run ffmpeg to completion. Resolves true on success, false on error or timeout. */
+function runFfmpeg(args, what) {
+  return new Promise((resolve) => {
+    const ff = spawn('ffmpeg', args);
+    let err = '';
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => {
+      logger.warn(`ffmpeg ${what} timed out; killing`, { output: args[args.length - 1], ms: CONCAT_TIMEOUT_MS });
+      killChild(ff);
+      finish(false);
+    }, CONCAT_TIMEOUT_MS);
+    timer.unref?.();
+    ff.stderr.on('data', (d) => { err += d; });
+    ff.on('error', () => finish(false));
+    ff.on('close', (code) => {
+      if (code !== 0) {
+        logger.warn(`ffmpeg ${what} failed`, { code, err: err.slice(-300) });
+        return finish(false);
+      }
+      finish(true);
     });
   });
 }
@@ -274,50 +319,29 @@ async function ffmpegConcat(inputPaths, outputPath) {
   const listBody = inputPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n');
   await fs.promises.writeFile(listPath, listBody, 'utf8');
 
-  return new Promise((resolve) => {
-    const ff = spawn('ffmpeg', [
-      '-y',
-      '-loglevel', 'error',
-      '-f', 'concat', '-safe', '0',
-      '-i', listPath,
-      // Video stays lossless (stream copy). Audio is re-encoded to AAC because
-      // MP4 can't hold PCM (pcm_s16be) — some cameras emit it, and `-c copy`
-      // then failed the whole stitch ("codec pcm_s16be not supported in mp4"),
-      // losing the recording. AAC is a no-op cost when there's no/already-AAC audio.
-      '-c:v', 'copy',
-      '-c:a', 'aac',
-      // Put the moov atom at the front so the stored MP4 is instantly seekable
-      // in the browser (progressive playback) instead of needing a full download.
-      '-movflags', '+faststart',
-      // Avoid negative timestamps after concat (some cameras emit them at boundaries)
-      '-fflags', '+genpts',
-      outputPath,
-    ]);
-    let err = '';
-    let settled = false;
-    const finish = (val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fs.promises.unlink(listPath).catch(() => {});
-      resolve(val);
-    };
-    const timer = setTimeout(() => {
-      logger.warn('ffmpeg concat timed out; killing', { outputPath, ms: CONCAT_TIMEOUT_MS });
-      killChild(ff);
-      finish(false);
-    }, CONCAT_TIMEOUT_MS);
-    timer.unref?.();
-    ff.stderr.on('data', (d) => { err += d; });
-    ff.on('error', () => finish(false));
-    ff.on('close', (code) => {
-      if (code !== 0) {
-        logger.warn('ffmpeg concat failed', { code, err: err.slice(-300) });
-        return finish(false);
-      }
-      finish(true);
-    });
-  });
+  const ok = await runFfmpeg([
+    '-y',
+    '-loglevel', 'error',
+    '-f', 'concat', '-safe', '0',
+    '-i', listPath,
+    // Video stays lossless (stream copy). Audio is re-encoded to AAC because
+    // MP4 can't hold PCM (pcm_s16be) — some cameras emit it, and `-c copy`
+    // then failed the whole stitch ("codec pcm_s16be not supported in mp4"),
+    // losing the recording. AAC is a no-op cost when there's no/already-AAC audio.
+    // All audio tracks: a denoised segment has two (clean, original), and
+    // without -map ffmpeg would keep only one.
+    '-map', '0:v:0', '-map', '0:a?',
+    '-c:v', 'copy',
+    '-c:a', 'aac',
+    // Put the moov atom at the front so the stored MP4 is instantly seekable
+    // in the browser (progressive playback) instead of needing a full download.
+    '-movflags', '+faststart',
+    // Avoid negative timestamps after concat (some cameras emit them at boundaries)
+    '-fflags', '+genpts',
+    outputPath,
+  ], 'concat');
+  fs.promises.unlink(listPath).catch(() => {});
+  return ok;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -438,7 +462,10 @@ function planBatches(segmentsWithMeta) {
     const cumulativeSec  = cur.reduce((s, x) => s + x.durationSec, 0);
     const lastIsShort    = last.durationSec  < STITCH_BELOW_SEC;
     const segIsShort     = seg.durationSec   < STITCH_BELOW_SEC;
+    // A denoised segment has two audio tracks, others one; concat needs every
+    // input to have the same tracks.
     const canMerge       = lastIsShort && segIsShort
+                           && !!last.denoised === !!seg.denoised
                            && gapSec >= 0 && gapSec <= STITCH_MAX_GAP_SEC
                            && (cumulativeSec + seg.durationSec) <= STITCH_MAX_BATCH_SEC;
 
@@ -492,6 +519,51 @@ async function makeFaststart(filePath, cameraDir) {
   await fs.promises.utimes(tmp, st.atime, st.mtime).catch(() => {});
   await fs.promises.rename(tmp, filePath);
   return true;
+}
+
+/**
+ * Noise suppression for a finished segment, in place: the video is copied
+ * untouched, and the sound becomes two tracks,
+ *   1. the clean voice (default: what players play),
+ *   2. the sound as recorded, kept because filtering cannot be undone.
+ * Returns true when the file was rewritten. On any failure the segment is left
+ * exactly as recorded: this must never cost a recording.
+ */
+async function denoiseSegment(filePath, cameraDir, level, durationSec) {
+  const filter = noiseFilter(level);
+  if (!filter) return false;
+  const tmp = path.join(cameraDir, `.stitch-dn-${Date.now()}-${process.pid}.mp4`);
+  try {
+    const st = await fs.promises.stat(filePath);
+    const ok = await runFfmpeg([
+      '-y', '-loglevel', 'error', '-nostdin',
+      '-fflags', '+genpts',
+      '-i', filePath,
+      '-filter_complex', `[0:a:0]${filter}[clean]`,
+      '-map', '0:v:0', '-map', '[clean]', '-map', '0:a:0',
+      '-c:v', 'copy',
+      '-c:a', 'aac', '-ar', '48000', '-ac', '1', '-b:a', '64k',
+      '-disposition:a:0', 'default', '-disposition:a:1', '0',
+      '-metadata:s:a:0', 'handler_name=Clean voice', '-metadata:s:a:1', 'handler_name=Original sound',
+      '-metadata', `comment=${DENOISED_TAG}`,
+      '-movflags', '+faststart',
+      tmp,
+    ], 'denoise');
+    if (!ok) throw new Error('ffmpeg failed');
+    // ffmpeg can stop early on a damaged file and still exit 0. Only replace the
+    // recording with a copy that is as long as it was.
+    const got = await probeSegment(tmp);
+    if (!got || got.durationSec < durationSec - 1) {
+      throw new Error(`output is ${got?.durationSec ?? 0} s of ${durationSec} s`);
+    }
+    await fs.promises.utimes(tmp, st.atime, st.mtime);
+    await fs.promises.rename(tmp, filePath);
+    return true;
+  } catch (err) {
+    await fs.promises.unlink(tmp).catch(() => {});
+    logger.warn('recordingSync: noise suppression failed, keeping segment as recorded', { file: filePath, error: err.message });
+    return false;
+  }
 }
 
 async function materializeBatch(batch, cameraDir) {
@@ -548,13 +620,17 @@ async function syncCamera(camera, group, user) {
     if ((now - seg.stat.mtimeMs) < MIN_AGE_MS) continue;
     const start = parseStartTime(seg.date, seg.filename);
     if (!start) continue;
-    const durationSec = await probeDurationSec(seg.filePath);
-    if (durationSec == null || durationSec <= 0) {
+    const info = await probeSegment(seg.filePath);
+    if (!info || info.durationSec <= 0) {
       logger.warn('recordingSync: dropping unreadable segment', { file: seg.filePath });
       await fs.promises.unlink(seg.filePath).catch(() => {});
       continue;
     }
-    candidates.push({ ...seg, start, durationSec });
+    let { denoised } = info;
+    if (!denoised && info.hasAudio) {
+      denoised = await denoiseSegment(seg.filePath, cameraDir, camera.noiseSuppression, info.durationSec);
+    }
+    candidates.push({ ...seg, start, durationSec: info.durationSec, denoised });
   }
 
   if (!candidates.length) return;
@@ -1026,4 +1102,4 @@ function stop() {
 
 module.exports = { start, stop, runSync, runWatchdog };
 // Exposed for unit tests only.
-module.exports._internals = { rememberUploaded, sweepStaleTempFiles, _uploaded, UPLOADED_CACHE_MAX, STALE_TEMP_MS, isFragmented, makeFaststart };
+module.exports._internals = { rememberUploaded, sweepStaleTempFiles, _uploaded, UPLOADED_CACHE_MAX, STALE_TEMP_MS, isFragmented, makeFaststart, probeSegment, planBatches, denoiseSegment, ffmpegConcat, syncCamera };

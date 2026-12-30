@@ -3,9 +3,6 @@
 #
 # Only checks that pass today are enforced. Known failures are excluded by name
 # and listed below; fix them, then remove the exclusion:
-#   backend  test/streaming.engine.test.js       requires a deleted module (MediaMTXEngine)
-#   backend  test/streaming.factory.test.js      expects engine name "mediamtx" (now "stream-service")
-#   backend  test/tmpDocCheck.cameraHealth.row.test.js  Date vs ISO-string comparison
 #   head-count       TestDetailLevelFlowsThrough::test_valid_level_is_carried
 #   head-count       test_batch_engine: test_several_cameras_share_one_gpu_call and
 #                    test_linger_switches_on_when_cameras_arrive_together: timing-based,
@@ -41,15 +38,42 @@ jobs:
           node-version: 20
           cache: npm
           cache-dependency-path: backend/package-lock.json
+      # Without ffmpeg the clip-export and noise-suppression tests skip themselves.
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
       - run: npm ci --no-audit --no-fund
-      - name: jest
-        run: >-
-          npx jest --ci
-          --testPathIgnorePatterns
-          'test/streaming\.engine\.test\.js'
-          'test/streaming\.factory\.test\.js'
-          'test/tmpDocCheck\.cameraHealth\.row\.test\.js'
-          '/node_modules/'
+      - run: npx jest --ci
+
+  features:
+    name: Features (whole backend + MySQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.4            # same version as docker-compose.yml
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pci-only"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      # Starts from an empty database, so every migration is checked too.
+      - run: npm run test:features -- --ci
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: "3306"
+          DB_USER: root
+          DB_PASSWORD: ci-only
 
   frontend:
     name: Frontend (tests + build)

@@ -77,6 +77,16 @@ export const cameraGroupService = {
     return data;
   },
 
+  // Noise suppression of the camera's sound: 'off' | 'light' | 'strong'.
+  setCameraNoiseSuppression: async (groupId, monitorId, noiseSuppression) => {
+    const { data } = await api.post(`/groups/${groupId}/cameras/${monitorId}/noise-suppression`, { noiseSuppression });
+    return data;
+  },
+  setCamerasNoiseSuppressionBulk: async (groupId, monitorIds, noiseSuppression) => {
+    const { data } = await api.post(`/groups/${groupId}/cameras/noise-suppression`, { monitorIds, noiseSuppression });
+    return data;
+  },
+
   // S3 recordings for an entire group with pagination
   // params: { date, page, limit, camera }
   getGroupRecordings: async (groupId, params = {}) => {

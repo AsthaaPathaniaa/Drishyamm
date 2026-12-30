@@ -333,6 +333,7 @@ const startNvrPlaybackAudio = asyncHandler(async (req, res) => {
   const ticket = liveRelay.issueAudioTicket({
     userId: req.user.id, monitorId, path: pathName, nvrUrl,
     direct: true, priority: transcoder.OPEN_PRIORITY.view, noAudioKey: `pb|${monitorId}`,
+    noiseLevel: s.cam.camera.noiseSuppression,
   });
   res.json({ success: true, audio: true, ticket, at });
 });

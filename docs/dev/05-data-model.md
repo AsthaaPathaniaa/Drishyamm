@@ -276,6 +276,7 @@ One row per **physical recorder** (NVR/DVR), not per camera. `(user_id, host)` u
 | `siteId` | nullable, FK added at migration 012 |
 | `retentionDays` | UNSIGNED, nullable. NULL = inherit from site → global. |
 | `streamQuality` | ENUM `auto \| main \| sub`, nullable. NULL = inherit. |
+| `noiseSuppression` | ENUM `off \| light \| strong`, nullable. NULL = off. Filters the camera's sound; see `02-streaming.md` §9.3. Not inherited. |
 | `latitude`, `longitude` | added at 015 |
 
 **Credential precedence — the thing that surprises people.** A `Camera` has its own `username`/`password` columns, but almost every consumer prefers the **group's**:

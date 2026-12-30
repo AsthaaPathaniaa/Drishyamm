@@ -37,3 +37,17 @@ describe('bulk mutation schemas', () => {
     expect(v.bulkRetention.validate({ monitorIds: ['a'], retentionDays: null }).error).toBeUndefined();
   });
 });
+
+describe('noise suppression schemas', () => {
+  test('accept only the three levels', () => {
+    for (const noiseSuppression of ['off', 'light', 'strong']) {
+      expect(v.noiseSuppression.validate({ noiseSuppression }).error).toBeUndefined();
+      expect(v.bulkNoiseSuppression.validate({ monitorIds: ['a'], noiseSuppression }).error).toBeUndefined();
+    }
+    for (const bad of ['high', '', null, true, undefined]) {
+      expect(v.noiseSuppression.validate({ noiseSuppression: bad }).error).toBeDefined();
+      expect(v.bulkNoiseSuppression.validate({ monitorIds: ['a'], noiseSuppression: bad }).error).toBeDefined();
+    }
+    expect(v.bulkNoiseSuppression.validate({ monitorIds: [], noiseSuppression: 'light' }).error).toBeDefined();
+  });
+});

@@ -9,7 +9,7 @@ import {
   Plus, Trash2, ChevronDown, ChevronRight, Camera, MapPin, Wifi,
   Cctv, CheckCircle2, ArrowRight, ArrowLeft, RefreshCw, Pencil, AlertTriangle,
   X, Search, AlertCircle, Eye, EyeOff, Lock, WifiOff,
-  Clock, Check, HardDrive, Gauge, Network,
+  Clock, Check, HardDrive, Gauge, Network, AudioLines,
 } from 'lucide-react';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
@@ -19,6 +19,7 @@ import {
   useDeleteGroupCamera, useSetGroupRetention, useSetCameraRetention,
   useSetCamerasRetentionBulk,
   useSetGroupQuality, useSetCameraQuality, useSetCamerasQualityBulk,
+  useSetCameraNoiseSuppression, useSetCamerasNoiseSuppressionBulk,
 } from '@/core/hooks/useQueries';
 import { PageAttention, PageToolbar } from '@/core/layout/OperationsPage';
 import { EmptyState } from '@/core/ui/states';
@@ -638,19 +639,76 @@ function BulkQualitySelect({ count, onApply, disabled }) {
   );
 }
 
+// ─── Noise suppression selector (off / light / strong) ────────────────────────
+const NOISE_OPTS = [
+  { v: 'off',    label: 'Off' },
+  { v: 'light',  label: 'Light' },
+  { v: 'strong', label: 'Strong' },
+];
+
+function NoiseSelect({ value, onSave }) {
+  const [saving, setSaving] = useState(false);
+  const level = value ?? 'off';
+  const commit = async (v) => { setSaving(true); try { await onSave(v); } finally { setSaving(false); } };
+  return (
+    <div
+      className="shrink-0"
+      onClick={(e) => e.stopPropagation()}
+      title="Noise suppression: reduces fan, air and hiss noise in live sound and new recordings"
+    >
+      <Select value={level} onValueChange={commit} disabled={saving}>
+        <SelectTrigger
+          aria-label="Noise suppression"
+          className={`h-7 gap-1.5 rounded-full border px-2.5 text-small font-medium whitespace-nowrap ${
+            level !== 'off' ? 'border-info-line bg-info-soft text-info-ink' : 'border-line bg-surface text-fg-muted'
+          }`}
+        >
+          <AudioLines className="w-3 h-3 shrink-0 opacity-70" />
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent align="end" className="min-w-40">
+          {NOISE_OPTS.map((o) => <SelectItem key={o.v} value={o.v}>{o.label}</SelectItem>)}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
+function BulkNoiseSelect({ count, onApply, disabled }) {
+  return (
+    <Select value="" disabled={disabled} onValueChange={onApply}>
+      <SelectTrigger className="h-8 gap-1.5 rounded-lg border-info-line bg-surface px-3 text-small font-semibold text-info-ink">
+        <AudioLines className="w-3.5 h-3.5" />
+        <SelectValue placeholder={`Noise suppression for ${count}…`} />
+      </SelectTrigger>
+      <SelectContent align="end" className="min-w-40">
+        {NOISE_OPTS.map((o) => <SelectItem key={o.v} value={o.v}>{o.label}</SelectItem>)}
+      </SelectContent>
+    </Select>
+  );
+}
+
 // ─── Camera Channel Row ───────────────────────────────────────────────────────
-function CameraRow({ camera, groupId, groupRetention, groupQuality, selected, onToggleSelect, onDelete }) {
+function CameraRow({ camera, groupId, groupRetention, groupQuality, selected, onToggleSelect, onDelete, onNotify }) {
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
   const isOffline = camera.status === 'offline' || camera.status === 'unknown';
   const setCamRetention = useSetCameraRetention();
   const setCamQuality   = useSetCameraQuality();
+  const setCamNoise     = useSetCameraNoiseSuppression();
 
   const handleRetention = async (retentionDays) => {
     await setCamRetention.mutateAsync({ groupId, monitorId: camera.monitorId, retentionDays });
   };
   const handleQuality = async (streamQuality) => {
     await setCamQuality.mutateAsync({ groupId, monitorId: camera.monitorId, streamQuality });
+  };
+  const handleNoise = async (noiseSuppression) => {
+    try {
+      await setCamNoise.mutateAsync({ groupId, monitorId: camera.monitorId, noiseSuppression });
+    } catch {
+      onNotify?.({ type: 'error', message: `Could not change noise suppression for ${camera.name}. Please try again.` });
+    }
   };
 
   const handleRemove = async () => {
@@ -713,6 +771,7 @@ function CameraRow({ camera, groupId, groupRetention, groupQuality, selected, on
             inheritLabel="Inherit"
             onSave={handleQuality}
           />
+          <NoiseSelect value={camera.noiseSuppression} onSave={handleNoise} />
           <RetentionEditor
             value={camera.retentionDays}
             inheritedDays={groupRetention ?? 30}
@@ -774,6 +833,7 @@ function GroupCard({ group, onDelete, onSync, onEdit, onNotify }) {
   const bulkRetentionMut = useSetCamerasRetentionBulk();
   const setGroupQualityMut = useSetGroupQuality();
   const bulkQualityMut = useSetCamerasQualityBulk();
+  const bulkNoiseMut = useSetCamerasNoiseSuppressionBulk();
   const [selected, setSelected] = useState(() => new Set());
 
   const toggleSelect = (monitorId) => setSelected((prev) => {
@@ -800,6 +860,22 @@ function GroupCard({ group, onDelete, onSync, onEdit, onNotify }) {
     onNotify?.({
       type: 'success',
       message: `Quality ${streamQuality == null ? 'reset to inherit' : `set to ${streamQuality}`} for ${monitorIds.length} camera${monitorIds.length > 1 ? 's' : ''}.`,
+    });
+    setSelected(new Set());
+  };
+
+  const handleBulkNoise = async (noiseSuppression) => {
+    const monitorIds = [...selected];
+    if (!monitorIds.length) return;
+    try {
+      await bulkNoiseMut.mutateAsync({ groupId: group.id, monitorIds, noiseSuppression });
+    } catch {
+      onNotify?.({ type: 'error', message: 'Could not change noise suppression. Please try again.' });
+      return;
+    }
+    onNotify?.({
+      type: 'success',
+      message: `Noise suppression set to ${noiseSuppression} for ${monitorIds.length} camera${monitorIds.length > 1 ? 's' : ''}.`,
     });
     setSelected(new Set());
   };
@@ -1032,6 +1108,11 @@ function GroupCard({ group, onDelete, onSync, onEdit, onNotify }) {
                       disabled={bulkQualityMut.isPending}
                       onApply={handleBulkQuality}
                     />
+                    <BulkNoiseSelect
+                      count={selected.size}
+                      disabled={bulkNoiseMut.isPending}
+                      onApply={handleBulkNoise}
+                    />
                     <BulkRetentionSelect
                       count={selected.size}
                       disabled={bulkRetentionMut.isPending}
@@ -1061,6 +1142,7 @@ function GroupCard({ group, onDelete, onSync, onEdit, onNotify }) {
                         groupId={group.id}
                         groupRetention={group.retentionDays}
                         groupQuality={group.streamQuality}
+                        onNotify={onNotify}
                         selected={selected.has(cam.monitorId)}
                         onToggleSelect={toggleSelect}
                         onDelete={handleCameraDelete}

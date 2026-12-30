@@ -8,14 +8,14 @@ describe('streaming engine factory', () => {
     else process.env.STREAMING_ENGINE = orig;
   });
 
-  test('defaults to the mediamtx engine', () => {
+  test('defaults to the Stream Service engine', () => {
     delete process.env.STREAMING_ENGINE;
-    expect(createEngine().engineName).toBe('mediamtx');
+    expect(createEngine().engineName).toBe('stream-service');
   });
 
   test('is case-insensitive', () => {
     process.env.STREAMING_ENGINE = 'MediaMTX';
-    expect(createEngine().engineName).toBe('mediamtx');
+    expect(createEngine().engineName).toBe('stream-service');
   });
 
   test('throws a clear error on an unknown engine', () => {

@@ -60,6 +60,14 @@ test('audio ticket: replays the NVR from `at`, directly, at view priority', asyn
   }));
 });
 
+test('audio ticket carries the camera\'s noise suppression level', async () => {
+  const c = cam();
+  c.camera.noiseSuppression = 'strong';
+  sessions.set('pb_m1_1', { userId: 'u1', cam: c, endMs: 9000, timer: null });
+  await call(ctrl.startNvrPlaybackAudio, { pathName: 'pb_m1_1', at: 4000 });
+  expect(mockTicket).toHaveBeenCalledWith(expect.objectContaining({ noiseLevel: 'strong' }));
+});
+
 test('a new position stops the previous position\'s sound, and stopping the session stops it too', async () => {
   sessions.set('pb_m1_1', { userId: 'u1', cam: cam(), endMs: 9000, timer: null });
   await call(ctrl.startNvrPlaybackAudio, { pathName: 'pb_m1_1', at: 1000 });

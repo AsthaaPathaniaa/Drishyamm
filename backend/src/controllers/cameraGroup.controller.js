@@ -27,6 +27,7 @@ const vendors         = require('../services/vendors');
 const { isMeaningfulDeviceName } = require('../utils/cameraNaming');
 const s3Service       = require('../services/s3.service');
 const localRecordings = require('../services/localRecordings.service');
+const liveAudio       = require('../services/liveAudio.service');
 const logger          = require('../config/logger');
 const AppError        = require('../utils/AppError');
 const redis           = require('../config/redis');
@@ -670,6 +671,32 @@ const setGroupQuality = asyncHandler(async (req, res) => {
   res.json({ success: true, groupId, streamQuality });
 });
 
+// Noise suppression. The allowed values are checked by the route's Joi schema.
+// POST /api/groups/:groupId/cameras/:monitorId/noise-suppression   { noiseSuppression }
+const setCameraNoiseSuppression = asyncHandler(async (req, res) => {
+  const { groupId, monitorId } = req.params;
+  const { noiseSuppression } = req.body;
+  const camera = await Camera.findOne({ where: { monitorId, groupId, userId: req.user.id } });
+  if (!camera) throw new AppError('Camera not found in this group.', 404);
+
+  await camera.update({ noiseSuppression });
+  liveAudio.restartCameraAudio(monitorId);
+  res.json({ success: true, monitorId, noiseSuppression });
+});
+
+// POST /api/groups/:groupId/cameras/noise-suppression   { monitorIds:[...], noiseSuppression }
+const setCamerasNoiseSuppressionBulk = asyncHandler(async (req, res) => {
+  const { groupId } = req.params;
+  const { monitorIds, noiseSuppression } = req.body;
+  // Only the caller's own cameras are changed, and only their sound restarted.
+  const owned = await Camera.findAll({
+    where: { groupId, userId: req.user.id, monitorId: monitorIds }, attributes: ['id', 'monitorId'],
+  });
+  if (owned.length) await Camera.update({ noiseSuppression }, { where: { id: owned.map((c) => c.id) } });
+  owned.forEach((c) => liveAudio.restartCameraAudio(c.monitorId));
+  res.json({ success: true, count: owned.length, noiseSuppression });
+});
+
 // ─────────────────────────────────────────────
 // Recording endpoints — local-disk first, S3 fallback
 // ─────────────────────────────────────────────
@@ -1187,6 +1214,9 @@ const exportRecordingRange = asyncHandler(async (req, res) => {
     '-loglevel', 'error',
     '-f', 'concat', '-safe', '0', '-i', listPath,
     '-ss', offsetSec.toFixed(3), '-t', ((end - start) / 1000).toFixed(3),
+    // First audio track only: with noise suppression on, a recording's first
+    // track is the clean voice and its second the original sound.
+    '-map', '0:v:0', '-map', '0:a:0?',
     '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
     '-c:a', 'aac',
     '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
@@ -1226,6 +1256,7 @@ module.exports = {
   syncGroup, reconfigureGroup, deleteCameraFromGroup,
   setCameraRetention, setGroupRetention, setCamerasRetentionBulk,
   setCameraQuality, setGroupQuality, setCamerasQualityBulk,
+  setCameraNoiseSuppression, setCamerasNoiseSuppressionBulk,
   getGroupRecordings, getCameraRecordings,
   getRecordingPlayUrl, streamRecording,
   getThumbnailForRecording, getRecordingDownloadUrl,
