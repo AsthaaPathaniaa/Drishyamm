@@ -3,10 +3,12 @@
  *
  * The page had two timelines rendering on every result. JourneySummary draws
  * the stops as circles and ends its recap with "N across the journey" — the
- * span from the first stop to the last. PresenceSummary, directly below, shows
+ * span from the first stop to the last. The day view, directly below, showed
  * "Total time seen" — the stays added up. Both numbers are right and they are
  * answers to different questions, so side by side they read as the page
- * contradicting itself. The two views also name the same stops twice.
+ * contradicting itself. (That strip of figures has since been removed for its
+ * own reasons — see presence/PresenceLine.jsx — but the two views still name
+ * the same stops twice, which is reason enough on its own.)
  *
  * So they are exclusive by mode, and each mode keeps the view that suits it:
  *
@@ -25,9 +27,18 @@
 
 /** Live: the stops as circles, filling in as they arrive. */
 export const LIVE = 'live';
-/** Live, nothing seen yet: say we are watching rather than show an empty panel. */
+/**
+ * Live, nothing seen yet.
+ *
+ * A real mode that deliberately paints NO panel of its own. It used to draw
+ * one — a box beginning "Watching for this person", directly under a red LIVE
+ * strip that began with the same four words. The strip now carries the whole
+ * sentence, including how long the quiet has lasted, and this mode's job is
+ * simply to keep the result views off the screen while there is no result.
+ * So: neither showsCircles nor showsDayView, and no third thing.
+ */
 export const LIVE_WAITING = 'live-waiting';
-/** Finished: summary + day timeline + raw records. */
+/** Finished: the counts line + day timeline + raw records. */
 export const DAY = 'day';
 /** Finished, nothing matched. */
 export const NO_MATCHES = 'no-matches';
@@ -49,7 +60,7 @@ export function resultView({ liveActive = false, sightingCount = 0, hasPresence 
 /** Does this view draw JourneySummary's circles? */
 export const showsCircles = (view) => view === LIVE;
 
-/** Does this view draw PresenceSummary + DayTimeline? */
+/** Does this view draw the counts line + DayTimeline? */
 export const showsDayView = (view) => view === DAY;
 
 /**

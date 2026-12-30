@@ -12,7 +12,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
   BookOpen,
   CalendarRange,
   Camera as CameraIcon,
@@ -21,8 +20,6 @@ import {
   ChevronRight,
   Clock3,
   Download,
-  Eye,
-  EyeOff,
   FileText,
   Filter,
   Loader2,
@@ -90,7 +87,8 @@ import {
   resolveDayRoute,
 } from './day-route';
 import { ConfirmDialog } from '@/core/ui/confirm-dialog';
-import PresenceSummary, { AppearanceNote, FIGURES_ID, PresenceLine } from './presence/PresenceSummary';
+import PresenceLine from './presence/PresenceLine';
+import WindowEdgeNotice from './presence/WindowEdgeNotice';
 import { cameraCoverage, coverageNotice } from './camera-coverage.js';
 import CoverageNotice from './presence/CoverageNotice';
 import DayTimeline from './presence/DayTimeline';
@@ -162,7 +160,13 @@ const DEMO_STOPS = [
 
 // Reuse the people-detection demo clip as the "stitched investigation" video.
 const DEMO_VIDEO_URL = '/demos/human-detection.mp4';
-const DEMO_SEARCH_RESULT = { query_face_quality: 0.93, total_matched: 42 };
+// No query_face_quality here on purpose. The page used to print it in two
+// places and this fixture fed both; the figure was taken off screen (it is a
+// property of the uploaded photo, not of the result, and nobody acted on it),
+// so the fixture must not carry it either — a field in here is an invitation
+// to render it again. The service may keep returning it; this is a decision
+// about what the page shows.
+const DEMO_SEARCH_RESULT = { total_matched: 42 };
 
 function buildDemoSightings(now) {
   return DEMO_STOPS.map((s, i) => {
@@ -237,6 +241,10 @@ function openDemoReport(sightings, searchResult, locationOf = () => '') {
       *{box-sizing:border-box} body{font-family:Inter,system-ui,Arial,sans-serif;color:#0f172a;margin:0;padding:40px;}
       .tag{display:inline-block;background:#FFF1E2;color:#9a4a00;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:4px 10px;border-radius:999px}
       h1{font-size:24px;margin:14px 0 2px} .sub{color:#64748b;font-size:13px;margin:0 0 22px}
+      /* Three cards, not four: face quality came off the page and so came off
+         the report. Each card is flex:1, so three of them still fill the row
+         edge to edge — the row does not need a width for every count it could
+         hold, and did not acquire one when the fourth went. */
       .cards{display:flex;gap:12px;margin-bottom:22px}
       .card{flex:1;border:1px solid #e5e7eb;border-radius:12px;padding:14px}
       .card .n{font-size:22px;font-weight:800;color:#F7983A} .card .l{font-size:12px;color:#64748b}
@@ -251,7 +259,6 @@ function openDemoReport(sightings, searchResult, locationOf = () => '') {
       <div class="card"><div class="n">${sightings.length}</div><div class="l">sightings</div></div>
       <div class="card"><div class="n">${cams}</div><div class="l">cameras</div></div>
       <div class="card"><div class="n">${searchResult.total_matched}</div><div class="l">raw matches</div></div>
-      <div class="card"><div class="n">${Math.round(searchResult.query_face_quality * 100)}%</div><div class="l">face quality</div></div>
     </div>
     <table><thead><tr><th>Location</th><th>First seen</th><th>Duration</th><th style="text-align:right">Match</th></tr></thead>
     <tbody>${rows}</tbody></table>
@@ -436,18 +443,6 @@ export default function PersonTracker() {
   const [dragging, setDragging] = useState(false);
   const [previewUrl, setPreviewUrl] = useState(null);
   const fileInputRef = useRef(null);
-
-  // Whether the four figures above the days are on screen. They are the first
-  // thing read and then the thing in the way: an operator who has taken the
-  // times in wants the days, and on a laptop the strip is the last block of
-  // height between the heading and the first day. Open by default, because the
-  // figures are the answer to "was this the right person at all"; the control
-  // that closes them lives in the heading row, which does not move when they
-  // go, so what was hidden can always be asked back.
-  //
-  // Not persisted. A search is a fresh question, and a page that opened with
-  // its numbers already hidden would read as a result that has none.
-  const [figuresOpen, setFiguresOpen] = useState(true);
 
   // ── search filters ─────────────────────────────────────────────────
   const [windowDays, setWindowDays] = useState(restored?.filters?.windowDays ?? DEFAULT_WINDOW_DAYS);
@@ -1278,16 +1273,6 @@ export default function PersonTracker() {
     }));
   }, [phase, sightings.length, cameraCount, minSimilarity]);
 
-  // The way back to the form, for the control in the header. The browser's own
-  // back arrow is the other way, and the one most operators will use; this
-  // exists because a page reached by a link, a reload or a restored session
-  // may have nothing behind it to go back TO, and a dead arrow is worse than
-  // no arrow. `replace` is wrong here for the same reason — it would eat the
-  // entry the back arrow is meant to spend.
-  const backToSearch = useCallback(() => {
-    navigate(PERSON_TRACKER_PATH);
-  }, [navigate]);
-
   // ── the Live toggle ────────────────────────────────────────────────
   // Switching modes replaces the whole result, so the state goes with it: the
   // toggle used to only flip the flag, leaving a finished search under a LIVE
@@ -1747,29 +1732,27 @@ export default function PersonTracker() {
         <span key={landingSaid.seq}>{landingSaid.text}</span>
       </p>
 
-      {/* The way off the answer's page, for anyone who does not reach for the
-          browser's back arrow — and for a page opened directly, where there is
-          no entry behind it to go back to. It keeps the photo and the filters:
-          the next search is usually the same face at a different strictness,
-          and a control that cleared the form would make them upload again. */}
+      {/* The thin row above the answer: the rail, and the one control that
+          only exists while a watch is running.
+
+          There used to be a "← Back to search" pill at the left of it. It went
+          because the sidebar already carries Person Tracker and the browser's
+          own back arrow already carries the step, so on every search it spent
+          a control's width saying what two other things said. The gap it
+          leaves is named in the brief: a results page opened straight from a
+          pasted link has nothing behind its back arrow, and the sidebar is
+          then the only way back. If that turns out to matter, the answer is a
+          breadcrumb in the page header, not this pill back. */}
       {onResultsPage && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-5 gap-y-2">
-            <button
-              type="button"
-              onClick={backToSearch}
-              className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-2 text-body font-semibold text-fg-secondary transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand/25"
-            >
-              <ArrowLeft size={14} /> Back to search
-            </button>
             {/* The rail, on the page where the last two steps actually happen.
-                It rides in this row rather than getting one of its own, so it
-                costs no height: the row is already here for Back to search and
-                was going to be drawn whatever this did. That matters because
-                height is the whole reason the full rail is not on this page —
-                see the note above the form's header. Bounded width, or the
-                connectors' flex-1 would stretch it across the screen and make
-                a thin progress rail the widest thing on the results page. */}
+                It costs almost no height — one short row — which matters
+                because height is the whole reason the full rail is not on this
+                page; see the note above the form's header. Bounded width, or
+                the connectors' flex-1 would stretch it across the screen and
+                make a thin progress rail the widest thing on the results
+                page. */}
             <div className="min-w-[11rem] max-w-[20rem] flex-1">
               <Stepper states={stepStates({ phase, liveMode })} compact />
             </div>
@@ -1795,64 +1778,38 @@ export default function PersonTracker() {
           The page itself is the frame now. */}
       {onResultsPage && (
         <section className="mb-6">
-          {/* The ONE heading for the result. There used to be a second one —
-              PresenceSummary's "Where this person was", a few pixels below
-              this — and two titles for one thing read as two sections, with
-              the operator looking for the boundary between them. That panel's
-              header is the card that went; see the note at the top of
-              PresenceSummary.jsx for why this h1 is the survivor and where the
-              counts it carried went. */}
+          {/* The result's heading, and the controls that act on the whole of
+              it.
+
+              The heading is here and it is not drawn. "👤 Sightings" was ink
+              spent naming the page the sidebar had just taken the operator to,
+              over an answer that says what it is. It stays in the markup as an
+              h1, visually hidden, because the page still needs one: a screen
+              reader user navigates by heading, and the h2s further down this
+              page ("Stitched investigation video", "Path across cameras")
+              would otherwise hang under nothing. Only the ink went.
+
+              This row used to carry two more things. A "face quality 93%" chip
+              is gone: it described the uploaded photo, not the answer, nobody
+              acted on it, and it was one of three places this page wired the
+              same field up. A grey line explaining what an appearance counts
+              is gone too; the gap that leaves is named in the brief. */}
           <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
             <div className="min-w-0">
               {/* h1, not h2: Step 2 renders only on the results page, so this
                   is that page's title now that the form's header is gone. */}
-              <h1 className="flex items-center gap-2 text-section font-semibold tracking-tight text-fg">
-                <ScanFace size={18} style={{ color: ORANGE }} /> Sightings
-              </h1>
-              {/* The counts and the face quality on one line, because each is
-                  one short fact and a line each is a line of height for
-                  nothing. Raw matches are deliberately not here: the records
-                  button below carries that number, and the same figure twice
-                  within one screen reads as two figures that happen to agree.
-                  Face quality is a property of the photo that was uploaded,
-                  not of the result, so nothing else on the page carries it —
-                  which is why it survived that cut. */}
-              <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <h1 className="sr-only">Sightings</h1>
+              {/* The counts, on one line. Raw matches are deliberately not
+                  here: the records button below carries that number, and the
+                  same figure twice within one screen reads as two figures that
+                  happen to agree. */}
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                 {showsDayView(view) && (
                   <PresenceLine summary={presence.summary} demoMode={demoMode} />
                 )}
-                {searchResult?.query_face_quality != null && (
-                  <Chip>face quality {(searchResult.query_face_quality * 100).toFixed(0)}%</Chip>
-                )}
               </div>
-              {showsDayView(view) && <AppearanceNote />}
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
-              {/* The way the figures go, and the only way they come back. It
-                  sits in this row rather than on the strip it hides, so it
-                  does not leave with it: a control inside a collapsed block
-                  either vanishes with the block or leaves an empty frame
-                  behind to hold it. The arrow points the way the strip will
-                  move — right and out on the way down, back to the left to
-                  fetch it — and the eye says which state the figures are in
-                  without the operator having to look at them to find out. */}
-              {showsDayView(view) && (
-                <button
-                  type="button"
-                  onClick={() => setFiguresOpen((on) => !on)}
-                  aria-expanded={figuresOpen}
-                  aria-controls={FIGURES_ID}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-2 text-small font-semibold text-fg-muted transition hover:border-brand-line hover:bg-brand-soft hover:text-brand-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand"
-                >
-                  {figuresOpen ? <EyeOff size={14} /> : <Eye size={14} />}
-                  {figuresOpen ? 'Hide figures' : 'Show figures'}
-                  <ChevronRight
-                    size={14}
-                    aria-hidden
-                    className={`transition-transform duration-200 ${figuresOpen ? '' : 'rotate-180'}`}
-                  />
-                </button>
-              )}
               <button
                 type="button"
                 disabled={!sightings.length || phase === 'stitching'}
@@ -1866,6 +1823,18 @@ export default function PersonTracker() {
             </div>
           </div>
 
+          {/* The ONE banner a live page draws, in every live state.
+              There used to be a second one under it — a bordered panel also
+              beginning "Watching for this person" — so a watch with nothing
+              seen yet said the same four words twice, in two boxes. The only
+              fact that panel had of its own was how long the quiet had
+              lasted, and that is a clause, not a box, so it is in the
+              sentence below.
+
+              The pulsing dot is load-bearing now, not decoration. With the
+              panel gone the page under this strip is empty until the first
+              stop lands, and the animation is the only thing on screen saying
+              the tool is still working rather than finished or broken. */}
           {liveActive && (
             <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-danger-line bg-danger-soft px-3 py-2 text-body text-danger-ink">
               <span className="relative flex h-2.5 w-2.5">
@@ -1880,7 +1849,9 @@ export default function PersonTracker() {
                 </span>
               ) : (
                 <span className="text-danger-ink/80">
-                  {replaying ? 'Replaying a journey — new stops appear as the person moves.' : 'Watching for this person across your cameras…'}
+                  {replaying
+                    ? 'Replaying a journey — stops appear as the person moves'
+                    : `Watching — nothing in the last ${liveWindowMin} minute${liveWindowMin === 1 ? '' : 's'}`}
                 </span>
               )}
               {liveMode && liveLastUpdate && (
@@ -1945,22 +1916,12 @@ export default function PersonTracker() {
             </div>
           )}
 
-          {/* Live, nothing seen yet. A live session legitimately has no stops
-              for a while — the person is simply not in front of a camera — so
-              this says what is happening instead of leaving a blank panel that
-              reads as a broken page. */}
-          {view === LIVE_WAITING && (
-            <div className="flex items-center gap-3 rounded-lg border border-line bg-surface-sunken px-3 py-4 text-body text-fg-secondary">
-              <Loader2 size={18} className="animate-spin text-brand" />
-              <span>
-                <span className="font-medium text-fg">Watching for this person.</span>{' '}
-                {replaying
-                  ? 'Replaying a journey — stops appear as the person moves.'
-                  : `Nothing in the last ${liveWindowMin} minute${liveWindowMin === 1 ? '' : 's'}. `
-                    + 'Stops appear here as soon as a camera sees them.'}
-              </span>
-            </div>
-          )}
+          {/* LIVE_WAITING — live, nothing seen yet — deliberately draws no
+              panel of its own. It is still a real view mode (see view-mode.js,
+              which is what decides it): it is the mode in which the page shows
+              no result, and the LIVE strip above carries the whole of what
+              there is to say. A second box repeating the strip's own opening
+              words is the defect that was here. */}
 
           {view === 'no-matches' && (
             <div className="rounded-lg border border-warning-line bg-warning-soft text-warning-ink px-3 py-3 text-body">
@@ -1982,24 +1943,32 @@ export default function PersonTracker() {
           {/* Finished searches only — never beside the circles above. */}
           {showsDayView(view) && (
             <>
-              {/* 1 — the whole search in four numbers, under the one heading
-                  above and hidden by the control beside it */}
-              <PresenceSummary
-                summary={presence.summary}
-                edge={windowEdgeNotice}
-                open={figuresOpen}
-              />
-              {/* 1b — and how much of the estate those numbers are out of.
-                  Under the figures because it qualifies them, not beside the
-                  days, which it is not about. */}
+              {/* 1 — the one thing above the days that is not a figure.
+                  There used to be a strip of four metric cards here — First
+                  seen, Last seen, First to last, Total time seen — describing
+                  the WHOLE search. On a three-day search those belong to no
+                  day: "first seen 09:02" was Monday's and "last seen 18:37"
+                  was Wednesday's, printed side by side as if they were one
+                  person's one day. First seen and Last seen now sit in the day
+                  panel, on the day they are true of; the two durations are
+                  gone, and the day cards already carry "09:02 – 18:34" per day
+                  for anyone scanning down the column.
+
+                  This notice is NOT one of those figures and did not leave
+                  with them. It is a correctness warning: the window ends close
+                  enough to now that its last stretch may still be being
+                  indexed. A result whose last hour is still being written,
+                  with nothing on screen saying so, is how "last seen 09:51"
+                  gets read out in a meeting as "she left at 09:51". */}
+              <WindowEdgeNotice edge={windowEdgeNotice} />
+              {/* 1b — how much of the estate this result is out of. It used to
+                  sit under the figures because it qualified them; with those
+                  gone it qualifies the days, and stays above them. */}
               <CoverageNotice notice={coverage} />
-              {/* 2 and 3 — a day at a time: one bar carrying every camera, then
-                  the stays in the order they happened */}
+              {/* 2 and 3 — a day at a time: open one for its bar, then the
+                  stays in the order they happened */}
               <DayTimeline
                 days={presence.days}
-                // One scale for every collapsed day, so a short day looks
-                // short instead of filling its row like the longest one.
-                resultAxis={presence.resultAxis}
                 openDay={shown.day}
                 onToggleDay={showDay}
                 onPlayDay={playDayClip}
@@ -2345,14 +2314,6 @@ function JourneySummary({ sightings, demoMode, live = false, liveWindowMs = null
 
       {lightbox && <SnapshotLightbox src={lightbox} onClose={() => setLightbox(null)} />}
     </div>
-  );
-}
-
-function Chip({ children }) {
-  return (
-    <span className="inline-flex items-center rounded-full border border-line bg-surface-sunken px-2.5 py-0.5 text-small font-medium text-fg-secondary">
-      {children}
-    </span>
   );
 }
 

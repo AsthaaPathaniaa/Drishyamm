@@ -65,20 +65,58 @@ function CameraLegend({ cameras }) {
 }
 
 /**
+ * One labelled clock time: First seen, or Last seen.
+ *
+ * The date is printed above the time only when this day's appearances cross
+ * midnight — then "00:20" is Tuesday's 00:20 under Monday's heading, and the
+ * time alone is a lie. On an ordinary day the date is the panel's own title a
+ * few pixels above, and repeating it is noise.
+ */
+function Edge({ label, date, time }) {
+  return (
+    <div>
+      <dt className="text-micro font-semibold uppercase tracking-wide text-fg-subtle">{label}</dt>
+      {date && <dd className="text-micro font-medium text-fg-muted">{date}</dd>}
+      <dd className="text-body font-bold leading-snug tabular-nums text-fg">{time}</dd>
+    </div>
+  );
+}
+
+/**
  * The day level.
  *
- * Its bar is drawn on the day's OWN axis, with its own hour ticks — unlike the
- * cards and rows behind it, which share one scale across the result. An open
- * day is being read, not compared, and shrinking it into the shared range
- * would waste the space it was opened for.
+ * ── Why First seen and Last seen are HERE ───────────────────────────────
+ *
+ * They used to be two of four metric cards on the results page, describing the
+ * whole search. On a three-day search that is a pair of times belonging to no
+ * day: the first was Monday's and the last was Wednesday's, printed side by
+ * side as if they were one person's one day. This panel is the one place a
+ * person asks "when did she arrive, when did she leave" and expects an answer
+ * in words rather than a range, so this is where the labelled pair lives, and
+ * it is true of the day on screen. The results page keeps the same fact per
+ * day in scannable form — "09:02 – 18:34" under each date on the cards.
+ *
+ * Only those two. The two durations that stood beside them on the old strip
+ * (first-to-last, and the appearances added up) were questions at an altitude
+ * nobody was asking at; "seen" in the line above is the one that survived.
+ *
+ * ── Why the bar is still here ───────────────────────────────────────────
+ *
+ * Its bar is drawn on the day's OWN axis, with its own hour ticks. This is the
+ * only bar left in the results view: the cards and rows behind it dropped
+ * theirs, because they were a smaller copy of this one. An open day is being
+ * read, not compared, so the space it takes is the space it was opened for.
  */
 function DayLevel({ day, onOpen, resolveCover, onPlayDay, stitching }) {
   const stays = day.blocks.length;
-  const first = new Date(day.blocks[0].startMs).toISOString();
-  const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
+  const firstMs = day.blocks[0].startMs;
+  const lastMs = day.blocks[day.blocks.length - 1].endMs;
+  const first = new Date(firstMs).toISOString();
+  const last = new Date(lastMs).toISOString();
   // Said on the header, because the times alone cannot say it: an appearance
   // listed as ending 00:20 under Monday ended on Tuesday, and one starting
   // 00:00 is the middle of a visit, not an arrival.
+  const crossesMidnight = Boolean(day.continuesFromPreviousDay || day.continuesIntoNextDay);
   const crossing = [
     day.continuesFromPreviousDay && 'an appearance carries on from the day before',
     day.continuesIntoNextDay && 'an appearance runs past midnight',
@@ -90,11 +128,26 @@ function DayLevel({ day, onOpen, resolveCover, onPlayDay, stitching }) {
         <SheetTitle className="flex items-center gap-2 text-fg">
           <CalendarDays size={16} className="flex-none text-brand" /> {shortDay(day.startMs)}
         </SheetTitle>
+        {/* The counts only. The two times that used to close this line are the
+            labelled pair below it now — unlabelled and run together with three
+            other figures, "09:02 to 18:34" was a range to read past rather
+            than the arrival and the departure. */}
         <SheetDescription className="mt-1">
           {stays} appearance{stays === 1 ? '' : 's'} · {day.cameras.length} camera
-          {day.cameras.length === 1 ? '' : 's'} · {secondsToHuman(day.seenSec)} seen ·{' '}
-          {shortTime(first)} to {shortTime(last)}
+          {day.cameras.length === 1 ? '' : 's'} · {secondsToHuman(day.seenSec)} seen
         </SheetDescription>
+        <dl className="mt-3 flex flex-wrap gap-x-8 gap-y-2">
+          <Edge
+            label="First seen"
+            date={crossesMidnight ? shortDay(firstMs) : null}
+            time={shortTime(first)}
+          />
+          <Edge
+            label="Last seen"
+            date={crossesMidnight ? shortDay(lastMs) : null}
+            time={shortTime(last)}
+          />
+        </dl>
         {crossing && (
           <p className="mt-2 inline-block rounded-full bg-surface px-2 py-0.5 text-micro font-medium text-fg-muted">
             {crossing}

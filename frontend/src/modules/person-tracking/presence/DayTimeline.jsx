@@ -14,59 +14,35 @@
 // third of a row, and expanding one pushed the days below it off the screen
 // the operator was comparing them on.
 //
-// The bar is the part that earns its space: a stay is a block on an
-// hour-aligned axis, so position means a time of day and the shape of a day
-// reads before any figure is. A very short stay still gets a visible sliver
-// rather than a zero-width nothing.
+// ── Where the bar went ────────────────────────────────────────────────
 //
-// Two axes, because the bar answers two different questions:
+// Every closed day used to draw a coloured timeline bar here, on one scale
+// shared across the whole result, under a line of text explaining that scale.
+// Opening a day then drew the same bar again, larger, on the day's own axis
+// with hour ticks -- so the page the operator lands on spent most of its
+// height on a smaller copy of the picture they were one click from seeing
+// properly. The bar is the panel's alone now, and the line explaining the
+// shared scale went with the bars it was about: an explanation of a scale no
+// bar is drawn on is worse than no explanation.
 //
-//   in the list  resultAxis -- one scale across the whole result. A day
-//                occupies its true slice of it, so three days of different
-//                lengths look different before anything is opened. On dayAxis
-//                they could not: every day would be stretched to fill its own
-//                card, drawing the shortest day the same size as the longest.
-//   in the panel dayAxis -- the day's own range, with its own hour ticks. An
-//                open day is being read, not compared.
+// What that costs is said out loud in DayCard.jsx and in the brief: the
+// shared scale is what let an operator see "Tuesday was four times Monday"
+// without opening anything, and day length is now a figure ("2h 14m seen")
+// rather than a shape. resultAxis and axisForDay are still in
+// presence-model.js, under test, because putting the bar back into the
+// compact grid row -- where it costs no extra height -- is an open question.
 import { SearchX } from 'lucide-react';
 import { useState } from 'react';
 
 import DayCard from './DayCard';
 import DayGridRow, { DayGridHeader } from './DayGrid';
 import DayToolbar from './DayToolbar';
-import { axisForDay } from './presence-model';
 import { clampRange, dayBounds, emptyFilterNotice, filterDays } from '../day-filter.js';
 import { DEFAULT_SORT, nextSort, sortDays } from '../day-sort.js';
 import { CARDS, GRID, offersViewChoice, readViewMode, writeViewMode } from '../day-view-mode.js';
-import { shortTime } from '../time-format';
-
-/**
- * The shared range, named once above the stack rather than under every bar.
- *
- * Per-row labels would repeat the same two times down the page and, worse,
- * would read as each row's own range — the thing the shared axis exists to stop
- * anyone believing. Only shown when there is more than one day: with one row
- * there is nothing to compare and the open day carries its own ticks.
- */
-function SharedScale({ day, axis }) {
-  const bounds = axisForDay(day, axis);
-  return (
-    <p className="px-1 text-micro text-fg-subtle">
-      Every closed day is drawn on one scale,{' '}
-      <span className="tabular-nums">
-        {shortTime(new Date(bounds.startMs).toISOString())} to{' '}
-        {shortTime(new Date(bounds.endMs).toISOString())}
-        {/* A result with a stay past midnight runs the scale past 24:00. Said
-            plainly, or the second time reads as earlier than the first. */}
-        {axis.endHour > 24 && ' next day'}
-      </span>
-      , so a short day looks short.
-    </p>
-  );
-}
 
 export default function DayTimeline({
-  days, resultAxis, openDay, onToggleDay, onPlayDay, stitching,
+  days, openDay, onToggleDay, onPlayDay, stitching,
 }) {
   // Read once, on the first render, rather than on every one: localStorage is
   // synchronous and this component re-renders on every day that is opened.
@@ -117,7 +93,6 @@ export default function DayTimeline({
     // list, and without this the operator closing it cannot tell which card
     // they were just reading.
     selected: day.day === openDay,
-    sharedAxis: resultAxis,
   });
   return (
     <div>
@@ -151,12 +126,6 @@ export default function DayTimeline({
         </div>
       ) : (
         <div className="space-y-3">
-          {/* Anchored on the result's first day, not the list's: the sort
-              decides which day is drawn first, and the scale it is drawn on
-              must not move when the operator reorders the list. Only the clock
-              times are shown, which are the same for any day on this axis. */}
-          {resultAxis && shownDays.length > 1 && <SharedScale day={days[0]} axis={resultAxis} />}
-
           {mode === GRID && (
             <div className="space-y-1.5">
               {shownDays.length > 1 && <DayGridHeader sort={sort} />}

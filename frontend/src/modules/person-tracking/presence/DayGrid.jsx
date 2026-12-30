@@ -15,14 +15,19 @@
  */
 import { ArrowDown, ArrowUp } from 'lucide-react';
 
-import DayBar from './DayBar';
 import { ASC, BY_CAMERAS, BY_DAY, BY_SEEN, BY_STAYS } from '../day-sort.js';
 import { seriesClass } from './series-color';
 import { secondsToHuman, shortDay, shortTime } from '../time-format';
 
 // Named once: the header and every row must use the same template or the
 // columns drift apart, which is the only thing this layout is for.
-const COLS = 'grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 sm:grid-cols-[minmax(7rem,1.1fr)_5rem_4rem_5rem_minmax(8rem,1.3fr)] sm:gap-x-4';
+const COLS = 'grid grid-cols-1 sm:grid-cols-[minmax(7rem,1.1fr)_5rem_4rem_5rem_minmax(8rem,1.3fr)] sm:gap-x-4';
+
+// The last column used to hold a timeline bar drawn on one scale across the
+// whole result; it now holds only the camera legend. The bar went from every
+// day on the results page, cards and rows alike, because opening a day draws
+// it again, larger and with hour ticks, a click later. See DayCard.jsx for
+// what that costs and what is still in the model to put it back with.
 
 /**
  * The headings mark which column the list is ordered by; they are not the
@@ -51,13 +56,12 @@ export function DayGridHeader({ sort }) {
       <span className={`hidden text-right sm:block ${on(BY_CAMERAS) ?? ''}`}>
         Cameras<Marker sort={sort} col={BY_CAMERAS} />
       </span>
-      <span className="hidden sm:block">When, on the shared scale</span>
-      <span className="sm:hidden" aria-hidden />
+      <span className="hidden sm:block">Which cameras</span>
     </div>
   );
 }
 
-export default function DayGridRow({ day, onOpenDay, sharedAxis, selected = false }) {
+export default function DayGridRow({ day, onOpenDay, selected = false }) {
   const stays = day.blocks.length;
   const first = new Date(day.blocks[0].startMs).toISOString();
   const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
@@ -102,8 +106,7 @@ export default function DayGridRow({ day, onOpenDay, sharedAxis, selected = fals
         {day.cameras.length}
       </span>
       <span className="hidden min-w-0 sm:block">
-        <DayBar day={day} compact sharedAxis={sharedAxis} />
-        <span className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5">
+        <span className="flex flex-wrap gap-x-2 gap-y-0.5">
           {day.cameras.slice(0, 3).map((c) => (
             <span key={c.cameraKey} className="flex items-center gap-1 text-micro text-fg-subtle">
               <span className={`h-1.5 w-1.5 flex-none rounded-sm ${seriesClass(c.colorIndex)}`} aria-hidden />
@@ -114,10 +117,6 @@ export default function DayGridRow({ day, onOpenDay, sharedAxis, selected = fals
             <span className="text-micro text-fg-subtle">+{day.cameras.length - 3}</span>
           )}
         </span>
-      </span>
-      {/* The bar on a narrow screen, where the column it lives in is gone. */}
-      <span className="w-24 flex-none sm:hidden">
-        <DayBar day={day} compact sharedAxis={sharedAxis} />
       </span>
     </button>
   );

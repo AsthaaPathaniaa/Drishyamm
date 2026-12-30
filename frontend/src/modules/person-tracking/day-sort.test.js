@@ -85,7 +85,7 @@ test('the state reads as a phrase, not a flag', () => {
 test('the column the operator reads is Appearances, whatever the key is called', () => {
   // The results view says "appearance" everywhere an operator reads; the code
   // still says stay, including this sort key. The two are deliberate (see the
-  // note at the top of presence/PresenceSummary.jsx), so the one thing worth
+  // note at the top of presence/PresenceLine.jsx), so the one thing worth
   // pinning is that the key never leaks into the control or into the sentence
   // a screen reader is given.
   assert.equal(sortColumn(BY_STAYS).label, 'Appearances');

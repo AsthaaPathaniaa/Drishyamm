@@ -325,11 +325,13 @@ test('blocks group by day, oldest first, with every camera on the same day', () 
 });
 
 test('a two-day result puts first seen and last seen on different calendar days', () => {
-  // PresenceSummary decides whether to print a date above the clock time with
-  // exactly this comparison. firstSeenMs and lastSeenMs are the min and max of
-  // the WHOLE result, so on a multi-day search a bare "09:02 ... 18:37" reads as
-  // one day. If this ever came back same-day, the tiles would silently go back
-  // to showing two naked clock times across three days.
+  // These two were the strip of figures that printed a bare "09:02" and
+  // "18:37" at the top of a three-day result as if they were one person's one
+  // day. The strip is gone; the pair stays, because PresenceLine reads exactly
+  // this comparison to decide whether to append "· more than one day" to the
+  // counts, which is the one thing the result as a whole can honestly say
+  // about its own span. If this ever came back same-day, a Monday-to-Wednesday
+  // search would silently read as a single day again.
   const recs = [
     cand(DAY_START, { cam: 'cam-a' }),                   // Thu 09:00
     cand(DAY_START + 10_000, { cam: 'cam-a' }),
@@ -345,18 +347,19 @@ test('a two-day result puts first seen and last seen on different calendar days'
   assert.notEqual(
     new Date(firstSeenMs).toDateString(),
     new Date(lastSeenMs).toDateString(),
-    'the tile would print a bare clock time for a three-day span',
+    'the counts line would not say "more than one day" for a three-day span',
   );
   // dayCount is days the person was SEEN, not calendar days spanned: the
   // Friday in between has no sighting and gets no row. That is why the span
-  // cannot be read off dayCount and the tiles need the dates themselves.
+  // cannot be read off dayCount and the comparison needs the dates.
   assert.equal(model.summary.dayCount, 2);
   assert.equal(model.days.length, 2);
 });
 
-test('a single-day result is same-day, so the tiles stay bare clock times', () => {
-  // The other half of the condition: adding a date to every result would put a
-  // redundant "Thu 5 Nov" over both tiles of an ordinary one-day search.
+test('a single-day result is same-day, so the counts line says nothing about days', () => {
+  // The other half of the condition: saying "more than one day" on every
+  // result would make an ordinary one-day search claim a span it does not
+  // have.
   const recs = [cand(DAY_START), cand(DAY_START + 3_600_000)];
   const { firstSeenMs, lastSeenMs } = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {}).summary;
   assert.equal(dayKey(firstSeenMs), dayKey(lastSeenMs));
@@ -378,6 +381,41 @@ test("a day's stays read in the order they happened, across cameras", () => {
   const slots = new Map(model.days[0].blocks.map((b) => [b.cameraLabel, b.colorIndex]));
   assert.equal(slots.get('Main Gate'), 0);
   assert.equal(slots.get('Back Door'), 1);
+});
+
+test("a day's own first and last are its first block's start and its last block's end", () => {
+  // The day panel's "First seen" and "Last seen" are these two, and nothing
+  // else. They used to be the result's min and max, printed on the results
+  // page above a three-day search, where the first belonged to Monday and the
+  // last to Wednesday and the pair described no day at all. Moving them onto
+  // the open day is only honest if the day's blocks are in time order and its
+  // last block is the one that ends last -- which is what this pins. A later
+  // stay at an EARLIER camera is the case that would break a naive read.
+  const recs = [
+    cand(DAY_START, { cam: 'cam-a' }),                   // gate, 09:00
+    cand(DAY_START + 3_600_000, { cam: 'cam-b' }),       // back door, 10:00
+    cand(DAY_START + 7_200_000, { cam: 'cam-a' }),       // back at the gate, 11:00
+  ];
+  const model = buildPresence(collapse(recs, PRESENCE_GAP_SEC), recs, {});
+  const [day] = model.days;
+  const first = day.blocks[0];
+  const last = day.blocks[day.blocks.length - 1];
+
+  assert.equal(first.startMs, DAY_START, 'the day starts when its earliest stay starts');
+  assert.equal(last.startMs, DAY_START + 7_200_000, 'the last block is the latest, not the last camera seen for the first time');
+  assert.ok(last.endMs >= first.endMs);
+  assert.equal(
+    Math.min(...day.blocks.map((b) => b.startMs)), first.startMs,
+    'no block starts before the first one the panel reads',
+  );
+  assert.equal(
+    Math.max(...day.blocks.map((b) => b.endMs)), last.endMs,
+    'no block ends after the last one the panel reads',
+  );
+  // One day, so the panel prints clock times with no date above them: the
+  // date is the panel's own title.
+  assert.equal(day.continuesFromPreviousDay, false);
+  assert.equal(day.continuesIntoNextDay, false);
 });
 
 test('a camera with no site still names its stays, and the site count ignores it', () => {

@@ -1,14 +1,21 @@
 /**
  * The day's bar: every camera on one hour-aligned axis, stays drawn on it.
  *
- * Its own file because two layouts need it now. The cards view draws one of
- * these per card and the list view draws one per row, and a bar that lived
- * inside either of them would be copied into the other -- at which point the
- * two drift and the same day is a different shape depending on which switch
- * the operator last pressed.
+ * Drawn in one place only -- the open day, in DayPanel. It used to be drawn in
+ * three: a sparkline on every day card and every day row as well, on one scale
+ * shared across the result, and then this full-size one again the moment a day
+ * was opened. The first page of a result therefore spent most of its height on
+ * a small copy of a picture the operator was one click from seeing properly,
+ * which is why the sparkline variant and its `compact` / `sharedAxis` props
+ * are gone from this file. See DayCard.jsx for what that costs.
+ *
+ * This bar is on the DAY's own axis, with its own hour ticks, because an open
+ * day is being read rather than compared. That was always true of this
+ * variant; it is now the only variant, so there is nothing left in here that
+ * has to agree with anything drawn elsewhere.
  */
 import { seriesClass } from './series-color';
-import { axisForDay, stayLabel } from './presence-model';
+import { stayLabel } from './presence-model';
 import { secondsToHuman, shortTime } from '../time-format';
 
 const HOUR_MS = 3600_000;
@@ -36,28 +43,7 @@ function blockGeometry(block, axis) {
   };
 }
 
-/**
- * The day's bar. `compact` is the sparkline on a collapsed day, drawn on the
- * shared axis so its length means something next to the day above it.
- */
-export default function DayBar({ day, onOpen, compact = false, sharedAxis = null }) {
-  if (compact) {
-    // Falls back to the day's own axis when no shared one was passed, so a bar
-    // is never drawn on an axis that does not contain it.
-    const axis = sharedAxis ? axisForDay(day, sharedAxis) : day.axis;
-    return (
-      <span className="relative block h-2.5 w-full overflow-hidden rounded-full border border-line-subtle bg-surface-sunken" aria-hidden>
-        {day.blocks.map((b) => (
-          <span
-            key={b.id}
-            className={`absolute top-0 h-full rounded-sm ${seriesClass(b.colorIndex)}`}
-            style={blockGeometry(b, axis)}
-          />
-        ))}
-      </span>
-    );
-  }
-
+export default function DayBar({ day, onOpen }) {
   return (
     <div>
       <div className="relative h-9 overflow-hidden rounded-lg border border-line bg-surface-sunken">

@@ -3,24 +3,32 @@
  *
  * The default layout, because a day is something to look at before it is a row
  * to scan. The card leads with the two things an operator decides on — how
- * long this person was in front of a camera, and the shape of when — and only
- * then with the counts. The bar is the reason the card is this size.
+ * long this person was in front of a camera, and when it started and ended —
+ * and then with the counts.
  *
- * The bar is drawn on the shared result axis, never on the day's own. This is
- * the one thing in the file that must not be "simplified": on its own axis
- * every day is stretched to fill its card, so a four-minute visit and a
- * fourteen-hour one are drawn the same width, and a wall of cards says every
- * day was alike. If the cards ever start looking the same size, that is the
- * bug, and this is where it is.
+ * ── The bar that used to be here ────────────────────────────────────────
+ *
+ * Every card drew a coloured timeline bar, and opening the day drew the same
+ * bar again, larger, with hour ticks, in the panel. So the first page of a
+ * result spent most of its height on a picture the operator was about to see
+ * properly one click later. The bar is now the panel's alone — that is what
+ * opening a day is for.
+ *
+ * The cost, stated rather than hidden: the card bars were all drawn on ONE
+ * scale across the whole result, which is what let an operator see "Tuesday
+ * was four times Monday" without opening anything. Day length is now readable
+ * only as a figure ("2h 14m seen"). The shared-scale machinery is still in
+ * presence-model.js (resultAxis, axisForDay), because whether to put the bar
+ * back in the compact grid layout — where it is one thin inline row and costs
+ * no extra height — is an open question, not a settled no.
  */
 import { CalendarDays, Film } from 'lucide-react';
 
-import DayBar from './DayBar';
 import { stayLabel } from './presence-model';
 import { seriesClass } from './series-color';
 import { secondsToHuman, shortDay, shortTime } from '../time-format';
 
-export default function DayCard({ day, onOpenDay, onPlayDay, stitching, sharedAxis, selected = false }) {
+export default function DayCard({ day, onOpenDay, onPlayDay, stitching, selected = false }) {
   const stays = day.blocks.length;
   const first = new Date(day.blocks[0].startMs).toISOString();
   const last = new Date(day.blocks[day.blocks.length - 1].endMs).toISOString();
@@ -71,9 +79,6 @@ export default function DayCard({ day, onOpenDay, onPlayDay, stitching, sharedAx
           <span className="block text-micro text-fg-subtle">seen</span>
         </span>
       </header>
-
-      {/* The shape of the day, on the scale the other cards use. */}
-      <DayBar day={day} compact sharedAxis={sharedAxis} />
 
       <p className="text-caption text-fg-muted">
         {stays} appearance{stays === 1 ? '' : 's'} · {day.cameras.length} camera
