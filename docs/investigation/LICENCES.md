@@ -26,6 +26,7 @@ Rule 10 of the plan: check the commercial licence of every model weight and data
 | Model | Licence | Status | Notes |
 |---|---|---|---|
 | InsightFace `buffalo_l` / `buffalo_sc` (SCRFD `det_10g`, `w600k_r50`, `w600k_mbf`, `genderage`, landmarks) | InsightFace pretrained models are released for **non-commercial research only** | ⚠️ **High priority** | This is the core face pipeline Drishyam sells today, so it isn't only an investigation-toolkit question. Commercial licensing is available from InsightFace, or the models can be replaced. |
+| RNNoise model `beguiling-drafter` (`backend/assets/noise/`), used by "Strong" noise suppression | Authors state the models are **not subject to copyright** ([rnnoise-models](https://github.com/GregorR/rnnoise-models)) | Legal to confirm | Runs inside ffmpeg (`arnndn`). |
 
 ## Permissive alternatives for person / vehicle detection
 

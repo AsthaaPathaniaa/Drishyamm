@@ -44,10 +44,14 @@ describe('liveAudio noise suppression', () => {
   });
 
   test('light and strong filter before the resample, and differ', () => {
-    for (const level of ['light', 'strong']) {
-      expect(af(level)).toMatch(/^highpass=.*,afftdn=.*,aresample=async=1000:first_pts=0$/);
-    }
-    expect(af('light')).not.toBe(af('strong'));
+    expect(af('light')).toMatch(/^highpass=.*,afftdn=.*,aresample=async=1000:first_pts=0$/);
+    expect(af('strong')).toMatch(/^highpass=.*dynaudnorm=.*,arnndn=.*,aresample=async=1000:first_pts=0$/);
+  });
+
+  test('strong looks ahead less when someone is listening live', () => {
+    const { noiseFilter } = require('../src/utils/nvrAudio');
+    const lookAhead = (f) => { const [, ms, g] = /dynaudnorm=f=(\d+):g=(\d+)/.exec(f); return ms * g; };
+    expect(lookAhead(af('strong'))).toBeLessThan(lookAhead(noiseFilter('strong')));
   });
 
   test('a changed setting restarts that camera\'s live sound only, not replays', () => {

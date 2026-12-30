@@ -643,7 +643,7 @@ function BulkQualitySelect({ count, onApply, disabled }) {
 const NOISE_OPTS = [
   { v: 'off',    label: 'Off' },
   { v: 'light',  label: 'Light' },
-  { v: 'strong', label: 'Strong' },
+  { v: 'strong', label: 'Strong · Clear voice' },
 ];
 
 function NoiseSelect({ value, onSave }) {
