@@ -87,11 +87,20 @@ function CameraPicture({ monitorId, online, chromeAt = 'top', faded = false }) {
   // registered with. The canvas sizes its box from this.
   const [stillAspect, setStillAspect] = useState(null);
   const reportAspect = useContext(MediaAspectContext);
-  const aspect = stillAspect || ratioOf(listed?.width, listed?.height);
+  // What the camera was registered with is the surface's shape before a picture
+  // arrives -- and the only shape there is when none ever arrives.
+  const registered = ratioOf(listed?.width, listed?.height);
+  const aspect = stillAspect || registered;
   useEffect(() => { if (aspect) reportAspect?.(aspect); }, [aspect, reportAspect]);
 
   const chip = faded ? null : pictureChip({ snap: shown, offline });
   const none = faded ? null : noPicture(snap);
+  // No picture AND no registered size: ZoneCanvas falls back to its 16:9
+  // default, so the surface's shape is a GUESS. A boundary is stored as
+  // fractions of the surface, so drawing on the wrong shape saves a zone that
+  // covers the wrong part of the real view -- and nothing about it looks wrong
+  // afterwards. The only honest thing is to say so while the shape is assumed.
+  const assumedShape = Boolean(none) && !aspect;
   const edge = chromeAt === 'bottom' ? 'bottom-2' : 'top-2';
 
   return (
@@ -107,10 +116,36 @@ function CameraPicture({ monitorId, online, chromeAt = 'top', faded = false }) {
       ) : null}
 
       {none ? (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-neutral-950 p-6 text-center">
-          <CameraOff className="h-8 w-8 text-white/40" />
-          <p className="text-body font-semibold text-white">{none.title}</p>
-          <p className="text-small text-white/60">{none.detail}</p>
+        <div className="absolute inset-0 bg-neutral-950">
+          {/* A faint grid, so an empty surface reads as something that can be
+              drawn on and gives the eye a reference while a shape is placed.
+              Decorative only -- the drawing layer is above this and owns the
+              pointer (ZoneCanvas renders all media `pointer-events-none`). */}
+          <div
+            aria-hidden
+            className="absolute inset-0 opacity-[0.07]"
+            style={{
+              backgroundImage:
+                'linear-gradient(to right, white 1px, transparent 1px), linear-gradient(to bottom, white 1px, transparent 1px)',
+              backgroundSize: '10% 10%',
+            }}
+          />
+          {/* The message sits at the TOP, not across the middle. The middle is
+              where the zone is drawn, and a notice over it reads as a blocked
+              page rather than as an empty surface that still works. */}
+          <div className="absolute inset-x-0 top-0 flex flex-col items-center gap-1 p-4 text-center">
+            <div className="flex items-center gap-2">
+              <CameraOff className="h-4 w-4 shrink-0 text-white/40" />
+              <p className="text-body font-semibold text-white">{none.title}</p>
+            </div>
+            <p className="max-w-prose text-small text-white/60">{none.detail}</p>
+            {assumedShape ? (
+              <p className="max-w-prose text-small text-amber-300/90">
+                Its picture size is not known either, so this surface is shown as 16:9. If the camera is
+                not 16:9, a zone drawn now will not line up with the real view.
+              </p>
+            ) : null}
+          </div>
         </div>
       ) : null}
 

@@ -91,7 +91,9 @@ test('the 409 reasons each read as themselves, and offer Camera health', () => {
   assert.equal(never.health, true);
 
   const expired = noPicture({ fromCache: false, error: 409, reason: 'expired' });
-  assert.equal(expired.title, 'No recent picture');
+  // Not "No recent picture": an overdue picture is served now, so this answer
+  // means none is saved at all.
+  assert.equal(expired.title, 'No picture saved');
   assert.equal(expired.health, true);
 
   // Anything else -- a 500, a dropped connection -- is not a camera diagnosis,
@@ -100,6 +102,37 @@ test('the 409 reasons each read as themselves, and offer Camera health', () => {
   const other = noPicture({ fromCache: false, error: 500 });
   assert.equal(other.title, 'No picture yet');
   assert.equal(other.health, false);
+});
+
+// The point of the message, and the reason it was rewritten. A missing picture
+// does NOT stop a zone being drawn: the drawing layer sits above the picture
+// and is independent of it, so a boundary can be placed and saved on an empty
+// surface. The old copy ended "so there is nothing to draw on", which read as
+// a dead end and sent operators off a page that still worked. Pinned as a
+// promise about what the words may claim, not as an exact sentence, so the
+// wording can be improved without the test having to be rewritten.
+test('a missing picture never tells the operator the work is impossible', () => {
+  const reasons = ['never_connected', 'expired', null];
+  for (const reason of reasons) {
+    const none = noPicture({ fromCache: false, error: reason ? 409 : 500, reason });
+    assert.ok(none, `expected a message for ${reason}`);
+    assert.doesNotMatch(
+      none.detail,
+      /nothing to draw on|cannot be drawn|not be drawn/i,
+      `"${none.detail}" tells the operator to give up`,
+    );
+  }
+
+  // The two the operator can act on say so outright.
+  for (const reason of ['never_connected', 'expired']) {
+    const none = noPicture({ fromCache: false, error: 409, reason });
+    assert.match(none.detail, /can still be drawn/i);
+  }
+
+  // "Still trying to reach the camera" is a wait, not a dead end: it promises
+  // nothing about drawing because a picture may land a moment later.
+  const waiting = noPicture({ fromCache: false, error: 500 });
+  assert.equal(waiting.title, 'No picture yet');
 });
 
 test('the menu says when the picture it would replace was taken', () => {

@@ -374,11 +374,27 @@ describe('saved picture', () => {
     expect(s3.getReadStream).toHaveBeenCalledWith('snapshots/u1/a/latest.jpg');
   });
 
-  test('a picture older than 14 days is never served', async () => {
+  // CHANGED: this used to assert the opposite -- a picture past 14 days was
+  // refused and `getReadStream` never called. That is what left a zone editor
+  // with nothing to draw on for every camera whose picture had aged out, with
+  // no control anywhere that could bring one back. An overdue picture is now
+  // the LAST RESORT: served, flagged stale, carrying its real date so the
+  // operator can see for themselves how old the scene is.
+  test('a picture older than 14 days is served as a last resort, stale and dated', async () => {
     mockS3.set('snapshots/u1/a/latest.jpg', Buffer.from('ancient'));
-    await expect(snapshots.getSnapshot(cam('a', { status: 'offline', settings: savedPicture(15 * DAY) })))
-      .rejects.toMatchObject({ code: 'OFFLINE', reason: 'expired', lastSeenAt: '2026-11-01T10:00:00.000Z' });
-    expect(s3.getReadStream).not.toHaveBeenCalled();
+    const settings = savedPicture(15 * DAY);
+    const shot = await snapshots.getSnapshot(cam('a', { status: 'offline', settings }));
+    expect(shot).toMatchObject({ stale: true, source: 'saved', at: Date.parse(settings.lastSnapshot.capturedAt) });
+    expect(shot.jpeg.toString()).toBe('ancient');
+    expect(s3.getReadStream).toHaveBeenCalledWith('snapshots/u1/a/latest.jpg');
+  });
+
+  test('an online camera still grabs rather than settle for an overdue picture', async () => {
+    mockS3.set('snapshots/u1/a/latest.jpg', Buffer.from('ancient'));
+    // cachedOnly on an ONLINE camera must not hand back the old picture: a
+    // fresh one is obtainable, and taking it is the whole point of the grab.
+    await expect(snapshots.getSnapshot(cam('a', { settings: savedPicture(15 * DAY) }), { cachedOnly: true }))
+      .rejects.toMatchObject({ code: 'NOT_CACHED' });
   });
 
   test('with no saved picture, an offline camera shows a frame from its latest recording', async () => {
@@ -674,7 +690,7 @@ describe('expiry sweep', () => {
     mockReady.add('cam_a');
 
     const stats = await snapshots.sweep();
-    expect(stats).toEqual({ expired: 1, queued: 1, deleted: 0 });
+    expect(stats).toEqual({ expired: 1, queued: 1, kept: 0 });
     await due();
     expect(mockSpawned).toHaveLength(1);
     finish(mockSpawned[0], 'fresh');
@@ -684,39 +700,54 @@ describe('expiry sweep', () => {
     expect(s3.deleteRecording).not.toHaveBeenCalled();
   });
 
-  test('an expired picture on an offline camera is deleted', async () => {
+  // CHANGED: was 'an expired picture on an offline camera is deleted'. An
+  // offline camera has nothing to replace its picture WITH, so deleting it
+  // destroyed the only view of that camera the product had -- and it is
+  // exactly the camera that can never produce another. It is kept instead.
+  test('an expired picture on an offline camera is kept, not deleted', async () => {
     mockRows.set('id-a', cam('a', { status: 'offline', settings: savedPicture(15 * DAY) }));
     mockS3.set('snapshots/u1/a/latest.jpg', Buffer.from('old'));
 
-    expect(await snapshots.sweep()).toEqual({ expired: 1, queued: 0, deleted: 1 });
-    expect(s3.deleteRecording).toHaveBeenCalledWith('snapshots/u1/a/latest.jpg');
-    expect(mockS3.has('snapshots/u1/a/latest.jpg')).toBe(false);
-    expect(mockRows.get('id-a').settings.lastSnapshot).toBeUndefined();
+    expect(await snapshots.sweep()).toEqual({ expired: 1, queued: 0, kept: 1 });
+    expect(s3.deleteRecording).not.toHaveBeenCalled();
+    expect(mockS3.get('snapshots/u1/a/latest.jpg').toString()).toBe('old');
+    expect(mockRows.get('id-a').settings.lastSnapshot).toBeDefined();
     expect(mockSpawned).toHaveLength(0);
   });
 
-  test('when the replacement grab fails, the expired picture is deleted', async () => {
+  // CHANGED: was 'when the replacement grab fails, the expired picture is
+  // deleted'. A failed grab is the moment the old picture matters MOST -- it
+  // is now the only one there is. Deleting it turned a temporary failure into
+  // a permanent one.
+  test('when the replacement grab fails, the expired picture is kept', async () => {
     mockRows.set('id-a', cam('a', { settings: savedPicture(15 * DAY) }));
     mockS3.set('snapshots/u1/a/latest.jpg', Buffer.from('old'));
     await snapshots.sweep();
     await due();
     mockSpawned[0].emit('close', 1);
     await flush();
-    expect(s3.deleteRecording).toHaveBeenCalledWith('snapshots/u1/a/latest.jpg');
-    expect(mockRows.get('id-a').settings.lastSnapshot).toBeUndefined();
+    expect(s3.deleteRecording).not.toHaveBeenCalled();
+    expect(mockRows.get('id-a').settings.lastSnapshot).toBeDefined();
+    expect(mockS3.get('snapshots/u1/a/latest.jpg').toString()).toBe('old');
   });
 
   test('pictures within 14 days are left alone', async () => {
     mockRows.set('id-a', cam('a', { status: 'offline', settings: savedPicture(13 * DAY) }));
-    expect(await snapshots.sweep()).toEqual({ expired: 0, queued: 0, deleted: 0 });
+    expect(await snapshots.sweep()).toEqual({ expired: 0, queued: 0, kept: 0 });
     expect(s3.deleteRecording).not.toHaveBeenCalled();
   });
 
-  test('a picture replaced since the sweep read it is not deleted', async () => {
-    const stale = cam('a', { status: 'offline', settings: savedPicture(15 * DAY) });
-    mockRows.set('id-a', cam('a', { status: 'offline', settings: savedPicture(MIN) }));
-    const { expire } = snapshots._internals;
-    expect(await expire(stale)).toBe(false);
+  // CHANGED: was 'a picture replaced since the sweep read it is not deleted',
+  // which guarded the delete against a race with a picture an operator had
+  // just saved. Nothing is deleted any more, so the race is gone with it.
+  // What is left to pin is that keeping a picture never TOUCHES it.
+  test('keeping an overdue picture changes nothing about it', async () => {
+    const overdue = cam('a', { status: 'offline', settings: savedPicture(15 * DAY) });
+    mockS3.set('snapshots/u1/a/latest.jpg', Buffer.from('old'));
+    const { keepOverdue } = snapshots._internals;
+    expect(keepOverdue(overdue)).toBe(true);
+    expect(keepOverdue(cam('a'))).toBe(false);           // nothing saved: nothing to keep
     expect(s3.deleteRecording).not.toHaveBeenCalled();
+    expect(mockS3.get('snapshots/u1/a/latest.jpg').toString()).toBe('old');
   });
 });
