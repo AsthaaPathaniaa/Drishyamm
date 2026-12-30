@@ -867,6 +867,9 @@ RTSP reconnects produce many short fragments instead of clean 10-minute segments
 6. **Upload** with a human-readable name: `14-23-45_to_14-33-45_10m.mp4`.
 
 **Noise suppression elsewhere.** The filter is defined once, in `utils/nvrAudio.js` (`noiseFilter`).
+`light` lowers steady noise and keeps the voice at its own volume. `strong` first evens out the
+volume, then keeps speech with an RNNoise voice model (`backend/assets/noise/`); it adds about 0.8 s
+of delay to live sound and makes bangs and breaking glass fainter.
 Live sound and NVR replay sound use it in `liveAudio.service.js`; the level travels in the audio
 ticket. Evidence packs, NVR exports and speech search deliberately get the unfiltered sound. The
 WebRTC/HLS fallback players read MediaMTX directly, so they are unfiltered too.

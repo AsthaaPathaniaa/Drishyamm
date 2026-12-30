@@ -54,7 +54,7 @@ function sendInit(s, ws) {
 }
 
 function ffmpegArgs(input, noiseLevel = null) {
-  const denoise = noiseFilter(noiseLevel);
+  const denoise = noiseFilter(noiseLevel, { live: true });
   return [
     '-hide_banner', '-loglevel', 'error', '-nostdin',
     '-rtsp_transport', 'tcp',
@@ -68,8 +68,7 @@ function ffmpegArgs(input, noiseLevel = null) {
     // async: fill gaps in the camera's timestamps with silence (and drop
     // overlaps), so the browser gets one continuous track, not holes it
     // would stop at.
-    // Noise suppression, when the camera has it on, runs first: at the camera's
-    // own sample rate, before the upsample to 48 kHz.
+    // Noise suppression, when the camera has it on, runs first.
     '-af', `${denoise ? `${denoise},` : ''}aresample=async=1000:first_pts=0`,
     '-c:a', 'aac', '-ar', '48000', '-ac', '1', '-b:a', '64k',
     '-f', 'mp4', '-movflags', 'empty_moov+default_base_moof',

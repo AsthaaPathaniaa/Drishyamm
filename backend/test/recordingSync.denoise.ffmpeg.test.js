@@ -24,10 +24,10 @@ d('denoiseSegment', () => {
   beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'denoise-')); });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  function clip(name, { audio = true, seconds = 4 } = {}) {
+  function clip(name, { audio = true, seconds = 4, noise = 0.005 } = {}) {
     const f = path.join(dir, name);
     run('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `testsrc=s=160x120:r=10:d=${seconds}`,
-      ...(audio ? ['-f', 'lavfi', '-i', `anoisesrc=r=8000:a=0.02:c=white:d=${seconds}`] : []),
+      ...(audio ? ['-f', 'lavfi', '-i', `anoisesrc=r=8000:a=${noise}:c=white:d=${seconds}`] : []),
       '-c:v', 'mpeg4', ...(audio ? ['-c:a', 'aac'] : []), '-movflags', 'frag_keyframe+empty_moov', f]);
     return f;
   }
@@ -55,12 +55,28 @@ d('denoiseSegment', () => {
     expect(fs.readdirSync(dir)).toEqual(['a.mp4']);
   });
 
-  test('strong removes more than light', async () => {
-    const a = clip('a.mp4');
-    const b = clip('b.mp4');
+  // A person far from the camera: a voice-like sound at -45 dB, no noise. The first
+  // version of the filter took it for noise (light -7 dB, strong -15 dB).
+  test('a quiet, distant voice is not turned down', async () => {
+    for (const lvl of ['light', 'strong']) {
+      const f = path.join(dir, `${lvl}.mp4`);
+      const voice = [150, 300, 450, 600, 900, 1200, 2400].map((hz) => `sin(2*PI*${hz}*t)`).join('+');
+      run('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=s=160x120:r=10:d=6',
+        '-f', 'lavfi', '-i', `aevalsrc=0.004*(${voice})*(0.5+0.5*sin(2*PI*4*t)):s=8000:d=6`,
+        '-c:v', 'mpeg4', '-c:a', 'aac', f]);
+      await sync.denoiseSegment(f, dir, lvl, 6);
+      // A steady tone is harder on the filter than speech, hence 4 dB of room.
+      expect(level(f, 0)).toBeGreaterThan(level(f, 1) - 4);
+    }
+  });
+
+  test('strong removes a loud fan, which light mostly leaves', async () => {
+    const a = clip('a.mp4', { noise: 0.02 });
+    const b = clip('b.mp4', { noise: 0.02 });
     await sync.denoiseSegment(a, dir, 'light', 4);
     await sync.denoiseSegment(b, dir, 'strong', 4);
-    expect(level(b, 0)).toBeLessThan(level(a, 0));
+    expect(level(b, 0)).toBeLessThan(level(b, 1) - 10);
+    expect(level(b, 0)).toBeLessThan(level(a, 0) - 5);
   });
 
   test('stitching keeps both tracks in order, clean one default', async () => {
