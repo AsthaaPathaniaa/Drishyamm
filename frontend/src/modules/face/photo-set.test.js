@@ -210,3 +210,18 @@ test('a non-administrator is never offered the remove button', () => {
 test('a 409 about the last photo is told apart from a 409 about a different person', () => {
   assert.equal(addPhotosOutcome(refusal(409, 'LAST_PHOTO')).kind, 'last-photo');
 });
+
+/* ── where a photo came from ────────────────────────────────────────────── */
+
+// A photo the operator did not pick (today: the live detection they clicked
+// on) has to be labelled on the strip. Unlabelled, it is a picture that simply
+// appeared on the form and nobody can check it before it becomes somebody's
+// identity.
+test('a seeded photo carries where it came from; a picked one does not', () => {
+  const { photos } = addPhotos([], [file('crop.jpg')], { origin: 'Front Gate · 09:05' });
+  assert.equal(photos[0].origin, 'Front Gate · 09:05');
+  const { photos: picked } = addPhotos(photos, [file('mine.jpg', { lastModified: 9 })]);
+  assert.equal(picked[1].origin, undefined);
+  // And the seeded one keeps its label when more photos are added beside it.
+  assert.equal(picked[0].origin, 'Front Gate · 09:05');
+});

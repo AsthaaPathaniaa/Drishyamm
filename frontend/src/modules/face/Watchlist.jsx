@@ -1,4 +1,5 @@
 import { useRef, useState, useEffect, useCallback, useMemo } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Users, UsersRound, Upload, Trash2, CheckCircle2, AlertCircle, UserRoundPlus,
   X, Archive, Database, Download, Clock, FileArchive, RefreshCw, Search,
@@ -38,6 +39,9 @@ import {
   addPhotos, addPhotosOutcome, readPhotoResults, rejectWording, removePhoto,
   savedSummary,
 } from './photo-set';
+import {
+  SEED_FETCH_FAILED, matchSizeWarning, seedCaption, seedFileName,
+} from './detection-seed';
 
 /* ─── helpers ─────────────────────────────────────────────────────────────── */
 // Largest training archive we accept, end to end.
@@ -103,6 +107,11 @@ const MODES = [
 /* ═══════════════════════════════════════════════════════════════ */
 export default function Watchlist() {
   const [mode, setMode]               = useState('individual');
+  // How a detection clicked on the Live detections page gets here: the page
+  // navigates with the detection in the router's state, and this form reads it
+  // once and takes it back out of history.
+  const location = useLocation();
+  const navigate = useNavigate();
 
   // Who is signed in decides whether the pencil and the bin are offered at
   // all. It is not the boundary -- the route refuses the same accounts -- but
@@ -146,6 +155,11 @@ export default function Watchlist() {
   // sixth photo does not wipe the "added successfully" line.
   const [pickNotice, setPickNotice]   = useState([]);
   const [imgDrag, setImgDrag]         = useState(false);
+  // The live detection this form was opened from, when it was opened from one.
+  // Held so the thumbnail can say which camera and when, and so the form can
+  // warn that the face in it is too small for the cameras to match later.
+  const [seed, setSeed]               = useState(null);
+  const [seedNotice, setSeedNotice]   = useState('');
   const [indivStatus, setIndivStatus] = useState({ kind: 'idle', msg: '' });
   const [indivPct, setIndivPct]       = useState(0);
   const [filter, setFilter]           = useState('');
@@ -239,6 +253,80 @@ export default function Watchlist() {
     setPickNotice([]);
     if (fileRef.current) fileRef.current.value = '';
   };
+  /**
+   * The picture from the live detection the operator clicked on.
+   *
+   * Fetched HERE rather than carried from the other page: a router state entry
+   * is browser history, and a few hundred kilobytes of JPEG stored in history
+   * is paid for on every back and forward. The seed carries only where to get
+   * it -- either the byte relay the detections page already shows it through,
+   * or an event id that has to be signed for first.
+   *
+   * Returns a File, so the picture goes through exactly the same checks, the
+   * same five-photo ceiling and the same per-photo verdicts as a photo picked
+   * from disk. The one thing a seeded photo must not become is a second,
+   * quieter upload path with rules of its own.
+   */
+  const fetchSeedPhoto = async detection => {
+    let url = detection.src;
+    if (!url && detection.eventId) {
+      const res = await aiService.getSnapshotUrl(detection.eventId);
+      url = res?.url || res?.data?.url || null;
+    }
+    if (!url) throw new Error('no snapshot url');
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`snapshot ${res.status}`);
+    const blob = await res.blob();
+    if (!blob.size) throw new Error('empty snapshot');
+    // The relay answers image/jpeg, but a blob with no type at all would be
+    // refused by addPhotos as "not an image" -- and refused about a picture
+    // the operator never chose, which they cannot act on.
+    const type = String(blob.type || '').startsWith('image/') ? blob.type : 'image/jpeg';
+    return new File([blob], seedFileName(detection), { type });
+  };
+
+  /**
+   * Arriving from Live detections: seed the form with that detection.
+   *
+   * The watch level comes with it. "Add to Watchlist" used to enrol with no
+   * level at all, so the person was not on any list and no alert was ever
+   * raised -- the one defect on that flow that nothing on screen revealed. The
+   * level is PRESELECTED, not forced: the reason is still required and the
+   * operator can still drop it back to None before saving.
+   *
+   * The seed is taken out of history as soon as it is read. Left there, a
+   * refresh or a press of Back would re-seed a form the operator had already
+   * cleared, and put a picture they removed on purpose back on screen.
+   */
+  const seededRef = useRef(false);
+  useEffect(() => {
+    const detection = location.state?.seedDetection || null;
+    const level = location.state?.seedWatchLevel || null;
+    if (!detection && !level) return undefined;
+    if (seededRef.current) return undefined;
+    seededRef.current = true;
+    navigate(location.pathname, { replace: true, state: null });
+    setMode('individual');
+    if (level === 'watchlist' || level === 'blacklist') setWatchLevel(level);
+    if (!detection) return undefined;
+    setSeed(detection);
+    let cancelled = false;
+    (async () => {
+      try {
+        const file = await fetchSeedPhoto(detection);
+        if (cancelled) return;
+        const { photos: next } = addPhotos([], [file], { origin: seedCaption(detection) });
+        setPhotos(next.map(ph => ({ ...ph, url: URL.createObjectURL(ph.file) })));
+      } catch {
+        // Not a dead end: the form still takes a photo from disk, which is
+        // what it asked for before this feature existed. Saying so beats a
+        // form that silently shows no picture and looks broken.
+        if (!cancelled) setSeedNotice(SEED_FETCH_FAILED);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [location, navigate]);
+
   // `keepStatus` exists for the post-submit call: clearing the fields must not
   // also wipe the "added successfully" confirmation the user just earned.
   //
@@ -252,6 +340,10 @@ export default function Watchlist() {
     setName(''); setPhotos([]);
     setWatchLevel('none'); setWatchNote('');
     setPickNotice([]);
+    // The seed belongs to the person who was just added, or to the form that
+    // was just cleared. Left behind, its camera-and-time label would sit under
+    // the NEXT person's first photo.
+    setSeed(null); setSeedNotice('');
     // The per-photo verdicts outlive the thumbnails on a SUCCESSFUL save: they
     // are the only place that says one of the five was not used, and clearing
     // them with the form would leave the operator believing all five landed.
@@ -879,13 +971,27 @@ export default function Watchlist() {
                                   >
                                     {verdict.accepted ? 'Added' : 'Not used'}
                                   </span>
+                                ) : photo.origin ? (
+                                  /* The one photo on this form the operator did
+                                     not choose: it says which camera saw this
+                                     face and when, because an unlabelled
+                                     picture that simply appeared is one nobody
+                                     can check before it becomes an identity.
+                                     The verdict replaces it after a save --
+                                     "Not used" is the more urgent of the two. */
+                                  <span
+                                    className="absolute bottom-0 left-0 right-0 truncate bg-black/70 px-1 py-0.5 text-center text-micro font-semibold text-white"
+                                    title={`From this detection — ${photo.origin}`}
+                                  >
+                                    {photo.origin}
+                                  </span>
                                 ) : null}
                                 <button
                                   type="button"
                                   onClick={ev => { ev.stopPropagation(); dropPhoto(photo.key); }}
                                   className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-black/60 text-white transition hover:bg-black/80"
-                                  title={`Remove ${photo.file.name || 'this photo'}`}
-                                  aria-label={`Remove ${photo.file.name || 'this photo'}`}
+                                  title={photo.origin ? `Remove the picture from ${photo.origin}` : `Remove ${photo.file.name || 'this photo'}`}
+                                  aria-label={photo.origin ? `Remove the picture from ${photo.origin}` : `Remove ${photo.file.name || 'this photo'}`}
                                 >
                                   <X size={12} />
                                 </button>
@@ -918,6 +1024,27 @@ export default function Watchlist() {
                       )}
                     </div>
                   </div>
+
+                  {/* The picture from the detection could not be fetched.
+                      Said plainly, with the way round it: a form that showed
+                      no picture and no reason looks broken, and the operator
+                      came here from a face they were looking at. */}
+                  {seedNotice && (
+                    <div className="shrink-0 rounded-lg border border-warning-line bg-warning-soft px-3 py-2">
+                      <p className="text-small font-medium text-warning-ink">{seedNotice}</p>
+                    </div>
+                  )}
+
+                  {/* The face in the seeded picture is too small for the
+                      cameras to ever match it. It still enrols -- the service
+                      accepts it -- so without this line the operator leaves
+                      believing this person is now recognised, and the person
+                      walks past that same camera every day as a stranger. */}
+                  {photos.some(ph => ph.origin) && matchSizeWarning(seed) && (
+                    <div className="shrink-0 rounded-lg border border-warning-line bg-warning-soft px-3 py-2">
+                      <p className="text-small font-medium text-warning-ink">{matchSizeWarning(seed)}</p>
+                    </div>
+                  )}
 
                   {/* Files refused before anything was uploaded. Kept apart
                       from the save result: picking a sixth photo must not wipe
