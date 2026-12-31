@@ -27,7 +27,7 @@
  * opinion about which events are system events.
  */
 
-import { surfaceOf } from '../../ai-feed/aifeed/event-model.js';
+import { surfaceOf, anyEmitted } from '../../ai-feed/aifeed/event-model.js';
 
 // ── Categories — the operational view of an event ─────────────────────────────
 // The same four buckets the Activity Monitoring dashboard sorts its "Needs
@@ -40,6 +40,19 @@ export const CATEGORIES = [
   { id: 'staff',    label: 'Staff' },
   { id: 'system',   label: 'System' },
 ];
+
+/**
+ * Which of the filters above can ever match a row, asked of the event registry
+ * rather than asserted here, so a detector going live turns its filter back on
+ * with no edit in this file.
+ *
+ * `system` is not listed because it is not defined by a fixed list of names:
+ * it is every name whose SURFACE is system, which the registry can change.
+ */
+export function categoryAvailable(id) {
+  if (id === 'system') return true;
+  return anyEmitted(Object.keys(CATEGORY_OF_TYPE).filter((t) => CATEGORY_OF_TYPE[t] === id));
+}
 const CATEGORY_IDS = new Set(CATEGORIES.map((c) => c.id));
 
 const CATEGORY_OF_TYPE = {
@@ -93,6 +106,17 @@ export const VIOLATIONS = [
 ];
 const VIOLATION_KIND = Object.fromEntries(VIOLATIONS.map((v) => [v.id, v]));
 
+/**
+ * Whether a violation kind has a detector behind it. Today NONE of the four
+ * do: every slug in VIOLATION_OF_TYPE is in the registry's NOT_EMITTED set,
+ * because no staff-productivity detector is deployed. The filters stay listed
+ * and are shown disabled -- the four lapses are the agreed vocabulary, and
+ * deleting them would lose that agreement along with the dead UI.
+ */
+export function violationAvailable(id) {
+  return anyEmitted(Object.keys(VIOLATION_OF_TYPE).filter((t) => VIOLATION_OF_TYPE[t].kind === id));
+}
+
 const VIOLATION_OF_TYPE = {
   'activity.phone_use':          { kind: 'phone',      badge: 'Phone Usage' },
   'activity.counter_unattended': { kind: 'unattended', badge: 'Unattended Station' },
@@ -123,6 +147,20 @@ export const VIEWS = [
   { id: 'queue',      label: 'Queue Alerts' },
   { id: 'system',     label: 'System Events' },
 ];
+
+/**
+ * Whether a quick view can ever hold a row, and if not, the reason to show the
+ * operator. The reason matters: "no detector yet" is a gap in what is
+ * installed, and is a different conversation from "today was quiet".
+ */
+export function viewAvailable(id) {
+  switch (id) {
+    case 'violations': return anyEmitted(Object.keys(VIOLATION_OF_TYPE));
+    case 'queue':      return categoryAvailable('queue');
+    default:           return true;
+  }
+}
+export const UNAVAILABLE_REASON = 'No detector sends these events yet, so this filter can never match a row.';
 const VIEW_IDS = new Set(VIEWS.map((v) => v.id));
 
 export function viewMatches(evt, view) {

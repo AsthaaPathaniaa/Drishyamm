@@ -33,7 +33,7 @@ registerHooks({
   },
 });
 
-const { EVENT_TYPES, SURFACES, surfaceOf } = await import('./event-model.js');
+const { EVENT_TYPES, SURFACES, surfaceOf, NOT_EMITTED, isEmitted, anyEmitted, moreAvailability } = await import('./event-model.js');
 
 // The premise the three pages rely on: the stub above must not have silently
 // replaced the registry with an empty object.
@@ -116,4 +116,50 @@ test('the three legacy short names still display, and keep their routing', () =>
   assert.equal(EVENT_TYPES.match.title, 'Recognized Face');
   assert.equal(EVENT_TYPES.unknown.title, 'Face Detected');
   assert.equal(EVENT_TYPES.alert.title, 'Watchlist Match');
+});
+
+// ── What nothing produces yet ───────────────────────────────────────────────
+
+test('every name in NOT_EMITTED is still registered', () => {
+  // The point of the set is to DISABLE a filter, not to delete the routing.
+  // A name dropped from the registry would silently fall back to Activity,
+  // which is the wrong screen for Counter Unattended.
+  for (const name of NOT_EMITTED) {
+    assert.ok(EVENT_TYPES[name], `${name} must stay registered`);
+  }
+});
+
+test('the three alerts nothing can fire are flagged, and still high on alerts', () => {
+  for (const name of ['activity.counter_unattended', 'activity.queue_exceeded', 'camera.tampered']) {
+    assert.equal(isEmitted(name), false, `${name} has no detector`);
+    assert.equal(surfaceOf(name), 'alerts');
+    assert.equal(EVENT_TYPES[name].severity, 'high');
+  }
+});
+
+test('a real detector reads as emitted', () => {
+  // The guard must not be so broad that it switches off working features.
+  for (const name of ['weapon.detected', 'zone.intrusion', 'vehicle.watchlist', 'person.match']) {
+    assert.equal(isEmitted(name), true, `${name} is live and must stay enabled`);
+  }
+});
+
+test('anyEmitted is false only when EVERY name is dead', () => {
+  assert.equal(anyEmitted(['activity.phone_use', 'activity.loitering']), false);
+  assert.equal(anyEmitted(['activity.phone_use', 'attendance.in']), true);
+  assert.equal(anyEmitted([]), false);
+});
+
+test('a More AI filter whose events moved says where they went, not "not set up"', () => {
+  // Weapon detection IS running. Calling it "not set up" would be a lie about
+  // a feature the customer pays for; the useful answer is which screen.
+  const weapon = moreAvailability('weapon', 'activity');
+  assert.equal(weapon.available, false);
+  assert.equal(weapon.reason, 'On Alerts');
+
+  // Person Tracking really is an Activity event, so it stays enabled.
+  assert.equal(moreAvailability('tracking', 'activity').available, true);
+
+  // And on the Alerts page, weapon is available.
+  assert.equal(moreAvailability('weapon', 'alerts').available, true);
 });

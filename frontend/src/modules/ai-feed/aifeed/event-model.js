@@ -192,6 +192,85 @@ export const EVENT_TYPES = {
 const FALLBACK_TYPE = T('more', 'info', 'AI Event', 'AI Detection', 'Activity', 'activity', { more: 'other' });
 
 /**
+ * Names this installation can display but NOTHING currently produces.
+ *
+ * Every one of these is registered on purpose: the title, the severity and the
+ * surface are the decision about where it goes the day a detector starts
+ * sending it, and deleting the entry would silently re-route it to Activity.
+ * But a filter built only out of these names can never match a row, and a
+ * filter that is always empty reads as a broken page, or worse as a quiet
+ * "nothing happened" about something nobody is actually watching.
+ *
+ * Verified by searching backend/src and ai/ for each name, December 2026.
+ * When a detector starts emitting one, delete the line -- its tab turns itself
+ * back on, because every screen asks this set rather than keeping its own.
+ */
+export const NOT_EMITTED = new Set([
+  // No staff-productivity detector exists. The whole Staff Violations
+  // vocabulary in the Event Log is built on these six.
+  'activity.late_arrival',
+  'activity.phone_use',
+  'activity.break_overstay',
+  'activity.low_activity',
+  'activity.group_gathering',
+  'activity.loitering',
+  // Registered as HIGH on Alerts, which is the right home for them, but no
+  // service sends them. Until one does, these are three alerts that cannot
+  // fire -- the most expensive kind of gap, because the screen implies cover.
+  'activity.counter_unattended',
+  'activity.queue_exceeded',
+  'camera.tampered',
+  // Fixture-only today: it appears in demo data and in no detector.
+  'queue.long',
+]);
+
+/** Does anything in this installation actually produce this name? */
+export function isEmitted(type) {
+  return !NOT_EMITTED.has(String(type || '').toLowerCase());
+}
+
+/**
+ * Can a filter over these names ever match a row? Used to DISABLE a tab
+ * rather than hide it: hiding it loses the fact that the capability is
+ * planned, and leaving it live invites somebody to demo an empty screen as
+ * though it were a quiet day.
+ */
+export function anyEmitted(types) {
+  return (types || []).some(isEmitted);
+}
+
+/**
+ * Whether the "More AI" sub-filter `id` can ever hold a row on `surface`, and
+ * if not, why -- in the words the operator needs.
+ *
+ * Two different gaps wear the same empty table and must not be confused:
+ *
+ *  - "Shown on Alerts" -- the detector IS running and its events ARE arriving.
+ *    They simply live on another screen now that each name declares its
+ *    surface. Telling the operator where to look is the whole answer; calling
+ *    this "not set up" would be a lie about a feature they are paying for.
+ *  - "Not set up" -- nothing produces these events at all.
+ *
+ * Asked of the registry, so a name moving surface or a detector going live
+ * fixes the tab with no edit on the page.
+ */
+export function moreAvailability(id, surface) {
+  const entries = Object.entries(EVENT_TYPES).filter(([, v]) => v.more === id);
+  if (!entries.length) return { available: true, reason: null, where: null };
+  if (entries.some(([k, v]) => v.surface === surface && isEmitted(k))) {
+    return { available: true, reason: null, where: null };
+  }
+  const live = entries.filter(([k]) => isEmitted(k));
+  if (!live.length) {
+    return { available: false, reason: 'Not set up', where: 'No detector sends these events yet.' };
+  }
+  const where = live[0][1].surface === 'alerts' ? 'Alerts'
+    : live[0][1].surface === 'system' ? 'the Event Log'
+    : live[0][1].surface === 'productivity' ? 'Productivity' : 'another screen';
+  return { available: false, reason: `On ${where}`, where: `These events are shown on ${where}, not here.` };
+}
+
+/**
  * The screen a type belongs on.
  *
  * An unregistered name falls back to ACTIVITY and never to alerts. A detector

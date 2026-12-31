@@ -61,7 +61,7 @@ import EventDetailDrawer from './aifeed/EventDetailDrawer';
 import CameraDetailDrawer from './aifeed/CameraDetailDrawer';
 import { CountPill } from './aifeed/chips';
 import {
-  CATEGORIES, GROUP_MODES, MORE_AI, TIME_RANGES,
+  CATEGORIES, GROUP_MODES, MORE_AI, TIME_RANGES, moreAvailability,
   countByFilter, countBySeverity, matchesFilter, normalizeEvent, summarizeCamera, surfaceOf,
 } from './aifeed/event-model';
 import { SAMPLE_CAMERAS, SAMPLE_SITES, nextSampleEvent, sampleEvents } from './aifeed/sample-data';
@@ -836,12 +836,29 @@ export default function AiFeed() {
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="z-[200] w-60">
-              {MORE_AI.map((m) => (
-                <DropdownMenuItem key={m.id} onSelect={() => setCategory(m.id)} className="justify-between">
-                  <span className={category === m.id ? 'font-semibold text-brand-ink' : ''}>{m.label}</span>
-                  <CountPill value={filterCounts[m.id] || 0} active={category === m.id} />
-                </DropdownMenuItem>
-              ))}
+              {/* A sub-filter that can never hold a row here is disabled and
+                  says where its events went. Weapon, Aggression, PPE and
+                  Object are RUNNING -- their events are on Alerts now that
+                  each name declares its screen -- so "not set up" would be a
+                  lie about a feature the customer is paying for. Pointing at
+                  the right screen is the actual answer. */}
+              {MORE_AI.map((m) => {
+                const { available, reason, where } = moreAvailability(m.id, 'activity');
+                return (
+                  <DropdownMenuItem
+                    key={m.id}
+                    disabled={!available}
+                    title={available ? undefined : where}
+                    onSelect={() => available && setCategory(m.id)}
+                    className="justify-between"
+                  >
+                    <span className={category === m.id ? 'font-semibold text-brand-ink' : ''}>{m.label}</span>
+                    {available
+                      ? <CountPill value={filterCounts[m.id] || 0} active={category === m.id} />
+                      : <span className="text-micro font-medium text-fg-subtle">{reason}</span>}
+                  </DropdownMenuItem>
+                );
+              })}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>

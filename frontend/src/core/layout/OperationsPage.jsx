@@ -203,23 +203,35 @@ export function PageTabs({ tabs, active, onChange }) {
     // `max-w-full` caps the strip at the header's width so `overflow-x-auto`
     // can engage on phones instead of the tabs running off-screen.
     <div className="flex max-w-full shrink-0 items-center gap-1.5 self-start overflow-x-auto rounded-lg border border-line bg-surface-sunken p-1">
-      {tabs.map(({ id, label, Icon }) => {
+      {/* A tab may declare itself unavailable: `note` is the short reason it
+          is off, shown beside the label. A tab that can never match a row is
+          disabled rather than dropped, because an operator who cannot see the
+          tab cannot tell the capability apart from one that was never built,
+          and one that is live but always empty says "nothing happened" about
+          something nobody is watching. */}
+      {tabs.map(({ id, label, Icon, note }) => {
         const selected = active === id;
+        const off = Boolean(note);
         return (
           <button
             key={id}
             type="button"
             aria-pressed={selected}
-            onClick={() => onChange(id)}
+            disabled={off}
+            title={off ? `${label}: ${note}` : undefined}
+            onClick={() => !off && onChange(id)}
             className={cn(
               'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-small transition',
-              selected
+              off
+                ? 'cursor-not-allowed border-transparent font-medium text-fg-subtle opacity-60'
+                : selected
                 ? 'border-brand/50 bg-brand-soft font-semibold text-brand-ink'
                 : 'border-transparent font-medium text-fg-muted hover:bg-surface/70 hover:text-fg',
             )}
           >
-            {Icon ? <Icon className={cn('h-3.5 w-3.5', selected && 'text-brand')} strokeWidth={selected ? 2.25 : 1.85} /> : null}
+            {Icon ? <Icon className={cn('h-3.5 w-3.5', !off && selected && 'text-brand')} strokeWidth={selected ? 2.25 : 1.85} /> : null}
             {label}
+            {off ? <span className="text-micro font-medium text-fg-subtle">· {note}</span> : null}
           </button>
         );
       })}

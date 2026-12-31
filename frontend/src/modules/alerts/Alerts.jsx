@@ -7,7 +7,7 @@ import {
   UsersRound, PackageX, GitBranch, Car, CarFront, Wifi, Sparkles, Mail,
   UserPlus, CheckCheck, Inbox, Archive, ChevronDown,
 } from 'lucide-react';
-import { aiService, describe } from '@/core/services/ai';
+import { aiService, describe, eventToneOf } from '@/core/services/ai';
 import { systemAlertsService, describeSystem } from '@/core/services/systemAlerts';
 import { on as onSocket, connectSocket } from '@/core/services/socket';
 import { useGroups } from '@/core/hooks/useQueries';
@@ -20,7 +20,7 @@ import { StatusBadge } from '@/core/ui/status-badge';
 import AlertRecipients from './AlertRecipients';
 import { useAuthStore } from '@/core/store/authStore';
 import { makeEntitlement } from '@/core/nav/entitlements';
-import { surfaceOf } from '@/modules/ai-feed/aifeed/event-model';
+import { EVENT_TYPES, surfaceOf } from '@/modules/ai-feed/aifeed/event-model';
 import { toast } from '@/core/store/toastStore';
 import { matchesAlertFilter } from './alert-filters';
 import { groupAlerts, groupSummary } from './alert-grouping';
@@ -77,7 +77,8 @@ export default function Alerts() {
   const [assignees, setAssignees] = useState([]);
   // Email alerts is its own account switch; off = no recipients editor here.
   const emailOn = ent.has('email_alerts');
-  const filters = useMemo(() => (aiOn ? FILTERS : FILTERS.filter((f) => !f.ai)), [aiOn]);
+  const filters = useMemo(() => (aiOn ? FILTERS : FILTERS.filter((f) => !f.ai))
+    .map((f) => (FILTER_UNAVAILABLE[f.id] ? { ...f, note: FILTER_UNAVAILABLE[f.id] } : f)), [aiOn]);
 
   // Map monitorId → { name, groupName } so events show real camera labels
   const { data: groups = [] } = useGroups();
@@ -387,6 +388,25 @@ export default function Alerts() {
 // actually arrives with: what is still mine to do. They are marked `ai` so a
 // VMS-only account, which sees camera and NVR rows and nothing else, is not
 // offered three filters that can only narrow one list to itself.
+/**
+ * Which filters can ever match a row ON THIS PAGE, derived from the event
+ * vocabulary rather than asserted here.
+ *
+ * "Recognised" asks for a `good` tone, which only a recognised face or an
+ * all-clear produces -- and since every name now declares its screen, none of
+ * those sits on Alerts any more. The filter was therefore guaranteed to return
+ * nothing: an operator clicking it saw an empty list and reasonably concluded
+ * nobody had been recognised all day, when in fact every recognition was on
+ * the AI Feed. It is disabled and says so, rather than removed, because the
+ * day a recognition becomes alert-worthy this turns itself back on.
+ */
+const RECOGNISED_ON_ALERTS = Object.keys(EVENT_TYPES)
+  .some((k) => surfaceOf(k) === 'alerts' && eventToneOf(k) === 'good');
+
+const FILTER_UNAVAILABLE = {
+  recognised: RECOGNISED_ON_ALERTS ? null : 'On the AI Feed',
+};
+
 const FILTERS = [
   { id: 'open',        label: 'Open',             Icon: Inbox,       ai: true },
   { id: 'mine',        label: 'Mine',             Icon: UserPlus,    ai: true },

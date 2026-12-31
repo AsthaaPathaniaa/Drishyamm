@@ -34,9 +34,7 @@ registerHooks({
   },
 });
 
-const {
-  categoryOf, eventLogHref, parseEventType, parseLogParams, violationOf, viewMatches, zoneMatches,
-} = await import('./log-query.js');
+const { categoryOf, eventLogHref, parseEventType, parseLogParams, violationOf, viewMatches, zoneMatches, viewAvailable, categoryAvailable, violationAvailable, VIOLATIONS } = await import('./log-query.js');
 
 const TODAY = '2026-09-26';
 const parse = (href) => parseLogParams(new URL(href, 'http://x').searchParams, TODAY);
@@ -173,4 +171,36 @@ test('view and violation round-trip, and a violation implies its view', () => {
   assert.equal(s.violation, 'unattended');
   assert.equal(parse('/event-logs?view=System').view, 'system');
   assert.equal(parse('/event-logs?view=whatever').view, 'all');
+});
+
+// ── Filters that can never match ────────────────────────────────────────────
+
+test('Staff Violations and Queue Alerts are unavailable: no detector sends them', () => {
+  // Every slug behind these two is in the registry's NOT_EMITTED set, so the
+  // pills were guaranteed to show an empty table. An empty table reads as
+  // "nothing happened", which is the opposite of the truth.
+  assert.equal(viewAvailable('violations'), false);
+  assert.equal(viewAvailable('queue'), false);
+});
+
+test('All Activity and System Events stay available', () => {
+  // The guard must switch off only what is dead.
+  assert.equal(viewAvailable('all'), true);
+  assert.equal(viewAvailable('system'), true);
+});
+
+test('all four violation kinds are unavailable, and still listed', () => {
+  for (const v of VIOLATIONS) {
+    assert.equal(violationAvailable(v.id), false, `${v.id} has no detector`);
+  }
+  assert.equal(VIOLATIONS.length, 4, 'the agreed vocabulary is not deleted');
+});
+
+test('Staff stays available because clock-in and clock-out are real', () => {
+  // attendance.in / attendance.out ARE emitted, so the Staff category can
+  // still return rows even though the five violation slugs cannot.
+  assert.equal(categoryAvailable('staff'), true);
+  assert.equal(categoryAvailable('coverage'), false);
+  assert.equal(categoryAvailable('queue'), false);
+  assert.equal(categoryAvailable('system'), true);
 });

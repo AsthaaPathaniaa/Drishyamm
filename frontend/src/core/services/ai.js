@@ -522,6 +522,18 @@ export const aiService = {
 // To add a new event type, add one row here. The describe() helper below will
 // pick the row based on type, kind, OR matched-name (in that order).
 
+/**
+ * The tone this vocabulary gives a raw event name, or null if it has no entry.
+ *
+ * Exported so a screen can ask "could this filter ever match here?" from the
+ * same table describe() reads, instead of a page keeping a second opinion that
+ * silently goes stale the day a tone changes.
+ */
+export function eventToneOf(type) {
+  const k = String(type || '');
+  return (EVENT_META[k] || EVENT_META[k.toLowerCase()] || {}).tone || null;
+}
+
 const EVENT_META = {
   // Tripwire / behavioural
   'tripwire.entry':  { verb: 'entered',   nounWhen: 'Entry detected',     tone: 'neutral',  icon: 'LogIn'      },

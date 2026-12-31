@@ -5,7 +5,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/core/ui/select';
 import { SEVERITIES } from '@/modules/ai-feed/aifeed/event-model';
-import { VIOLATIONS, eventTypeLabel } from './log-query';
+import { VIOLATIONS, eventTypeLabel, violationAvailable } from './log-query';
 
 /**
  * One row of filters over the whole log.
@@ -160,12 +160,20 @@ export default function LogFilters({
               <SelectTrigger className={cn(SELECT, 'min-w-56')} aria-label="Filter by violation type"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Violations</SelectItem>
-                {VIOLATIONS.map((v) => (
-                  <SelectItem key={v.id} value={v.id}>
-                    <span className={cn('h-2 w-2 shrink-0 rounded-full', toneClass(v.tone, 'dot'))} aria-hidden="true" />
-                    {v.label}
-                  </SelectItem>
-                ))}
+                {/* A lapse with no detector behind it stays listed and is
+                    disabled: the four kinds are the agreed vocabulary with the
+                    floor managers, and dropping them from the menu loses that
+                    agreement. Choosing one would only ever return nothing. */}
+                {VIOLATIONS.map((v) => {
+                  const available = violationAvailable(v.id);
+                  return (
+                    <SelectItem key={v.id} value={v.id} disabled={!available}>
+                      <span className={cn('h-2 w-2 shrink-0 rounded-full', toneClass(v.tone, 'dot'))} aria-hidden="true" />
+                      {v.label}
+                      {available ? null : <span className="ml-1.5 text-micro text-fg-subtle">(not set up)</span>}
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
           ) : (
