@@ -219,7 +219,14 @@ export default function Alerts() {
   // ── Stat cards (real counts) ──────────────────────────────────────────────
   const stats = useMemo(() => {
     const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
-    let today = 0, watchlist = 0, unknown = 0, recognised = 0, sysProblems = 0, sysRecovered = 0, nvrDown = 0;
+    // `unknown` counts alerts carrying NO NAMED PERSON. That is not the same
+    // as "a stranger was seen": a weapon detection and a zone intrusion carry
+    // no name either, and both land here. The label says so.
+    //
+    // There is no `recognised` count any more. It asked for a `good` tone,
+    // which only a recognised face produces, and recognised faces are on the
+    // AI Feed now -- so the card read 0 every day and was taken as fact.
+    let today = 0, watchlist = 0, unknown = 0, open = 0, sysProblems = 0, sysRecovered = 0, nvrDown = 0;
     for (const it of enriched) {
       if (it.vm.when >= startOfDay) today++;
       if (it.vm.system) {
@@ -227,11 +234,11 @@ export default function Alerts() {
         if (it.vm.problem) sysProblems++; else sysRecovered++;
         continue;
       }
-      if (it.vm.tone === 'critical') watchlist++;
-      if (it.vm.isUnknown)            unknown++;
-      else if (it.vm.tone === 'good') recognised++;
+      if (it.vm.tone === 'critical')  watchlist++;
+      if (it.vm.isUnknown)             unknown++;
+      if (!it.raw.resolvedAt)          open++;
     }
-    return { today, watchlist, unknown, recognised, sysProblems, sysRecovered, nvrDown, total: enriched.length };
+    return { today, watchlist, unknown, open, sysProblems, sysRecovered, nvrDown, total: enriched.length };
   }, [enriched]);
 
   return (
@@ -240,7 +247,7 @@ export default function Alerts() {
         icon={Bell}
         title="Alerts"
         description={aiOn
-          ? 'Everything that needs a look: cameras going offline, recognised faces, strangers and watchlist alerts.'
+          ? 'Everything that needs a look: watchlist hits, intrusions, and cameras going offline. Recognised faces are on the AI Feed.'
           : 'Cameras and NVRs that went offline or came back online.'}
         actions={
           <>
@@ -269,12 +276,22 @@ export default function Alerts() {
                     alert={stats.watchlist > 0}
                     sub={stats.watchlist ? 'requires attention' : 'all clear'}
                     onClick={() => setFilter('watchlist')} active={filter === 'watchlist'} />
-        <MetricCard label="Strangers today"  value={stats.unknown.toLocaleString()}   icon={UserX}       tone="warning"
-                    sub="unrecognised faces"
+        {/* "Strangers today / unrecognised faces" was wrong twice over: these
+            are not all faces, and not all strangers. It is every alert with
+            nobody named on it -- which includes a weapon on an empty loading
+            bay. Calling that a stranger sends somebody looking for a person
+            who was never detected. */}
+        <MetricCard label="Unidentified"     value={stats.unknown.toLocaleString()}   icon={UserX}       tone="warning"
+                    sub="no person named"
                     onClick={() => setFilter('unknown')} active={filter === 'unknown'} />
-        <MetricCard label="Recognised"       value={stats.recognised.toLocaleString()} icon={UserCheck}  tone="success"
-                    sub="known people seen"
-                    onClick={() => setFilter('recognised')} active={filter === 'recognised'} />
+        {/* Replaces a "Recognised" card that counted recognised faces, which
+            no longer appear on this page: it showed 0 every day and was read
+            as "nobody was recognised" rather than "this is the wrong screen".
+            Still open is the number this page is actually for. */}
+        <MetricCard label="Still open"       value={stats.open.toLocaleString()}      icon={Inbox}       tone="warning"
+                    alert={stats.open > 0}
+                    sub={stats.open ? 'not resolved yet' : 'all resolved'}
+                    onClick={() => setFilter('open')} active={filter === 'open'} />
         <MetricCard label="Today"            value={stats.today.toLocaleString()}     icon={Clock}       tone="neutral"
                     sub={`${stats.total} total in window`}
                     onClick={() => setFilter('all')} active={filter === 'all'} />
@@ -415,7 +432,9 @@ const FILTERS = [
   { id: 'needsReview', label: 'Needs review',     Icon: AlertTriangle },
   { id: 'system',      label: 'Cameras & NVRs',   Icon: WifiOff },
   { id: 'watchlist',   label: 'Watchlist alerts', Icon: ShieldAlert, ai: true },
-  { id: 'unknown',     label: 'Strangers',        Icon: UserX,       ai: true },
+  // Not "Strangers": the test is "no person is named on this alert", which a
+  // weapon or a zone intrusion also satisfies.
+  { id: 'unknown',     label: 'Unidentified',     Icon: UserX,       ai: true },
   { id: 'recognised',  label: 'Recognised',       Icon: UserCheck,   ai: true },
 ];
 
