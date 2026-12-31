@@ -62,7 +62,7 @@ import CameraDetailDrawer from './aifeed/CameraDetailDrawer';
 import { CountPill } from './aifeed/chips';
 import {
   CATEGORIES, GROUP_MODES, MORE_AI, TIME_RANGES,
-  countByFilter, countBySeverity, matchesFilter, normalizeEvent, summarizeCamera,
+  countByFilter, countBySeverity, matchesFilter, normalizeEvent, summarizeCamera, surfaceOf,
 } from './aifeed/event-model';
 import { SAMPLE_CAMERAS, SAMPLE_SITES, nextSampleEvent, sampleEvents } from './aifeed/sample-data';
 
@@ -483,11 +483,18 @@ export default function AiFeed() {
   const [layout, setLayout] = useState('grid');
   const range = TIME_RANGES.find((r) => r.id === rangeId) || TIME_RANGES[1];
 
+  // This page is the ACTIVITY surface: the complete record of what happened at
+  // the site, demanding nothing. Which rows that is comes from one place —
+  // surfaceOf() in event-model.js — rather than from a type list kept here, so
+  // moving a name between surfaces moves it on this screen and on Alerts
+  // together instead of leaving the two disagreeing about the same event.
+  // The cut happens before counting, so the tab counts, the severity strip and
+  // the camera tiles can never describe a row the stream does not show.
   const events = useMemo(() => {
     const out = [];
     for (const raw of rawEvents) {
       const e = normalizeEvent(raw, cameraIndex);
-      if (e) out.push(e);
+      if (e && surfaceOf(e.type) === 'activity') out.push(e);
     }
     out.sort((a, b) => b.ts.getTime() - a.ts.getTime());
     return out;

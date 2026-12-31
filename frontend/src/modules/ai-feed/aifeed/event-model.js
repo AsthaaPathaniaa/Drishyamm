@@ -63,59 +63,87 @@ export const SEVERITIES = [
 export const SEVERITY_RANK = { high: 3, medium: 2, info: 1 };
 export const SEVERITY_TONE = { high: 'danger', medium: 'warning', info: 'neutral' };
 
-// ── Type registry ────────────────────────────────────────────────────────────
+// ── Surfaces ── which SCREEN an event belongs on ────────────────────────
+// An event is routed by WHO MUST ACT AND HOW FAST, not by how clever the
+// detection was. Until this field existed, Alerts, the AI Feed and the Event
+// Log each kept their own idea of which rows were relevant, so all three
+// showed roughly the same stream and an operator could not say which to open
+// first.
+//
+//   alerts        somebody must act now, and can close it when they have
+//   activity      the complete record of what happened; demands nothing
+//   productivity  a supervisor's matter at shift review, not a guard's
+//   system        what the installation itself did, not what people did
+//
+// This is the only place the routing is written down. Move a name from one
+// surface to another here and it moves on every screen.
+export const SURFACES = ['alerts', 'activity', 'productivity', 'system'];
+
+// ── Type registry ──────────────────────────────────────────────
 // One row per backend slug. `more` is the sub-filter id for the More AI menu.
 // Severity here is the DEFAULT; the backend's own `severity: critical` still
 // upgrades an event to high (see normalizeEvent).
-const T = (category, severity, title, model, iconName, extra = {}) => ({
-  category, severity, title, model, iconName, ...extra,
+const T = (category, severity, title, model, iconName, surface, extra = {}) => ({
+  category, severity, title, model, iconName, surface, ...extra,
 });
 
 export const EVENT_TYPES = {
   // Perimeter & safety
-  'zone.intrusion':   T('perimeter', 'high', 'Restricted Zone Entry',    'Restricted Zone Detection', 'ShieldAlert'),
-  'zone.entry':       T('perimeter', 'high', 'Restricted Zone Entry',    'Restricted Zone Detection', 'ShieldAlert'),
-  'perimeter.breach': T('perimeter', 'high', 'Perimeter Intrusion',      'Perimeter Intrusion',       'Fence'),
-  'line.cross':       T('perimeter', 'high', 'Perimeter Line Crossing',  'Line Crossing',             'GitBranch'),
-  'tripwire.entry':   T('perimeter', 'info', 'Line Crossed · In',        'Line Crossing',             'LogIn'),
-  'tripwire.exit':    T('perimeter', 'info', 'Line Crossed · Out',       'Line Crossing',             'LogOut'),
-  'loitering':        T('perimeter', 'medium', 'Loitering',                'Loitering Detection',       'Clock'),
-  'weapon.detected':  T('more', 'high', 'Weapon Detected',          'Weapon Detection',          'Crosshair',   { more: 'weapon' }),
-  'aggression':       T('more', 'high', 'Aggression Detected',      'Aggression Detection',      'Swords',      { more: 'aggression' }),
-  'fire.detected':    T('more', 'high', 'Fire Detected',            'Fire & Smoke Detection',    'Flame',       { more: 'other' }),
-  'ppe.violation':    T('more', 'medium', 'PPE Violation',            'PPE Compliance',            'HardHat',     { more: 'ppe' }),
-  'object.left':      T('more', 'medium', 'Object Left Behind',       'Abandoned Object',          'PackageSearch', { more: 'object' }),
-  'object.removed':   T('more', 'medium', 'Object Removed',           'Object Removal',            'PackageX',    { more: 'object' }),
+  'zone.intrusion':   T('perimeter', 'high', 'Restricted Zone Entry',    'Restricted Zone Detection', 'ShieldAlert', 'alerts'),
+  // A PERMITTED entry, and not the same thing as the breach above. Whether an
+  // entry alarms is the zone's own alertOnEntry rule, which this file neither
+  // reads nor writes; registering the two names identically — same red title,
+  // same high severity — showed a permitted entry to an operator as a
+  // restricted-zone breach, contradicting the rule set on the zone.
+  'zone.entry':       T('perimeter', 'info', 'Zone Entry',               'Restricted Zone Detection', 'LogIn',       'activity'),
+  'perimeter.breach': T('perimeter', 'high', 'Perimeter Intrusion',      'Perimeter Intrusion',       'Fence',       'alerts'),
+  'line.cross':       T('perimeter', 'high', 'Perimeter Line Crossing',  'Line Crossing',             'GitBranch',   'alerts'),
+  'tripwire.entry':   T('perimeter', 'info', 'Line Crossed · In',        'Line Crossing',             'LogIn',       'activity'),
+  'tripwire.exit':    T('perimeter', 'info', 'Line Crossed · Out',       'Line Crossing',             'LogOut',      'activity'),
+  'loitering':        T('perimeter', 'medium', 'Loitering',                'Loitering Detection',       'Clock',       'alerts'),
+  'weapon.detected':  T('more', 'high', 'Weapon Detected',          'Weapon Detection',          'Crosshair',   'alerts',   { more: 'weapon' }),
+  'aggression':       T('more', 'high', 'Aggression Detected',      'Aggression Detection',      'Swords',      'alerts',   { more: 'aggression' }),
+  'fire.detected':    T('more', 'high', 'Fire Detected',            'Fire & Smoke Detection',    'Flame',       'alerts',   { more: 'other' }),
+  'ppe.violation':    T('more', 'medium', 'PPE Violation',            'PPE Compliance',            'HardHat',     'alerts',   { more: 'ppe' }),
+  'object.left':      T('more', 'medium', 'Object Left Behind',       'Abandoned Object',          'PackageSearch', 'alerts', { more: 'object' }),
+  'object.removed':   T('more', 'medium', 'Object Removed',           'Object Removal',            'PackageX',    'alerts',   { more: 'object' }),
 
   // Crowd & count — medium when it is a threshold, info when it is a count
-  'crowd.density':       T('crowd', 'medium', 'High Crowd Density',   'Crowd Density',      'UsersRound'),
-  'crowd.formed':        T('crowd', 'medium', 'Crowd Forming',        'Crowd Density',      'UsersRound'),
-  'crowd.stampede':      T('crowd', 'high', 'Crowd Surge',          'Stampede Detection', 'UsersRound'),
+  'crowd.density':       T('crowd', 'medium', 'High Crowd Density',   'Crowd Density',      'UsersRound', 'activity'),
+  'crowd.formed':        T('crowd', 'medium', 'Crowd Forming',        'Crowd Density',      'UsersRound', 'alerts'),
+  'crowd.stampede':      T('crowd', 'high', 'Crowd Surge',          'Stampede Detection', 'UsersRound', 'alerts'),
   // The third field names the MODEL that raised the event, not the navigation
   // module. So these three keep "Occupancy & Flow" although the sidebar group
   // is now "Footfall & Occupancy": they sit beside "Crowd Density", "Head
   // Count" and "Line Crossing", which are detectors too. Renaming them to
   // match the nav would make this column mean two different things.
-  'occupancy.threshold': T('crowd', 'medium', 'Occupancy Exceeded',   'Occupancy & Flow',   'Users'),
-  'occupancy.warning':   T('crowd', 'medium', 'Nearing Capacity',     'Occupancy & Flow',   'Users'),
-  'occupancy.cleared':   T('crowd', 'info', 'Back Under Capacity',  'Occupancy & Flow',   'Users'),
-  'person.headcount':    T('crowd', 'info', 'Person Headcount',     'Head Count',         'Users'),
-  'person.detected':     T('crowd', 'info', 'Person Detected',      'Person Detection',   'PersonStanding'),
+  'occupancy.threshold': T('crowd', 'medium', 'Occupancy Exceeded',   'Occupancy & Flow',   'Users', 'alerts'),
+  'occupancy.warning':   T('crowd', 'medium', 'Nearing Capacity',     'Occupancy & Flow',   'Users', 'activity'),
+  'occupancy.cleared':   T('crowd', 'info', 'Back Under Capacity',  'Occupancy & Flow',   'Users', 'activity'),
+  'person.headcount':    T('crowd', 'info', 'Person Headcount',     'Head Count',         'Users', 'activity'),
+  'person.detected':     T('crowd', 'info', 'Person Detected',      'Person Detection',   'PersonStanding', 'activity'),
 
   // Faces — info, except the watchlist hit
-  'person.match':    T('faces', 'info', 'Recognized Face',   'Face Recognition', 'UserCheck'),
-  'match':           T('faces', 'info', 'Recognized Face',   'Face Recognition', 'UserCheck'),
-  'person.unknown':  T('faces', 'info', 'Face Detected',     'Face Detection',   'ScanFace'),
-  'unknown':         T('faces', 'info', 'Face Detected',     'Face Detection',   'ScanFace'),
-  'face.detected':   T('faces', 'info', 'Face Detected',     'Face Detection',   'ScanFace'),
-  'person.alert':    T('faces', 'high', 'Watchlist Match',   'Face Recognition', 'ShieldAlert'),
-  'alert':           T('faces', 'high', 'Watchlist Match',   'Face Recognition', 'ShieldAlert'),
-  'person.tracked':  T('faces', 'info', 'Person Tracked',    'Person Tracking',  'Footprints', { more: 'tracking' }),
+  'person.match':    T('faces', 'info', 'Recognized Face',   'Face Recognition', 'UserCheck',   'activity'),
+  'match':           T('faces', 'info', 'Recognized Face',   'Face Recognition', 'UserCheck',   'activity'),
+  'person.unknown':  T('faces', 'info', 'Face Detected',     'Face Detection',   'ScanFace',    'activity'),
+  'unknown':         T('faces', 'info', 'Face Detected',     'Face Detection',   'ScanFace',    'activity'),
+  'face.detected':   T('faces', 'info', 'Face Detected',     'Face Detection',   'ScanFace',    'activity'),
+  'person.alert':    T('faces', 'high', 'Watchlist Match',   'Face Recognition', 'ShieldAlert', 'alerts'),
+  'alert':           T('faces', 'high', 'Watchlist Match',   'Face Recognition', 'ShieldAlert', 'alerts'),
+  'person.tracked':  T('faces', 'info', 'Person Tracked',    'Person Tracking',  'Footprints',  'activity', { more: 'tracking' }),
 
   // Vehicles
-  'vehicle.detected': T('vehicles', 'info', 'Vehicle Detected', 'Vehicle Detection', 'Car'),
-  'vehicle.lpr':      T('vehicles', 'info', 'ANPR Detected',    'ANPR / Licence Plate', 'CarFront'),
-  'anpr.plate':       T('vehicles', 'info', 'ANPR Detected',    'ANPR / Licence Plate', 'CarFront'),
+  'vehicle.detected': T('vehicles', 'info', 'Vehicle Detected', 'Vehicle Detection', 'Car',      'activity'),
+  'vehicle.lpr':      T('vehicles', 'info', 'ANPR Detected',    'ANPR / Licence Plate', 'CarFront', 'activity'),
+  'anpr.plate':       T('vehicles', 'info', 'ANPR Detected',    'ANPR / Licence Plate', 'CarFront', 'activity'),
+  // A read that matched the vehicle watchlist. A SECOND row beside the read,
+  // never a re-grading of it: the read is a fact about a vehicle passing a
+  // camera and belongs on the Vehicle pages, the match is a task for whoever
+  // is at the gate. High whatever the level, because the four levels say what
+  // to DO (hold the barrier for a VIP, do not approach a stolen car) and none
+  // of them means "mention it later".
+  'vehicle.watchlist': T('vehicles', 'high', 'Vehicle Watchlist Match', 'ANPR / Licence Plate', 'CarFront', 'alerts'),
 
   // Attendance + policy alerts from the activity-monitor service. That service
   // speaks {kind, type} ("attendance"/"in", "alert"/"after_hours") rather than
@@ -123,27 +151,58 @@ export const EVENT_TYPES = {
   // (modules/event-log/eventlog/log-model.js). They live here, not there,
   // because one vocabulary for "what the AI saw" is the whole point of this
   // file — a second registry is how the two pages start disagreeing.
-  'attendance.in':        T('faces', 'info',   'Attendance · In',          'Attendance (Line Crossing)', 'LogIn'),
-  'attendance.out':       T('faces', 'info',   'Attendance · Out',         'Attendance (Line Crossing)', 'LogOut'),
-  'activity.watchlist':   T('faces', 'high',   'Watchlist Match',          'Activity Monitoring', 'ShieldAlert'),
-  'activity.stranger':    T('faces', 'medium', 'Unknown Person Dwelling',  'Activity Monitoring', 'ScanFace'),
-  'activity.after_hours': T('more', 'medium',  'After-Hours Presence',     'Activity Monitoring', 'Clock', { more: 'other' }),
+  'attendance.in':        T('faces', 'info',   'Attendance · In',          'Attendance (Line Crossing)', 'LogIn',  'activity'),
+  'attendance.out':       T('faces', 'info',   'Attendance · Out',         'Attendance (Line Crossing)', 'LogOut', 'activity'),
+  'activity.watchlist':   T('faces', 'high',   'Watchlist Match',          'Activity Monitoring', 'ShieldAlert', 'alerts'),
+  'activity.stranger':    T('faces', 'medium', 'Unknown Person Dwelling',  'Activity Monitoring', 'ScanFace',    'alerts'),
+  'activity.after_hours': T('more', 'medium',  'After-Hours Presence',     'Activity Monitoring', 'Clock',       'alerts', { more: 'other' }),
   // Store-floor policy alerts (retail / corporate): staffing, coverage, queues.
-  'activity.late_arrival':       T('more', 'medium', 'Late Arrival',        'Activity Monitoring', 'Clock',      { more: 'other' }),
-  'activity.phone_use':          T('more', 'medium', 'Phone Use on Floor',  'Activity Monitoring', 'Smartphone', { more: 'other' }),
-  'activity.break_overstay':     T('more', 'medium', 'Break Overstayed',    'Activity Monitoring', 'Coffee',     { more: 'other' }),
-  'activity.counter_unattended': T('more', 'high',   'Counter Unattended',  'Activity Monitoring', 'MonitorX',   { more: 'other' }),
-  'activity.low_activity':       T('more', 'medium', 'Low Staff Activity',  'Activity Monitoring', 'EyeOff',     { more: 'other' }),
-  'activity.group_gathering':    T('more', 'medium', 'Staff Group Gathering', 'Activity Monitoring', 'UsersRound', { more: 'other' }),
-  'activity.loitering':          T('more', 'medium', 'Staff Loitering',     'Activity Monitoring', 'Clock',      { more: 'other' }),
-  'activity.queue_exceeded':     T('crowd', 'high',  'Queue Limit Exceeded', 'Activity Monitoring', 'UsersRound'),
+  // These are a supervisor's business at shift review, so they sit on their
+  // own surface rather than sharing a list with a weapon. The two exceptions
+  // are below: an unattended counter and an over-long queue both mean a
+  // customer is waiting right now, which is somebody acting today.
+  'activity.late_arrival':       T('more', 'medium', 'Late Arrival',        'Activity Monitoring', 'Clock',      'productivity', { more: 'other' }),
+  'activity.phone_use':          T('more', 'medium', 'Phone Use on Floor',  'Activity Monitoring', 'Smartphone', 'productivity', { more: 'other' }),
+  'activity.break_overstay':     T('more', 'medium', 'Break Overstayed',    'Activity Monitoring', 'Coffee',     'productivity', { more: 'other' }),
+  'activity.counter_unattended': T('more', 'high',   'Counter Unattended',  'Activity Monitoring', 'MonitorX',   'alerts',       { more: 'other' }),
+  'activity.low_activity':       T('more', 'medium', 'Low Staff Activity',  'Activity Monitoring', 'EyeOff',     'productivity', { more: 'other' }),
+  'activity.group_gathering':    T('more', 'medium', 'Staff Group Gathering', 'Activity Monitoring', 'UsersRound', 'productivity', { more: 'other' }),
+  'activity.loitering':          T('more', 'medium', 'Staff Loitering',     'Activity Monitoring', 'Clock',      'productivity', { more: 'other' }),
+  'activity.queue_exceeded':     T('crowd', 'high',  'Queue Limit Exceeded', 'Activity Monitoring', 'UsersRound', 'alerts'),
+  // A queue that is merely long is a service measure, not a security one, so
+  // it records rather than pages.
+  'queue.long':                  T('crowd', 'info',  'Long Queue',          'Queue Monitoring',    'UsersRound', 'activity'),
 
-  // System facts
-  'camera.offline': T('more', 'medium', 'Camera Offline', 'Stream Supervisor', 'WifiOff', { more: 'other' }),
-  'camera.online':  T('more', 'info', 'Camera Online',  'Stream Supervisor', 'Wifi',    { more: 'other' }),
+  // System facts — the installation, not the people walking past it. This is
+  // the surface that proves a camera was down at 4 PM, which is the first
+  // question asked whenever somebody says the system missed something.
+  'camera.offline':   T('more', 'medium', 'Camera Offline',  'Stream Supervisor', 'WifiOff', 'system', { more: 'other' }),
+  'camera.online':    T('more', 'info', 'Camera Online',   'Stream Supervisor', 'Wifi',    'system', { more: 'other' }),
+  'camera.health':    T('more', 'medium', 'Camera Health Changed', 'Stream Supervisor', 'Activity', 'system', { more: 'other' }),
+  'camera.recovered': T('more', 'info', 'Camera Recovered', 'Stream Supervisor', 'Wifi',    'system', { more: 'other' }),
+  'camera.added':     T('more', 'info', 'Camera Added',     'Platform',          'Activity', 'system', { more: 'other' }),
+  'camera.updated':   T('more', 'info', 'Camera Updated',   'Platform',          'Activity', 'system', { more: 'other' }),
+  'camera.removed':   T('more', 'info', 'Camera Removed',   'Platform',          'Activity', 'system', { more: 'other' }),
+  // NOT a health fault, and that is the whole point of the row: a frame that
+  // went black is somebody interfering with the camera, so it pages an
+  // operator instead of filing itself under maintenance.
+  'camera.tampered':  T('more', 'high', 'Camera Tampered', 'Stream Supervisor', 'EyeOff',  'alerts', { more: 'other' }),
 };
 
-const FALLBACK_TYPE = T('more', 'info', 'AI Event', 'AI Detection', 'Activity', { more: 'other' });
+const FALLBACK_TYPE = T('more', 'info', 'AI Event', 'AI Detection', 'Activity', 'activity', { more: 'other' });
+
+/**
+ * The screen a type belongs on.
+ *
+ * An unregistered name falls back to ACTIVITY and never to alerts. A detector
+ * shipped with a name nobody put in this file would otherwise start paging
+ * people the moment it was deployed — the one failure that destroys trust in
+ * the alert list — whereas landing in the evidence record costs nothing and is
+ * where an unexplained row is noticed and routed properly.
+ */
+export function surfaceOf(type) {
+  return EVENT_TYPES[String(type || '').toLowerCase()]?.surface || 'activity';
+}
 
 const BACKEND_SEVERITY = { critical: 'high', warning: 'medium', info: 'info' };
 

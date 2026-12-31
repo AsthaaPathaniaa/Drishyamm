@@ -20,8 +20,14 @@
  *
  * Params are case-insensitive, and anything unrecognised reads as "all" — a
  * stale or hand-edited link must widen the view, never empty it silently.
- * Pure (no React, no '@/' imports) so `npm test` can check it.
+ *
+ * No React, so `npm test` can check it. Its one app import is the event
+ * vocabulary, which reaches a service through Vite's '@/' alias; the test
+ * answers that alias with a stub rather than this file keeping its own second
+ * opinion about which events are system events.
  */
+
+import { surfaceOf } from '../../ai-feed/aifeed/event-model.js';
 
 // ── Categories — the operational view of an event ─────────────────────────────
 // The same four buckets the Activity Monitoring dashboard sorts its "Needs
@@ -49,11 +55,22 @@ const CATEGORY_OF_TYPE = {
   'attendance.out':              'staff',
 };
 
-/** The operational category of a normalized event, or null. */
+/**
+ * The operational category of a normalized event, or null.
+ *
+ * "system" is no longer a guess from the slug's prefix. It asks the event
+ * vocabulary which SURFACE the name sits on (event-model.js), so the System
+ * Events view and the event registry can never disagree about what counts as
+ * the installation reporting on itself. The prefix test said yes to anything
+ * starting `camera.` — which would have included `camera.tampered`, a person
+ * interfering with a camera on purpose, filing it under maintenance instead of
+ * raising it. Moving a name to or from "system" in event-model.js now moves it
+ * in this view with no edit here.
+ */
 export function categoryOf(evt) {
   const t = String(evt?.type || '');
   if (CATEGORY_OF_TYPE[t]) return CATEGORY_OF_TYPE[t];
-  if (t.startsWith('camera.') || t.startsWith('system.') || t.startsWith('stream.')) return 'system';
+  if (surfaceOf(t) === 'system') return 'system';
   return null;
 }
 
