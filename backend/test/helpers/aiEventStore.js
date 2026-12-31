@@ -79,7 +79,7 @@ function asRecord(row) {
   return rec;
 }
 
-const store = { events: [], cameras: [], zones: [] };
+const store = { events: [], cameras: [], zones: [], users: [] };
 const stats = { queries: 0 };
 
 function select(where) {
@@ -140,6 +140,17 @@ const models = {
     },
   },
   CameraGroup: {},
+  // Only what the alert routes ask of it: the display names behind the ids on
+  // an event row (acknowledged_by, resolved_by, assigned_to). Not a user
+  // directory — the controller is not allowed to read one either.
+  User: {
+    async findAll({ where }) {
+      return store.users.filter((u) => matchClause(u, where));
+    },
+    async findByPk(id) {
+      return store.users.find((u) => u.id === id) || null;
+    },
+  },
   RestrictedZone: {
     async findOne({ where }) {
       return store.zones.find((z) => z.id === where.id && z.userId === where.userId) || null;
@@ -151,6 +162,7 @@ function reset() {
   store.events = [];
   store.cameras = [];
   store.zones = [];
+  store.users = [];
   stats.queries = 0;
 }
 

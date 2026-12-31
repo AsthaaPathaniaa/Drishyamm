@@ -99,6 +99,23 @@ module.exports = (sequelize) => {
         type: DataTypes.UUID,
         allowNull: true,
       },
+      // WHO the alert belongs to now. Acknowledged says somebody saw it and
+      // resolved says somebody finished it, but neither says whose job it is
+      // in between — so a busy shift re-reads the same rows and two people
+      // walk to the same gate. Nullable because most events are nobody's task:
+      // only the alert surface is assignable (see ai.controller's assignEvent).
+      //
+      // Assigning does NOT acknowledge. "I am giving this to Suresh" and
+      // "I have looked at this" are different claims, and collapsing them
+      // would let an alert be passed on and counted as seen by nobody.
+      assignedTo: {
+        type: DataTypes.UUID,
+        allowNull: true,
+      },
+      assignedAt: {
+        type: DataTypes.DATE,
+        allowNull: true,
+      },
     },
     {
       tableName: 'ai_events',
@@ -116,6 +133,8 @@ module.exports = (sequelize) => {
         { name: 'ix_ai_events_user_type_ts', fields: ['user_id', 'event_type', 'ts'] },
         // "Still open" / "resolved" for one account (migration 039).
         { name: 'ix_ai_events_user_resolved', fields: ['user_id', 'resolved_at'] },
+        // "Mine" — the alerts one operator has been given (migration 047).
+        { name: 'ix_ai_events_user_assigned', fields: ['user_id', 'assigned_to'] },
       ],
     },
   );

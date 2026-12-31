@@ -55,4 +55,46 @@ const updatePerson = Joi.object({
     'object.min': 'Nothing to update: send at least one field.',
   });
 
-module.exports = { updatePerson, PERSON_ROLES, WATCH_LEVELS };
+/**
+ * POST /api/ai/events/:id/resolve
+ *
+ * Closing an alert out. The body is optional — an operator who just finishes
+ * the thing sends nothing — so there is no `.min(1)` here: requiring a field
+ * would make the plain Resolve button a 400.
+ *
+ * `note` has a stated ceiling rather than being "a string": the note is stored
+ * inside the event's JSON payload beside the detection's own fields, and an
+ * unbounded paste would be written there, read back on every list of 200
+ * events, and shipped into the CSV export. 500 characters is a sentence or two
+ * about what was done, which is what the field is for.
+ *
+ * Empty and null are both accepted and both mean "no note", so a form that
+ * clears its textarea does not have to know which spelling the API prefers.
+ */
+const resolveEvent = Joi.object({
+  note: Joi.string().trim().max(500).allow('', null),
+}).messages({
+  'string.max': 'A resolution note is at most 500 characters.',
+});
+
+/**
+ * POST /api/ai/events/:id/assign
+ *
+ * `userId` is required and must be a UUID, stated as a format and not as "a
+ * string": the id is compared against the account's own members, and a value
+ * nothing rejects ("", "me", "null") would reach that comparison, fail to
+ * match, and be reported to the operator as "that user is not in this
+ * account" — a confusing answer to a malformed request.
+ *
+ * Whether the user is IN the caller's account is not checked here. That needs
+ * the database, so the controller answers 422 for a real UUID belonging to
+ * somebody else's account; this schema only guarantees the shape.
+ */
+const assignEvent = Joi.object({
+  userId: Joi.string().trim().guid({ version: ['uuidv1', 'uuidv4'] }).required(),
+}).messages({
+  'string.guid': 'userId must be the id of a user in this account.',
+  'any.required': 'userId is required: name the person the alert goes to.',
+});
+
+module.exports = { updatePerson, resolveEvent, assignEvent, PERSON_ROLES, WATCH_LEVELS };

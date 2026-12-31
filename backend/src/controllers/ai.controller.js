@@ -37,7 +37,7 @@ const { CAPABILITIES, userCan } = require('../utils/constants');
 // the Joi schema rejects what is not on this list, so a second copy here
 // would let the bulk route accept a category the single route refuses.
 const { PERSON_ROLES } = require('../validations/ai.validation');
-const { assertAiLicence, getAiEntitledUserIds } = require('../services/entitlements.service');
+const { assertAiLicence, getAiEntitledUserIds, resolveOwnerId, accountUserIds } = require('../services/entitlements.service');
 const {
   isAiEnabled, masterOnForFeature,
   AI_TURNED_ON_FOR_COUNTING, AI_TURNED_ON_FOR_ACTIVITY,
@@ -276,6 +276,20 @@ const listEvents = asyncHandler(async (req, res) => {
     }
     return e;
   });
+  // Who acknowledged, resolved or was given each row — as a NAME. The ids have
+  // always been in the response; "Resolved by 7f3a-…" is not something an
+  // operator can read out at a handover, and the Alerts page has no way to look
+  // a user up (the directory is an admin capability). One query for the page,
+  // keyed on the handful of distinct people named across it.
+  const staffNames = await userNameMap(localEvents.flatMap(
+    (e) => [e.acknowledgedBy, e.resolvedBy, e.assignedTo],
+  ));
+  for (const e of localEvents) {
+    e.acknowledgedByName = staffNames[e.acknowledgedBy] || null;
+    e.resolvedByName = staffNames[e.resolvedBy] || null;
+    e.assignedToName = staffNames[e.assignedTo] || null;
+  }
+
   const vmsFaceEvents = await fetchVmsFaceEvents({ limit: limit + offset, req });
   // Every filter applies to the mirrored face events too. This was an if/else
   // chain, so a monitorId filter silently skipped the time window (and the
@@ -436,6 +450,133 @@ const acknowledgeEvent = asyncHandler(async (req, res) => {
   if (!evt) throw new AppError('Event not found', 404);
   await evt.update({ acknowledgedAt: new Date(), acknowledgedBy: req.user.id });
   res.json({ success: true });
+});
+
+/* ──────────────── Finishing an alert: resolve, and assign ───────────────── */
+
+/**
+ * id → display name, for the people named on an event row.
+ *
+ * One query for the whole page, not one per row: a list of 200 alerts can
+ * carry three names between them, and "resolved by 7f3a-…" is not something an
+ * operator can read out at a handover.
+ */
+async function userNameMap(ids) {
+  const wanted = [...new Set((ids || []).filter(Boolean))];
+  if (!wanted.length) return {};
+  const { User } = require('../models');
+  const rows = await User.findAll({
+    where: { id: { [Op.in]: wanted } },
+    attributes: ['id', 'name', 'username', 'email'],
+  });
+  const out = {};
+  for (const u of rows) out[u.id] = u.name || u.username || u.email || String(u.id);
+  return out;
+}
+
+/** The row as the Alerts page reads it, with the two ids spelled as names. */
+async function alertRow(row) {
+  const e = typeof row.toJSON === 'function' ? row.toJSON() : { ...row };
+  const names = await userNameMap([e.acknowledgedBy, e.resolvedBy, e.assignedTo]);
+  return {
+    ...e,
+    acknowledgedByName: names[e.acknowledgedBy] || null,
+    resolvedByName: names[e.resolvedBy] || null,
+    assignedToName: names[e.assignedTo] || null,
+  };
+}
+
+/**
+ * POST /api/ai/events/:id/resolve
+ *
+ * "Somebody dealt with this", for ANY event and not just a restricted-zone
+ * breach. The columns have been on every row since migration 039, but only the
+ * zone-breach route ever wrote them, so an alert anywhere else could be marked
+ * seen and never finished — which is why the list filled with rows that looked
+ * live for ever.
+ *
+ * A resolution carries an acknowledgement with it: finishing a thing means
+ * having seen it. Both pairs are written in ONE update, so no reader can
+ * observe a row that is resolved but unacknowledged. An acknowledgement that
+ * is already there is left alone — the person who first looked at it keeps
+ * the credit, and the time it was first seen stays true.
+ *
+ * Resolving twice is not an error. Two operators closing the same row out
+ * seconds apart is ordinary, and a 409 would tell the second one something had
+ * gone wrong when nothing had; the answer is 200 carrying the resolution that
+ * stands, so their screen shows the first person's name rather than their own.
+ */
+const resolveEvent = asyncHandler(async (req, res) => {
+  const row = await AIEvent.findOne({ where: { id: req.params.id, userId: req.user.id } });
+  if (!row) throw new AppError('Event not found', 404);
+
+  const note = String(req.body?.note || '').trim();
+  const now = new Date();
+
+  if (!row.resolvedAt) {
+    await row.update({
+      acknowledgedAt: row.acknowledgedAt || now,
+      acknowledgedBy: row.acknowledgedBy || req.user.id,
+      resolvedAt: now,
+      resolvedBy: req.user.id,
+      // The note sits beside the detection's own fields rather than in a column
+      // of its own: it is written once, read with the row, and never queried.
+      ...(note ? { payload: { ...(row.payload || {}), resolutionNote: note } } : {}),
+    });
+  }
+
+  res.json({ success: true, data: await alertRow(row) });
+});
+
+/**
+ * GET /api/ai/events/assignees
+ *
+ * The people an alert can be given to: this account's owner and its members.
+ * An ordinary operator cannot read /manage/users (that needs MANAGE_USERS, an
+ * admin capability), so without this they could be handed an Assign control
+ * with nobody in it.
+ *
+ * Ids and display names only. This is not a user directory and must not become
+ * one — no e-mail addresses, no roles, nothing a colleague has not already
+ * told the person by working the same shift.
+ */
+const listAssignees = asyncHandler(async (req, res) => {
+  const ownerId = await resolveOwnerId(req.user.id);
+  const ids = await accountUserIds(ownerId);
+  const names = await userNameMap(ids);
+  const data = ids
+    .map((id) => ({ id, name: names[id] || 'Unnamed user' }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  res.json({ success: true, data });
+});
+
+/**
+ * POST /api/ai/events/:id/assign
+ *
+ * Give the alert to somebody. Assigning does NOT acknowledge it: "Suresh is
+ * going" and "I have looked at this" are different claims, and writing the
+ * acknowledgement here would let a row be passed along and counted as seen by
+ * a person who never saw it.
+ *
+ * The target must be in the SAME account. Checked against the account's own
+ * member list rather than against "is this a real user", because the second
+ * question leaks: a 404 for one id and a 200 for another tells an outsider
+ * which ids exist. A real user from another account is refused with 422 — the
+ * request was well-formed, the person named simply cannot own this row.
+ */
+const assignEvent = asyncHandler(async (req, res) => {
+  const row = await AIEvent.findOne({ where: { id: req.params.id, userId: req.user.id } });
+  if (!row) throw new AppError('Event not found', 404);
+
+  const target = String(req.body?.userId || '');
+  const ownerId = await resolveOwnerId(req.user.id);
+  const peers = await accountUserIds(ownerId);
+  if (!peers.includes(target)) {
+    throw new AppError('That user is not in this account.', 422);
+  }
+
+  await row.update({ assignedTo: target, assignedAt: new Date() });
+  res.json({ success: true, data: await alertRow(row) });
 });
 
 /* ───────────────────────── WATCHLIST (face proxy) ─────────────────────── */
@@ -3486,6 +3627,9 @@ module.exports = {
   activityStreams,
   activitySnapshot,
   acknowledgeEvent,
+  resolveEvent,
+  assignEvent,
+  listAssignees,
   uploadFace,
   deleteFace,
   listFaceLearningSamples,

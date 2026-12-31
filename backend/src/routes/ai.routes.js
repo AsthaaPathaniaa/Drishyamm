@@ -51,6 +51,14 @@ router.get   ('/snapshot', (req, res, next) => {
   return next();
 }, personTracker.getSnapshot);
 router.post  ('/events/:id/ack',           ai.acknowledgeEvent);
+// Finishing an alert, and giving it to somebody. Both are NEW routes, so both
+// carry a Joi schema; the ack above has callers in the wild and is left alone.
+// `assignees` is a static path and must be declared before nothing — there is
+// no `/events/:id` GET to shadow it — but it stays beside the two routes it
+// serves so the three are read together.
+router.get   ('/events/assignees',         ai.listAssignees);
+router.post  ('/events/:id/resolve',       validate(aiValidation.resolveEvent), ai.resolveEvent);
+router.post  ('/events/:id/assign',        validate(aiValidation.assignEvent),  ai.assignEvent);
 
 // Restricted-zone breaches — the No-entry page's own query. /events caps at
 // 200 rows of every type and filters in the browser, so a week of breaches on
