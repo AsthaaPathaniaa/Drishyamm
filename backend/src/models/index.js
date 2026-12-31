@@ -47,6 +47,7 @@ const EvidenceExport = require('./EvidenceExport')(sequelize);
 const EvidenceKey = require('./EvidenceKey')(sequelize);
 const { Case, CaseMember, CaseItem, CaseAudit } = require('./Case')(sequelize);
 const VideoImport = require('./VideoImport')(sequelize);
+const VehicleWatchlist = require('./VehicleWatchlist')(sequelize);
 
 const models = {
   User, Plan, Subscription, Payment,
@@ -64,6 +65,7 @@ const models = {
   EvidenceKey,
   Case, CaseMember, CaseItem, CaseAudit,
   VideoImport,
+  VehicleWatchlist,
 };
 
 // Set up associations

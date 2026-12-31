@@ -86,8 +86,38 @@ const EMAIL_COOLDOWN_SEC = parseInt(process.env.ALERT_EMAIL_COOLDOWN_SEC || '600
 const EMAIL_WINDOW_SEC = parseInt(process.env.ALERT_EMAIL_WINDOW_SEC || '600', 10);
 const EMAIL_MAX_PER_WINDOW = parseInt(process.env.ALERT_EMAIL_MAX_PER_WINDOW || '8', 10);
 
+// A VEHICLE on the plate watchlist, not a person on the face watchlist.
+//
+// This test has to come first everywhere `isBlacklist` is asked, because that
+// function matches any eventType CONTAINING "watchlist" -- which `vehicle.watchlist`
+// does. Without this split the alert for a flagged car read "Blacklist match"
+// with the body "Blacklist person on Main Gate", told the guard to look for a
+// person who does not exist, and was delivered to whoever had subscribed to
+// FACE watchlist alerts rather than to vehicle alerts.
+function isVehicleWatchlist(evt) {
+  return String(evt.eventType || '') === 'vehicle.watchlist';
+}
+
+// What the plate is watched for: blacklist | stolen | vip | police_interest.
+// Shown in the alert because the four demand different things -- `vip` means
+// hold the barrier open, `stolen` means do not approach -- so an alert that
+// said only "watchlisted vehicle" would make an operator look the reason up
+// before they could act on it.
+const VEHICLE_WATCH_LABELS = {
+  blacklist: 'Blacklisted vehicle',
+  stolen: 'Stolen vehicle',
+  vip: 'VIP vehicle',
+  police_interest: 'Vehicle of police interest',
+};
+
+function vehicleWatchLabel(evt) {
+  const level = String((evt.payload || {}).watchLevel || '');
+  return VEHICLE_WATCH_LABELS[level] || 'Watchlisted vehicle';
+}
+
 function isBlacklist(evt) {
   const p = evt.payload || {};
+  if (isVehicleWatchlist(evt)) return false;
   return p.role === 'blacklist' || p.role === 'watchlist' || evt.eventType === 'person.alert'
     || String(evt.eventType || '').includes('watchlist');
 }
@@ -110,6 +140,7 @@ function watchListName(evt) {
 function titleFor(evt) {
   const mark = evt.severity === 'critical' ? '🔴' : '⚠️';
   const t = String(evt.eventType || '');
+  if (isVehicleWatchlist(evt)) return `${mark} ${vehicleWatchLabel(evt)}`;
   if (isBlacklist(evt)) return `${mark} ${watchListName(evt)} match`;
   if (t.includes('unknown')) return `${mark} Unknown person`;
   if (t.includes('weapon')) return `${mark} Weapon detected`;
@@ -129,6 +160,15 @@ function bodyFor(evt, cameraName) {
   // list is deliberately absent: it is free text one member of staff wrote
   // about another person, and a push notification is read on a lock screen by
   // whoever happens to be standing there.
+  // The PLATE and the camera. The reason the vehicle is watched is deliberately
+  // absent, for the same cause as the person's below: it is free text one member
+  // of staff wrote, and a push notification is read on a lock screen by whoever
+  // is standing there. The reason is on the alert itself, on the Alerts page,
+  // behind a login.
+  if (isVehicleWatchlist(evt)) {
+    const plate = p.plate || p.matchedName || null;
+    return plate ? `${plate} seen on ${cam}` : `Watchlisted vehicle on ${cam}`;
+  }
   if (who && isBlacklist(evt)) return `${who} seen on ${cam}`;
   if (t.includes('unknown')) return `Unrecognised person on ${cam}`;
   if (t.includes('stampede') || t.includes('crush')) {
@@ -142,6 +182,11 @@ function bodyFor(evt, cameraName) {
 // Classify an event into a recipient-selectable category (mirrors titleFor).
 function categoryOf(evt) {
   const t = String(evt.eventType || '');
+  // Its own category, so an account can choose to be told about flagged
+  // VEHICLES without also being told about every flagged face, and the other
+  // way round. Folding it into 'watchlist' would have meant subscribing to one
+  // silently subscribed you to the other.
+  if (isVehicleWatchlist(evt)) return 'vehicle_watchlist';
   if (isBlacklist(evt)) return 'watchlist';
   if (t.includes('unknown')) return 'unknown';
   if (t.includes('weapon')) return 'weapon';
@@ -410,6 +455,7 @@ async function maybeAlert(evt) {
 
 module.exports = {
   maybeAlert, claimEventRow, markOpenRow, persistSubjectFor, spatialCell, subjectFor, categoryOf,
+  isVehicleWatchlist, vehicleWatchLabel,
   // Shared with the report PDF renderer, which embeds the same evidence stills.
   fetchAlertSnapshot,
   // The alert's own words. Exported so a test can read what an operator would

@@ -11,7 +11,13 @@ const emailService = require('../services/email.service');
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const normSeverity = (v) => (v === 'critical' ? 'critical' : 'warning');
 
-const CATEGORIES = ['watchlist', 'unknown', 'intrusion', 'weapon', 'fire', 'crowd', 'other'];
+// The categories a recipient can subscribe to. This list is an ALLOWLIST:
+// normTypes below silently drops anything not in it, so a category that exists
+// in alertEngine.categoryOf and not here is a tick box that appears to save and
+// then reverts. `vehicle_watchlist` is the plate watchlist and is deliberately
+// separate from `watchlist` (faces) -- see alertEngine.isVehicleWatchlist. It
+// must stay in step with CATEGORIES in frontend modules/alerts/AlertRecipients.jsx.
+const CATEGORIES = ['watchlist', 'vehicle_watchlist', 'unknown', 'intrusion', 'weapon', 'fire', 'crowd', 'other'];
 // null = ALL categories; a non-empty subset = only those.
 function normTypes(v) {
   if (!Array.isArray(v)) return null;

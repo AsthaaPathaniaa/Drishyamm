@@ -31,6 +31,7 @@ const playbackRoutes = require('./playback.routes');
 const wallLayoutRoutes = require('./wallLayout.routes');
 const reportRoutes = require('./reports.routes');
 const edgeRoutes = require('./edge.routes');
+const vehicleWatchlistRoutes = require('./vehicleWatchlist.routes');
 
 const router = Router();
 
@@ -78,6 +79,12 @@ router.use('/playback', playbackRoutes);
 router.use('/wall-layouts', wallLayoutRoutes);
 // Report library — generate, keep, re-run, export (see reports.service.js)
 router.use('/reports', reportRoutes);
+// Vehicle watchlist — the plates an account wants to be told about. Its own
+// mount rather than a path under /ai, because the rows live in THIS service's
+// database; everything under /ai is a proxy to smart-cam-ai, and putting a
+// locally-owned table behind that prefix is how the next person looking for
+// the plates goes hunting in the wrong service.
+router.use('/vehicle-watchlist', vehicleWatchlistRoutes);
 
 // Backward-compatible shallow health (existing clients) — declared FIRST so
 // /api/health (no subpath) hits this handler and never lands inside the deep

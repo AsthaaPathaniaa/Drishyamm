@@ -27,6 +27,10 @@ const { getClient } = require('../config/redis');
 const { createOccupancyTracker } = require('../services/occupancyHysteresis');
 const { cameraQuality, isUsable } = require('../services/occupancy/quality');
 const config = require('../config/env');
+// "Is this plate on the list?", asked once per read -- see the two load-bearing
+// rules at the top of that file (one indexed query, and exact matches only).
+const vehicleWatchlist = require('../services/vehicleWatchlist.service');
+const { plateFromPayload } = require('../utils/plateNormalise');
 
 const router = Router();
 
@@ -169,8 +173,158 @@ router.post('/ai/events', asyncHandler(async (req, res) => {
   // Never block or fail ingest on push problems.
   alertEngine.maybeAlert(pushed).catch(() => {});
 
+  // A plate read is also a question: is this vehicle one we were told to watch?
+  // Awaited, not fired and forgotten, so the alert is on the Alerts page by the
+  // time the AI worker's POST returns -- the operator watching the gate should
+  // not see the read appear and the alert arrive a beat later. It can never
+  // fail the read: see maybeVehicleWatchlistHit.
+  await maybeVehicleWatchlistHit(evt, row);
+
   res.status(202).json({ ok: true, id: row.id });
 }));
+
+// ── Vehicle watchlist: a read that matches a plate somebody put on the list ───
+//
+// Which event types MAY carry a plate. The two the Vehicle pages already read
+// (frontend modules/vehicle/vehicle-data.js READ_TYPES) plus `anpr.plate`,
+// which the report vocabulary already names (services/reportPdf/vocabulary.js)
+// and which some producers emit instead of `vehicle.lpr`.
+//
+// `vehicle.detected` is in the set although most of those events have no OCR at
+// all: the check costs nothing when the payload has no plate (plateFromPayload
+// returns null and this returns immediately), and leaving it out would mean a
+// producer that puts the plate on a detection event is never checked.
+//
+// A type missing from this set is a camera whose reads are recorded and never
+// compared with the watchlist -- the quiet way this feature stops working, with
+// no error anywhere. Anything added to READ_TYPES there belongs here too.
+const PLATE_EVENT_TYPES = new Set(['vehicle.lpr', 'anpr.plate', 'vehicle.detected']);
+
+/**
+ * Raise a `vehicle.watchlist` alert when a stored read matches the list.
+ *
+ * ORDER MATTERS. The read is already in the database by the time this runs, and
+ * that is deliberate: requirement five of this feature is that the read is
+ * recorded AS USUAL whatever the watchlist says. A near miss, a plate nobody
+ * listed, a watchlist lookup that throws -- all of them leave the plate read
+ * intact on the Vehicle pages. Losing an alert is bad; losing the evidence that
+ * the vehicle was ever there is worse, and it is the evidence that gets asked
+ * for in a review.
+ *
+ * The hit is a SECOND row, not a re-grading of the first. The read happened and
+ * is a fact about a vehicle passing a camera; the hit is a task for somebody,
+ * and the two belong on different screens (the AI Feed and Alerts respectively
+ * -- see the surface registry in frontend event-model.js). Promoting the read's
+ * own severity would have moved the plate read itself off the Vehicle pages'
+ * info stream and onto the alert list, so every ordinary read of a watched
+ * vehicle would vanish from the record it belongs in.
+ *
+ * @param {object} evt  the ingest body, for userId / monitorId / ts
+ * @param {object} row  the AIEvent row the read was stored as
+ */
+async function maybeVehicleWatchlistHit(evt, row) {
+  try {
+    if (!PLATE_EVENT_TYPES.has(String(evt.eventType || '').toLowerCase())) return;
+    const plate = plateFromPayload(evt.payload);
+    if (!plate) return;   // a vehicle detected without OCR -- nothing to match
+
+    // THE one query per read. Exact match only: a plate one character away from
+    // a watchlisted one is a different vehicle until a person says otherwise.
+    const hit = await vehicleWatchlist.matchPlate({ userId: evt.userId, plate });
+    if (!hit) return;
+
+    const payload = {
+      plate,
+      watchLevel: hit.watchLevel,
+      // WHY this vehicle is watched, carried so the operator reading the alert
+      // knows what they are walking into. The owner note is NOT carried: it is
+      // free text about a named keeper, and an alert is read by whoever is
+      // standing at the gate.
+      reason: hit.reason,
+      watchlistId: hit.id,
+      // The read this came from, so the alert can be opened against the picture
+      // and the Vehicle pages' record of the same moment.
+      readEventId: row.id,
+      readEventType: row.eventType,
+      // The dedup subject (alertEngine persistSubjectFor reads personId): one
+      // open row per VEHICLE.
+      personId: `plate:${plate}`,
+      matchedName: plate,
+    };
+
+    // ONE ALERT PER VEHICLE PER EPISODE, not one per read.
+    //
+    // This is the same fold the main ingest path above applies to warning and
+    // critical events, and this hook needs it more than anything else does: a
+    // car waiting at a barrier produces a plate read roughly every second, and
+    // every one of those reads matches. Without the claim below, two minutes at
+    // a gate is a hundred and twenty identical alerts, the operator stops
+    // reading the list, and the next real one is missed. With it, the episode is
+    // one row whose `count` climbs while the car is still there.
+    //
+    // Keyed on the PLATE and not the trackId, because the tracker loses and
+    // re-acquires a stationary vehicle and each re-acquisition is a new track
+    // id -- which would restart the alert it was meant to fold.
+    const slot = await alertEngine.claimEventRow({
+      userId: evt.userId, monitorId: evt.monitorId, eventType: 'vehicle.watchlist',
+      payload, bbox: evt.bbox,
+    });
+    if (!slot.create && slot.rowId) {
+      const open = await AIEvent.findByPk(slot.rowId);
+      if (open) {
+        const merged = { ...(open.payload || {}) };
+        merged.count = (Number(merged.count) || 1) + 1;
+        merged.lastSeenTs = new Date().toISOString();
+        // The newest read, so opening the alert lands on the latest picture of
+        // the vehicle rather than the one from when it arrived.
+        merged.readEventId = row.id;
+        await open.update({ payload: merged });
+        return;
+      }
+      // open row vanished (retention purge) -> fall through and insert fresh
+    }
+
+    const alertRow = await AIEvent.create({
+      userId: evt.userId,
+      cameraId: row.cameraId,
+      monitorId: evt.monitorId,
+      eventType: 'vehicle.watchlist',
+      // critical, which the browser reads as severity `high`. Not a copy of the
+      // read's own severity (`info`): the read is routine, being told to watch
+      // this vehicle is not.
+      severity: 'critical',
+      ts: row.ts,
+      bbox: evt.bbox || null,
+      trackId: evt.trackId || null,
+      confidence: evt.confidence ?? null,
+      payload,
+      // The read's own picture. Pointing at the same S3 key rather than
+      // re-uploading the bytes: it is the same frame, and a second copy would
+      // double the storage for every hit and could be deleted out from under
+      // this row by the read's own retention sweep.
+      snapshotKey: row.snapshotKey,
+    });
+
+    // Register this row as the open episode so the next read of the same plate
+    // folds into it instead of raising a second alert.
+    await alertEngine.markOpenRow(slot.key, alertRow.id);
+
+    const pushedAlert = alertRow.toJSON();
+    delete pushedAlert.snapshot;
+    emit(EVENTS.AI_EVENT_DETECTED, { event: pushedAlert, userId: evt.userId });
+    alertEngine.maybeAlert(pushedAlert).catch(() => {});
+    logger.warn('VEHICLE WATCHLIST hit', {
+      plate, watchLevel: hit.watchLevel, monitorId: evt.monitorId, eventId: alertRow.id,
+    });
+  } catch (err) {
+    // Never fails the read. Logged at warn because "no vehicle alerts" and "no
+    // vehicles on the list" look identical from the outside, so the only way
+    // anybody finds a broken watchlist is a line somebody can grep for.
+    logger.warn('vehicle watchlist hit failed (non-fatal) -- plate read kept', {
+      error: err.message, monitorId: evt.monitorId,
+    });
+  }
+}
 
 // ── AI occupancy ingest (head-count service) ──────────────────────────────────
 //

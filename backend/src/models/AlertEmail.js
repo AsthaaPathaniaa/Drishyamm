@@ -36,7 +36,11 @@ module.exports = (sequelize) => {
         defaultValue: 'warning',
       },
       // Which alert categories this recipient gets. NULL/empty = ALL categories.
-      // Values: watchlist | unknown | intrusion | weapon | fire | crowd | other
+      // Values: watchlist | vehicle_watchlist | unknown | intrusion | weapon |
+      //         fire | crowd | other
+      // watchlist is a FACE on the people watchlist; vehicle_watchlist is a
+      // PLATE on the vehicle watchlist. They are separate so subscribing to one
+      // does not silently subscribe you to the other.
       eventTypes: {
         type: DataTypes.JSON,
         allowNull: true,
