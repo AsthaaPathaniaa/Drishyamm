@@ -5,6 +5,7 @@ import {
   AlertTriangle, ShieldAlert, UserX, UserCheck, LogIn, LogOut, WifiOff,
   Activity, Clock, Camera, Search, Eye, PlayCircle, Filter, ArrowDownUp,
   UsersRound, PackageX, GitBranch, Car, CarFront, Wifi, Sparkles, Mail,
+  UserPlus, CheckCheck, Inbox, Archive, ChevronDown,
 } from 'lucide-react';
 import { aiService, describe } from '@/core/services/ai';
 import { systemAlertsService, describeSystem } from '@/core/services/systemAlerts';
@@ -19,6 +20,22 @@ import { StatusBadge } from '@/core/ui/status-badge';
 import AlertRecipients from './AlertRecipients';
 import { useAuthStore } from '@/core/store/authStore';
 import { makeEntitlement } from '@/core/nav/entitlements';
+import { surfaceOf } from '@/modules/ai-feed/aifeed/event-model';
+import { toast } from '@/core/store/toastStore';
+import { matchesAlertFilter } from './alert-filters';
+import { groupAlerts, groupSummary } from './alert-grouping';
+
+// How long a break makes it a NEW visit rather than the same one. Fifteen
+// minutes, decided for chapter 31, and a named parameter rather than a buried
+// constant because it is the first thing an operator will want moved once they
+// have watched the list for a week.
+const VISIT_GAP_SEC = 900;
+
+/** A time as the cards print it, and as the summary line reads it. */
+const clock = (d) => new Date(d).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
+
+/** Sightings in a list of groups, which is not the same as rows on screen. */
+const sightingsIn = (groups) => groups.reduce((n, g) => n + g.count, 0);
 
 // Map from icon NAME (returned by describe()) to the actual lucide component.
 // Done once at module scope so describe() doesn't need to import lucide.
@@ -35,18 +52,31 @@ export default function Alerts() {
   const [sysEvents, setSysEvents] = useState([]);   // camera / NVR status (every plan)
   const [loading, setLoading]     = useState(true);
   const [error, setError]         = useState(null);
-  const [filter, setFilter]       = useState('all');     // all | needsReview | system | recognised | unknown | watchlist
+  // Read before the filter state below, because the landing tab depends on it.
+  const user = useAuthStore((s) => s.user);
+  const me = user?.id || null;
+  const ent = makeEntitlement(user);
+  // AI tabs and face stats only when the account has AI (VMS-only sees camera / NVR alerts).
+  const aiOn = ent.aiOn;
+  // Open is the landing view, not "all": an alert list an operator has to
+  // scroll is an alert list they stop reading. Everything closed out stays one
+  // click away under Resolved rather than on screen for ever.
+  //
+  // A VMS-only account has no Open tab — it sees camera and NVR rows and
+  // nothing else — so it lands on All. Chosen here rather than corrected by an
+  // effect afterwards: an effect would render the wrong tab first and then
+  // replace it, which on a slow machine is a visible flicker.
+  const [filter, setFilter]       = useState(() => (aiOn ? 'open' : 'all'));
   const [search, setSearch]       = useState('');
   const [sortDesc, setSortDesc]   = useState(true);
   const [selected, setSelected]   = useState(null);
   const [liveOk, setLiveOk]       = useState(false);
   const [recipientsOpen, setRecipientsOpen] = useState(false);
+  // The colleagues an alert can be handed to. Loaded once: it is a short list
+  // and it changes when somebody joins the account, not while a shift runs.
+  const [assignees, setAssignees] = useState([]);
   // Email alerts is its own account switch; off = no recipients editor here.
-  const user = useAuthStore((s) => s.user);
-  const ent = makeEntitlement(user);
   const emailOn = ent.has('email_alerts');
-  // AI tabs and face stats only when the account has AI (VMS-only sees camera / NVR alerts).
-  const aiOn = ent.aiOn;
   const filters = useMemo(() => (aiOn ? FILTERS : FILTERS.filter((f) => !f.ai)), [aiOn]);
 
   // Map monitorId → { name, groupName } so events show real camera labels
@@ -82,6 +112,26 @@ export default function Alerts() {
   }, [aiOn]);
   useEffect(() => { load(); }, [load]);
 
+  // A failure here is not worth a toast: the page still works, Assign simply
+  // has nobody to offer, and it says so on the control itself.
+  useEffect(() => {
+    if (!aiOn) return undefined;
+    let cancel = false;
+    aiService.listAssignees()
+      .then((list) => { if (!cancel) setAssignees(Array.isArray(list) ? list : []); })
+      .catch(() => { if (!cancel) setAssignees([]); });
+    return () => { cancel = true; };
+  }, [aiOn]);
+
+  // Fold updated rows back into state. Takes a LIST because a grouped row acts
+  // on every sighting in the visit at once, and one setState for the lot keeps
+  // the list from re-rendering once per member.
+  const applyUpdates = useCallback((rows) => {
+    const byId = new Map((rows || []).filter(Boolean).map((r) => [r.id, r]));
+    if (!byId.size) return;
+    setEvents((prev) => prev.map((e) => (byId.has(e.id) ? { ...e, ...byId.get(e.id) } : e)));
+  }, []);
+
   // ── Live socket ────────────────────────────────────────────────────────────
   useEffect(() => {
     const s = connectSocket(); if (!s) return;
@@ -101,9 +151,22 @@ export default function Alerts() {
   }, []);
 
   // ── Derived: per-event view-models, filters, grouping ─────────────────────
+  // This page is the ALERTS surface: a row here means somebody must act now
+  // and can close it when they have. Which event names those are is decided in
+  // one place — surfaceOf() in ai-feed/aifeed/event-model.js — and not by a
+  // type list or a tone test kept on this page, so moving a name between
+  // surfaces moves it here and on the AI Feed together. A name nobody
+  // registered reads as activity, so a new detector cannot start paging people
+  // on the day it ships.
+  //
+  // Camera and NVR rows come from a different store (systemAlertsService) and
+  // are not AI events at all, so the surface rule does not apply to them: they
+  // are the "Cameras & NVRs" tab and stay exactly as they were.
   const enriched = useMemo(
     () => [
-      ...events.map((e) => ({ raw: e, vm: describe(e, cameras) })),
+      ...events
+        .filter((e) => surfaceOf(e.eventType || e.kind || e.action) === 'alerts')
+        .map((e) => ({ raw: e, vm: describe(e, cameras) })),
       ...sysEvents.map((e) => ({ raw: { ...e, id: `sys-${e.id}` }, vm: describeSystem(e) })),
     ],
     [events, sysEvents, cameras],
@@ -112,11 +175,11 @@ export default function Alerts() {
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
     let list = enriched;
-    if (filter === 'needsReview') list = list.filter((it) => (it.vm.system ? it.vm.problem : !it.raw.acknowledgedAt && (it.vm.tone === 'warn' || it.vm.tone === 'critical')));
-    if (filter === 'system')      list = list.filter((it) => it.vm.system);
-    if (filter === 'recognised')  list = list.filter((it) => !it.vm.system && it.vm.tone === 'good' && !it.vm.isUnknown);
-    if (filter === 'unknown')     list = list.filter((it) => !it.vm.system && it.vm.isUnknown);
-    if (filter === 'watchlist')   list = list.filter((it) => !it.vm.system && it.vm.tone === 'critical');
+    // One predicate for the whole tab strip, in alert-filters.js, because the
+    // strip is the page's contract with an operator and `npm test` cannot
+    // reach a .jsx file. "Open" quietly keeping a closed alert is exactly the
+    // fault nobody notices until the list is too long to read.
+    if (filter !== 'all') list = list.filter((it) => matchesAlertFilter(it, filter, me));
     if (q) list = list.filter((it) =>
       (it.vm.subject || '').toLowerCase().includes(q) ||
       (it.vm.cameraLabel || '').toLowerCase().includes(q) ||
@@ -125,24 +188,32 @@ export default function Alerts() {
       ? b.vm.when.getTime() - a.vm.when.getTime()
       : a.vm.when.getTime() - b.vm.when.getTime());
     return list;
-  }, [enriched, filter, search, sortDesc]);
+  }, [enriched, filter, search, sortDesc, me]);
 
-  // Grouping by date (Today / Yesterday / Earlier · <date>)
+  // One row per person per visit. A VIEW over `visible`, not a change to it:
+  // the sightings underneath are untouched, so the filters above, the search,
+  // the stat cards, the CSV export, the reports and the journey map all still
+  // see every individual row. Singles come back as groups of one, so the list
+  // renders one shape.
+  const grouped = useMemo(() => groupAlerts(visible, { gapSec: VISIT_GAP_SEC }), [visible]);
+
+  // Grouping by date (Today / Yesterday / Earlier · <date>). A group is dated
+  // by the row it renders from, so it sits where that sighting sat.
   const groupedSections = useMemo(() => {
     const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
     const startOfYesterday = new Date(startOfDay); startOfYesterday.setDate(startOfYesterday.getDate() - 1);
     const buckets = new Map();
-    for (const it of visible) {
-      const t = it.vm.when;
+    for (const g of grouped) {
+      const t = g.lead.vm.when;
       let key;
       if (t >= startOfDay)            key = 'Today';
       else if (t >= startOfYesterday) key = 'Yesterday';
       else                             key = t.toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short' });
       if (!buckets.has(key)) buckets.set(key, []);
-      buckets.get(key).push(it);
+      buckets.get(key).push(g);
     }
     return Array.from(buckets.entries());
-  }, [visible]);
+  }, [grouped]);
 
   // ── Stat cards (real counts) ──────────────────────────────────────────────
   const stats = useMemo(() => {
@@ -257,17 +328,31 @@ export default function Alerts() {
         <EmptyState filter={filter} aiOn={aiOn} />
       ) : (
         <div className="space-y-6">
-          {groupedSections.map(([heading, items]) => (
+          {groupedSections.map(([heading, groups]) => (
             <section key={heading}>
               <div className="flex items-baseline justify-between mb-3">
                 <h2 className="text-body font-bold text-fg-secondary uppercase tracking-wider">{heading}</h2>
-                <span className="text-small text-fg-subtle font-mono tabular-nums">{items.length}</span>
+                {/* The count is SIGHTINGS, not rows: a day that groups six
+                    alerts into two visits still happened six times, and an
+                    operator comparing it with the Event Log must see the same
+                    number there. */}
+                <span className="text-small text-fg-subtle font-mono tabular-nums">
+                  {sightingsIn(groups)}
+                </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3">
-                {items.map(({ raw, vm }) => (vm.system ? (
-                  <SystemAlertCard key={raw.id} vm={vm} onClick={() => navigate('/health')} />
+                {groups.map((g) => (g.grouped ? (
+                  <VisitCard
+                    key={g.id}
+                    group={g}
+                    assignees={assignees}
+                    onOpen={(item) => setSelected(item)}
+                    onUpdated={applyUpdates}
+                  />
+                ) : g.lead.vm.system ? (
+                  <SystemAlertCard key={g.lead.raw.id} vm={g.lead.vm} onClick={() => navigate('/health')} />
                 ) : (
-                  <EventCard key={raw.id} event={raw} vm={vm} onClick={() => setSelected({ raw, vm })} />
+                  <EventCard key={g.lead.raw.id} event={g.lead.raw} vm={g.lead.vm} onClick={() => setSelected(g.lead)} />
                 )))}
               </div>
             </section>
@@ -285,6 +370,7 @@ export default function Alerts() {
             setEvents((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
             setSelected({ raw: updated, vm: describe(updated, cameras) });
           }}
+          assignees={assignees}
           onViewLive={(monitorId) => navigate(`/live?monitor=${encodeURIComponent(monitorId)}`)}
           onOpenRecording={(monitorId) => navigate(`/playback?camera=${monitorId}`)}
         />
@@ -297,7 +383,14 @@ export default function Alerts() {
 
 // The filter row uses the shared segmented control, so its icons and selected
 // state match the tab bars on Playback, Occupancy and Event Log.
+// Open / Mine / Resolved come first because they are the question an operator
+// actually arrives with: what is still mine to do. They are marked `ai` so a
+// VMS-only account, which sees camera and NVR rows and nothing else, is not
+// offered three filters that can only narrow one list to itself.
 const FILTERS = [
+  { id: 'open',        label: 'Open',             Icon: Inbox,       ai: true },
+  { id: 'mine',        label: 'Mine',             Icon: UserPlus,    ai: true },
+  { id: 'resolved',    label: 'Resolved',         Icon: Archive,     ai: true },
   { id: 'all',         label: 'All',              Icon: Activity },
   { id: 'needsReview', label: 'Needs review',     Icon: AlertTriangle },
   { id: 'system',      label: 'Cameras & NVRs',   Icon: WifiOff },
@@ -376,11 +469,13 @@ function EventCard({ event, vm, onClick }) {
           </span>
         </div>
 
-        {/* Top-right ack */}
-        {event.acknowledgedAt && (
+        {/* Top-right state. Resolved outranks reviewed: closing a thing out
+            implies having seen it, and showing both would read as two
+            different people having done two different things. */}
+        {(event.resolvedAt || event.acknowledgedAt) && (
           <div className="absolute top-2 right-2 inline-flex items-center gap-1 rounded-md bg-success-soft border border-success-line px-1.5 py-0.5">
-            <CheckCircle2 size={11} className="text-success-ink" />
-            <span className="text-micro font-bold text-success-ink">Reviewed</span>
+            {event.resolvedAt ? <CheckCheck size={11} className="text-success-ink" /> : <CheckCircle2 size={11} className="text-success-ink" />}
+            <span className="text-micro font-bold text-success-ink">{event.resolvedAt ? 'Resolved' : 'Reviewed'}</span>
           </div>
         )}
 
@@ -408,10 +503,213 @@ function EventCard({ event, vm, onClick }) {
             {vm.confidencePct != null ? `${vm.confidencePct}% match · ` : ''}
             {fmtRel(vm.when)}
           </p>
+          {/* Who closed it, or whose job it is. Named, because "resolved" with
+              nobody's name beside it is what made the old list unusable as a
+              handover: the day shift could not tell what the night shift had
+              actually dealt with. */}
+          {event.resolvedAt ? (
+            <p className="text-caption font-semibold text-success-ink mt-1 truncate">
+              Resolved by {event.resolvedByName || 'a colleague'} · {fmtRel(new Date(event.resolvedAt))}
+            </p>
+          ) : event.assignedTo ? (
+            <p className="text-caption font-semibold text-fg-secondary mt-1 truncate">
+              <UserPlus size={11} className="inline -mt-0.5 mr-1" />
+              {event.assignedToName || 'Assigned'}
+            </p>
+          ) : null}
         </div>
         <ChevronRight size={14} className="text-fg-disabled group-hover:text-brand transition mt-1" />
       </div>
     </button>
+  );
+}
+
+// ── Visit card — one person, one visit, N sightings ──────────────────────
+//
+// Only ever rendered for a group of more than one. A single sighting keeps the
+// EventCard it has always had, so nothing about the common row changed.
+//
+// The three actions apply to EVERY sighting in the visit, because that is what
+// the operator means: they dealt with the person, not with one camera's view
+// of them. There is no bulk endpoint, so it is one request per sighting fired
+// together; a partial failure says so rather than reporting success.
+
+function VisitCard({ group, assignees = [], onOpen, onUpdated }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [assignTo, setAssignTo] = useState('');
+  const { lead } = group;
+  const vm = lead.vm;
+  const Icon = ICONS[vm.iconName] || Activity;
+
+  // Step 6 of the surface rule: only an alert is a task. Read off the event
+  // vocabulary and not off this page, so a name moved between surfaces takes
+  // its buttons with it.
+  const canFinish = surfaceOf(lead.raw?.eventType || lead.raw?.kind || lead.raw?.action) === 'alerts';
+  const unresolved = group.members.filter((m) => !m.raw.resolvedAt);
+  const unacked = group.members.filter((m) => !m.raw.acknowledgedAt);
+
+  /**
+   * Run one write across every sighting that still needs it.
+   * @param {string} what      the button that was pressed, for the spinner
+   * @param {Array}  targets   the sightings to write to
+   * @param {Function} write   id -> Promise of the updated row (or nothing)
+   * @param {Function} done    (okCount) -> toast
+   */
+  const runAll = async (what, targets, write, done) => {
+    if (busy || !targets.length) return;
+    setBusy(what);
+    try {
+      const results = await Promise.allSettled(targets.map((m) => write(m.raw.id)));
+      const rows = results.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value);
+      const failed = results.filter((r) => r.status === 'rejected');
+      onUpdated?.(rows);
+      if (failed.length) {
+        // Honest about the split: saying "done" when three of five saved is
+        // how a visit ends up half-closed with nobody aware of it.
+        toast.error(
+          `${targets.length - failed.length} of ${targets.length} sightings saved`,
+          failed[0].reason?.response?.data?.message || failed[0].reason?.message,
+        );
+      } else {
+        done(targets.length);
+      }
+    } finally { setBusy(''); }
+  };
+
+  const handleAck = () => runAll('ack', unacked,
+    (id) => aiService.acknowledge(id).then(() => ({ id, acknowledgedAt: new Date().toISOString() })),
+    (n) => toast.success('Visit reviewed', `${n} sighting${n === 1 ? '' : 's'} marked as reviewed`));
+
+  const handleResolve = () => runAll('resolve', unresolved,
+    (id) => aiService.resolveEvent(id, ''),
+    (n) => toast.success('Visit resolved', `${n} sighting${n === 1 ? '' : 's'} closed out`));
+
+  const handleAssign = () => {
+    if (!assignTo) return;
+    const name = assignees.find((a) => a.id === assignTo)?.name;
+    return runAll('assign', group.members,
+      (id) => aiService.assignEvent(id, assignTo),
+      () => toast.success('Visit assigned', name ? `Given to ${name}` : undefined));
+  };
+
+  const allResolved = unresolved.length === 0;
+
+  return (
+    <div className={`flex flex-col overflow-hidden rounded-xl border bg-surface ${allResolved ? 'border-success-line' : 'border-line'}`}>
+      {/* Headline — the sentence an operator reads out */}
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="group flex items-start gap-3 p-3 text-left transition hover:bg-surface-sunken"
+      >
+        <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${TONE_BG[vm.tone]} ${TONE_TEXT[vm.tone]}`}>
+          <Icon size={16} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <p className={`truncate text-body font-bold ${vm.tone === 'critical' ? 'text-danger-ink' : 'text-fg'}`}>
+              {group.person || vm.subject}
+            </p>
+            <span className={`shrink-0 rounded-md border px-1.5 py-0.5 text-micro font-bold uppercase tracking-wider ${TONE_BG[vm.tone]} ${TONE_BORDER[vm.tone]} ${TONE_TEXT[vm.tone]}`}>
+              {group.count} sightings
+            </span>
+          </div>
+          <p className="mt-0.5 truncate text-caption font-medium text-fg-muted">
+            {groupSummary(group, clock)}
+          </p>
+          {allResolved ? (
+            <p className="mt-1 truncate text-caption font-semibold text-success-ink">
+              <CheckCheck size={11} className="-mt-0.5 mr-1 inline" />
+              Resolved
+            </p>
+          ) : null}
+        </div>
+        <ChevronDown
+          size={14}
+          className={`mt-1 shrink-0 text-fg-disabled transition group-hover:text-brand ${open ? 'rotate-180' : ''}`}
+        />
+      </button>
+
+      {/* The sightings themselves — one click in, never merged away */}
+      {open ? (
+        <div className="border-t border-line">
+          <ul className="divide-y divide-line">
+            {group.members.map((m) => (
+              <li key={m.raw.id}>
+                <button
+                  type="button"
+                  onClick={() => onOpen?.(m)}
+                  className="flex w-full items-center gap-3 px-3 py-2 text-left transition hover:bg-surface-sunken"
+                >
+                  <div className="w-20 shrink-0 overflow-hidden rounded-md border border-line">
+                    <ThumbnailLoader event={m.raw} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-small font-semibold text-fg">
+                      <Camera size={11} className="-mt-0.5 mr-1 inline text-fg-muted" />
+                      {m.vm.cameraLabel}
+                    </p>
+                    <p className="text-caption font-medium text-fg-muted">
+                      {clock(m.vm.when)} · {fmtRel(m.vm.when)}
+                      {m.raw.resolvedAt ? ` · resolved` : m.raw.acknowledgedAt ? ` · reviewed` : ''}
+                    </p>
+                  </div>
+                  <ChevronRight size={13} className="shrink-0 text-fg-disabled" />
+                </button>
+              </li>
+            ))}
+          </ul>
+
+          {/* One action, every sighting in the visit */}
+          <div className="grid grid-cols-2 gap-2 border-t border-line p-3">
+            <button
+              type="button"
+              onClick={handleAck}
+              disabled={!unacked.length || !!busy}
+              className="flex h-9 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface text-small font-bold text-fg-secondary transition hover:bg-surface-sunken disabled:opacity-40"
+            >
+              <CheckCircle2 size={14} />
+              {busy === 'ack' ? 'Saving…' : unacked.length ? `Review all ${unacked.length}` : 'All reviewed'}
+            </button>
+            {canFinish ? (
+              <button
+                type="button"
+                onClick={handleResolve}
+                disabled={!unresolved.length || !!busy}
+                className="flex h-9 items-center justify-center gap-1.5 rounded-lg border border-success-line bg-success-soft text-small font-bold text-success-ink transition hover:bg-success-soft/70 disabled:opacity-40"
+              >
+                <CheckCheck size={14} />
+                {busy === 'resolve' ? 'Saving…' : unresolved.length ? `Resolve all ${unresolved.length}` : 'All resolved'}
+              </button>
+            ) : <span />}
+            {canFinish ? (
+              <div className="col-span-2 flex items-center gap-2">
+                <select
+                  value={assignTo}
+                  onChange={(e) => setAssignTo(e.target.value)}
+                  disabled={!assignees.length || !!busy}
+                  className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 text-small font-semibold text-fg-secondary focus:border-brand/50 focus:outline-none focus:ring-2 focus:ring-brand/15 disabled:opacity-40"
+                >
+                  <option value="">{assignees.length ? 'Assign the visit to…' : 'Nobody to assign to'}</option>
+                  {assignees.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+                <button
+                  type="button"
+                  onClick={handleAssign}
+                  disabled={!assignTo || !!busy}
+                  className="flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-3 text-small font-bold text-fg-secondary transition hover:bg-surface-sunken disabled:opacity-40"
+                >
+                  <UserPlus size={14} />
+                  {busy === 'assign' ? 'Saving…' : 'Assign'}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -448,9 +746,20 @@ function ThumbnailLoader({ event }) {
 
 // ── Modal ────────────────────────────────────────────────────────────────────
 
-function EventDetailModal({ event, vm, onClose, onAcknowledged, onViewLive, onOpenRecording }) {
+function EventDetailModal({ event, vm, onClose, onAcknowledged, onViewLive, onOpenRecording, assignees = [] }) {
   const [snapUrl, setSnap] = useState(() => aiService.snapshotSrc(event?.snapshot_uri || event?.snapshotUri));
   const [acking, setAcking] = useState(false);
+  const [busy, setBusy] = useState('');          // 'resolve' | 'assign' | ''
+  const [note, setNote] = useState('');
+  const [assignTo, setAssignTo] = useState('');
+
+  // Resolve and Assign are for a TASK, and only the alert surface carries
+  // tasks. An activity row is a record of something that happened: there is
+  // nothing to close and nobody to give it to. Read off the event vocabulary
+  // rather than off this page, so a name moved between surfaces takes its
+  // buttons with it. A camera or NVR row is not an AI event at all.
+  const canFinish = !vm.system
+    && surfaceOf(event?.eventType || event?.kind || event?.action) === 'alerts';
   useEffect(() => {
     const direct = aiService.snapshotSrc(event?.snapshot_uri || event?.snapshotUri);
     if (direct) { setSnap(direct); return; }
@@ -464,6 +773,34 @@ function EventDetailModal({ event, vm, onClose, onAcknowledged, onViewLive, onOp
       await aiService.acknowledge(event.id);
       onAcknowledged?.({ ...event, acknowledgedAt: new Date().toISOString() });
     } finally { setAcking(false); }
+  };
+
+  const handleResolve = async () => {
+    if (busy) return;
+    setBusy('resolve');
+    try {
+      // The server answers with the resolution that STANDS, so a second
+      // operator closing the same alert sees the first person's name and not
+      // their own. Taking the row it returns is what makes that visible.
+      const row = await aiService.resolveEvent(event.id, note.trim());
+      onAcknowledged?.({ ...event, ...row });
+      toast.success('Alert resolved', row.resolvedByName ? `Closed by ${row.resolvedByName}` : undefined);
+    } catch (err) {
+      toast.error('Could not resolve the alert', err?.response?.data?.message || err?.message);
+    } finally { setBusy(''); }
+  };
+
+  const handleAssign = async () => {
+    if (busy || !assignTo) return;
+    setBusy('assign');
+    try {
+      const row = await aiService.assignEvent(event.id, assignTo);
+      onAcknowledged?.({ ...event, ...row });
+      toast.success('Alert assigned', row.assignedToName ? `Given to ${row.assignedToName}` : undefined);
+    } catch (err) {
+      // 422 is the account check: a real person, but not one of ours.
+      toast.error('Could not assign the alert', err?.response?.data?.message || err?.message);
+    } finally { setBusy(''); }
   };
 
   const Icon = ICONS[vm.iconName] || Activity;
@@ -534,6 +871,26 @@ function EventDetailModal({ event, vm, onClose, onAcknowledged, onViewLive, onOp
               <div className="flex items-center gap-2 text-small text-success-ink bg-success-soft px-3 py-2 rounded-lg border border-success-line">
                 <CheckCircle2 size={14} />
                 Reviewed at {new Date(event.acknowledgedAt).toLocaleString()}
+                {event.acknowledgedByName ? ` by ${event.acknowledgedByName}` : ''}
+              </div>
+            )}
+            {event.resolvedAt && (
+              <div className="flex flex-col gap-1 text-small text-success-ink bg-success-soft px-3 py-2 rounded-lg border border-success-line">
+                <span className="flex items-center gap-2 font-bold">
+                  <CheckCheck size={14} />
+                  Resolved by {event.resolvedByName || 'a colleague'}
+                </span>
+                <span>{new Date(event.resolvedAt).toLocaleString()}</span>
+                {event.payload?.resolutionNote ? (
+                  <span className="text-fg-secondary">“{event.payload.resolutionNote}”</span>
+                ) : null}
+              </div>
+            )}
+            {!event.resolvedAt && event.assignedTo && (
+              <div className="flex items-center gap-2 text-small text-fg-secondary bg-surface-sunken px-3 py-2 rounded-lg border border-line">
+                <UserPlus size={14} />
+                Assigned to {event.assignedToName || 'a colleague'}
+                {event.assignedAt ? ` · ${new Date(event.assignedAt).toLocaleString()}` : ''}
               </div>
             )}
 
@@ -560,6 +917,61 @@ function EventDetailModal({ event, vm, onClose, onAcknowledged, onViewLive, onOp
                 <CheckCircle2 size={14} />
                 {event.acknowledgedAt ? 'Already reviewed' : acking ? 'Saving…' : 'Mark as reviewed'}
               </button>
+
+              {/* Taking the alert, and finishing it. Only on the alert
+                  surface — an activity row has nothing to close. */}
+              {canFinish ? (
+                <>
+                  <div className="col-span-2 flex items-center gap-2">
+                    <select
+                      value={assignTo}
+                      onChange={(e) => setAssignTo(e.target.value)}
+                      disabled={!assignees.length || !!busy}
+                      className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 text-small font-semibold text-fg-secondary focus:border-brand/50 focus:outline-none focus:ring-2 focus:ring-brand/15 disabled:opacity-40"
+                    >
+                      <option value="">
+                        {assignees.length ? 'Assign to…' : 'Nobody to assign to'}
+                      </option>
+                      {assignees.map((a) => (
+                        <option key={a.id} value={a.id}>{a.name}</option>
+                      ))}
+                    </select>
+                    <button
+                      onClick={handleAssign}
+                      disabled={!assignTo || !!busy}
+                      className="flex shrink-0 items-center justify-center gap-1.5 h-9 rounded-lg bg-surface border border-line hover:bg-surface-sunken px-3 text-small font-bold text-fg-secondary disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <UserPlus size={14} />
+                      {busy === 'assign' ? 'Saving…' : 'Assign'}
+                    </button>
+                  </div>
+
+                  {!event.resolvedAt ? (
+                    <>
+                      <textarea
+                        value={note}
+                        onChange={(e) => setNote(e.target.value.slice(0, 500))}
+                        rows={2}
+                        placeholder="What was done? (optional)"
+                        className="col-span-2 rounded-lg border border-line bg-surface px-3 py-2 text-small text-fg placeholder:text-fg-subtle focus:border-brand/50 focus:outline-none focus:ring-2 focus:ring-brand/15"
+                      />
+                      {/* The ceiling is the API's, stated here so the operator
+                          finds it before the request does. */}
+                      <p className="col-span-2 -mt-1 text-right text-micro font-medium text-fg-subtle">
+                        {note.length}/500
+                      </p>
+                      <button
+                        onClick={handleResolve}
+                        disabled={!!busy}
+                        className="col-span-2 flex items-center justify-center gap-1.5 h-9 rounded-lg bg-success-soft border border-success-line hover:bg-success-soft/70 text-success-ink text-small font-bold disabled:opacity-40"
+                      >
+                        <CheckCheck size={14} />
+                        {busy === 'resolve' ? 'Saving…' : 'Resolve'}
+                      </button>
+                    </>
+                  ) : null}
+                </>
+              ) : null}
             </div>
           </div>
         </div>
@@ -600,7 +1012,10 @@ function ErrorState({ message, onRetry }) {
 }
 
 function EmptyState({ filter, aiOn }) {
-  const msg = filter === 'system'     ? 'No camera or NVR outages. All clear.'
+  const msg = filter === 'open'       ? 'Nothing open. Every alert has been closed out.'
+            : filter === 'mine'       ? 'Nothing is assigned to you.'
+            : filter === 'resolved'   ? 'Nothing has been closed out yet.'
+            : filter === 'system'     ? 'No camera or NVR outages. All clear.'
             : filter === 'watchlist'  ? 'No watchlist alerts. All clear.'
             : filter === 'unknown'    ? 'No strangers detected.'
             : filter === 'recognised' ? 'Nobody from the gallery seen yet.'

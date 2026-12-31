@@ -18,8 +18,15 @@ import { useAuthStore } from '@/core/store/authStore';
  * Works as a modal (default) or inline (embedded, e.g. in Settings, where the
  * page supplies the section heading).
  */
+// Must stay in step with CATEGORIES in backend alertEmail.controller.js, which
+// is an allowlist: a key only here is a tick box that saves and then reverts.
 const CATEGORIES = [
   { key: 'watchlist', label: 'Watchlist' },
+  // The PLATE watchlist, not the face one. Its own row because the two demand
+  // different people: a flagged vehicle is the gate's business, a flagged face
+  // is the lobby's, and folding them together meant subscribing to one
+  // subscribed you to both.
+  { key: 'vehicle_watchlist', label: 'Vehicle watchlist' },
   { key: 'unknown',   label: 'Unknown person' },
   { key: 'intrusion', label: 'Zone intrusion' },
   { key: 'weapon',    label: 'Weapon' },
